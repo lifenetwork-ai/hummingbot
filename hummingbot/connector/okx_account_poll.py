@@ -1,6 +1,8 @@
 """Schedule OKX fill confirmations independently of the regular account poll."""
 import asyncio
 import json
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
@@ -227,6 +229,7 @@ class OKXAccountPolling:
         self._clock_generation = 0
         self._cancel_read_slots = asyncio.Semaphore(self._urgent_status_workers)
         self._status_reads = {}
+        self._shutdown_reads = Counter()
         self._fill_reads = {}
 
     async def _api_get(self, *args, **kwargs):
@@ -256,6 +259,13 @@ class OKXAccountPolling:
     async def _read_account_swap_positions(self, **request_options):
         rows = await read_swap_position_rows(self, **request_options)
         return [(row['instId'], Decimal(str(row['pos'])), row) for row in rows]
+
+    def recent_wallet_recheck(self, trading_pair: str) -> bool:
+        """Scheduling hint for one short poll after signed dispute resolution."""
+        now = monotonic_ns()
+        confirmed = self._wallet_read_metrics.last_confirmed_ns
+        return any(asset in confirmed and 0 <= now - confirmed[asset] < self.SHORT_POLL_INTERVAL * 1e9
+                   for asset in trading_pair.split('-'))
 
     def prefetch_quote_wallet(self, trading_pair: str, *, create_queued=False) -> float | None:
         """Leave one recheck window before expiry. Only the serial reader can renew proof."""
@@ -424,12 +434,25 @@ class OKXAccountPolling:
             del self._fill_reads[identity]
             done.set_result(completed)
 
+    @contextmanager
+    def shutdown_status_reads(self, orders):
+        """Let the cancel proof own status GETs for these exact native orders."""
+        identities = [id(order) for order in orders if order.exchange_order_id]
+        self._shutdown_reads.update(identities)
+        try:
+            yield
+        finally:
+            for identity in identities:
+                self._shutdown_reads[identity] -= 1
+                if not self._shutdown_reads[identity]:
+                    del self._shutdown_reads[identity]
+
     async def _update_orders_with_error_handler(self, orders, error_handler):
         from hummingbot.core.order_submission_guard import recovery_polls_order
 
         for order in orders:
             identity = id(order)
-            if identity in self._status_reads or recovery_polls_order(self, order):
+            if identity in self._status_reads or identity in self._shutdown_reads or recovery_polls_order(self, order):
                 continue
             notifier = self._poll_notifier
             self._status_reads[identity] = False

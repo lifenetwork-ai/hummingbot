@@ -31,6 +31,7 @@ class WalletReadMetrics:
     cash_preserving_marks: int = 0
     fixed_hold_marks: int = 0
     fault_ns: int = 0
+    last_confirmed_ns: dict[str, int] = field(default_factory=dict)
     started_ns: int | None = None
 
     def settled(self):
@@ -886,6 +887,8 @@ def _confirm_wallet(connector, *, discarded_read_ns=None, matching_freezes=None)
             connector._resolved_wallet_replays[asset] = (connector.account_balance_observations[asset], conflict)
         del connector.balance_faults[asset]
         if fault.signed_confirmation is not None:
+            if asset is not None:
+                connector._wallet_read_metrics.last_confirmed_ns[asset] = monotonic_ns()
             fault.signed_confirmation.set()
     if snapshot is not None and not connector.balance_faults:
         connector._wallet_read_metrics.settled()

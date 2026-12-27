@@ -7,11 +7,12 @@ from unittest.mock import Mock
 
 import pytest
 
+from hummingbot.connector import okx_account_poll
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.submission_admission import MAX_READY_SENDS
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
-from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
+from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors import TrackedOrder
 
 
@@ -46,12 +47,72 @@ async def expired_ladder(monkeypatch, *, buys=10, expired=slice(None)):
 
 
 @pytest.mark.asyncio
-async def test_healthy_initial_depth_keeps_native_batching(monkeypatch):
+async def test_one_native_batch_is_not_split(monkeypatch):
     state = await ladder(monkeypatch, buys=10)
+    assert len(await state.run()) == 10
+    assert not state.controller.spot_depth_waiting
+
+
+async def cold_ladder(monkeypatch, *, recent):
+    state = await ladder(monkeypatch, buys=10)
+    if recent:
+        await state.dispute(frame_offset=200)
+        await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+        state.sync()
+    state.connector.recent_wallet_recheck = state.wallet.recent_wallet_recheck
     state.levels.clear()
     state.connector.in_flight_orders.clear()
-    assert len(await state.run()) == 20
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('recent', [False, True])
+async def test_cold_depth_balances_sides_and_only_paces_a_recent_wallet_dispute(monkeypatch, recent):
+    state = await cold_ladder(monkeypatch, recent=recent)
+    first = await state.run()
+    if not recent:
+        assert [a.executor_config.side for a in first] == [TradeType.BUY, TradeType.SELL] * 10
+        assert not state.controller.spot_depth_waiting
+        return
+    assert [a.executor_config.side for a in first] == [TradeType.BUY, TradeType.SELL] * 5
+    entries = [pending(monkeypatch, state, a) for a in first]
+    assert await state.run() == []
+    entry = entries[0]
+    entry.order.exchange_order_id = 'venue-' + entry.order.client_order_id
+    entry.order.current_state = OrderState.OPEN
+    entry.executor._open_order.order = entry.order
+    second = await state.run()
+    assert [a.executor_config.side for a in second] == [TradeType.BUY, TradeType.SELL] * 5
+    assert len({a.executor_config.level_id for a in first + second}) == 20
     assert not state.controller.spot_depth_waiting
+
+
+@pytest.mark.asyncio
+async def test_first_ack_cannot_release_cold_depth_into_another_wallet_dispute(monkeypatch):
+    state = await cold_ladder(monkeypatch, recent=True)
+    entries = [pending(monkeypatch, state, action) for action in await state.run()]
+    assert len(entries) == 10
+    await state.dispute(frame_offset=400)
+    assert state.wallet.balance_faults
+    entry = entries[0]
+    entry.order.exchange_order_id = 'confirmed'
+    entry.order.current_state = OrderState.OPEN
+    entry.executor._open_order.order = entry.order
+    assert not any(isinstance(action, CreateExecutorAction) for action in await state.run())
+
+
+@pytest.mark.asyncio
+async def test_wallet_pacing_hint_is_pair_specific_and_expires(monkeypatch):
+    state = await ladder(monkeypatch, buys=10)
+    await state.dispute(frame_offset=200)
+    wallet = state.wallet
+    assert not wallet.recent_wallet_recheck('BTC-USDT')
+    await read_wallet(wallet, state.stamp + 300, *state.rows)
+    assert wallet.recent_wallet_recheck('BTC-USDT')
+    assert not wallet.recent_wallet_recheck('ETH-USDT')
+    now = okx_account_poll.monotonic_ns()
+    monkeypatch.setattr(okx_account_poll, 'monotonic_ns', lambda: now + int(wallet.SHORT_POLL_INTERVAL * 1e9))
+    assert not wallet.recent_wallet_recheck('BTC-USDT')
 
 
 @pytest.mark.asyncio

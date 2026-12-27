@@ -9,6 +9,7 @@ from typing import Callable, Optional
 
 from hummingbot.core.engine_diagnostics import RecorderWriteTiming
 
+MAX_INTENT_BATCH = 10
 MAX_READY_SENDS = 4
 INTENT_PRIORITY_WAIT_SECONDS = .1
 

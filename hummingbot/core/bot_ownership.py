@@ -65,7 +65,7 @@ from hummingbot.core.order_submission_guard import (
 from hummingbot.core.position_scope import checked_position_key
 from hummingbot.core.recovery import gather_venue_proof_reads
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders, reconcile_open_order_visibility
-from hummingbot.core.submission_admission import QueuedIntent, SubmissionAdmission
+from hummingbot.core.submission_admission import MAX_INTENT_BATCH, QueuedIntent, SubmissionAdmission
 from hummingbot.core.utils.read_retry import (
     retry_after,
     retryable_order_read_error,
@@ -91,7 +91,6 @@ ACCOUNT_PATHS = {"/api/v5/account/set-leverage", "/api/v5/account/set-position-m
 INTENT_ADMISSION_RETRY_DELAYS = (.025, .075, .15, .25, .5)
 # Leave transport headroom inside OKX expTime, including after the journal commit.
 MM_SEND_HEADROOM_SECONDS = .250
-MAX_INTENT_BATCH = 10
 # Drain a full burst of admitted orders when their responses are already ready.
 MAX_ORDER_RECEIPT_BATCH = 10
 POSITION_CHECKPOINT_ORDER_WAIT_SECONDS = 1.0
@@ -2983,15 +2982,20 @@ class BotOwnership:
                     continue
                 raise not_found
 
-        workers = [asyncio.create_task(refresh()) for _ in range(min(worker_limit, len(orders)))]
-        try:
-            await asyncio.gather(*workers)
-        finally:
-            # A failed/cancelled read cannot leave sibling network requests
-            # mutating the tracker after the checkpoint caller has returned.
-            for worker in workers:
-                worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+        # Only the cancel barrier entails an extra urgent poll on each ACK.
+        # Keep both mandatory venue proofs independent of the background loop.
+        scope = (connector.shutdown_status_reads(orders)
+                 if cancellation is not None and isinstance(connector, OKXAccountPolling) else nullcontext())
+        with scope:
+            workers = [asyncio.create_task(refresh()) for _ in range(min(worker_limit, len(orders)))]
+            try:
+                await asyncio.gather(*workers)
+            finally:
+                # A failed/cancelled read cannot leave sibling network requests
+                # mutating the tracker after the checkpoint caller has returned.
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
 
     @staticmethod
     async def _open_orders(connector, max_pages=100):

@@ -3,6 +3,7 @@ import asyncio
 import copy
 import re
 
+from hummingbot.core.control_errors import ControlConflict
 from hummingbot.model.decimal_type_decorator import SqliteDecimal
 
 DAY_MS = 86400000
@@ -22,6 +23,18 @@ def _resume_window(window, floor):
 
 
 async def commit_funding_checkpoint(store, owner_uuid, generation, bills, checkpoint):
+    try:
+        await _commit_page(store, owner_uuid, generation, bills, checkpoint)
+    except ControlConflict as error:
+        if error.code != 'funding_checkpoint_deferred':
+            raise
+        # SKIP LOCKED rolled back the entire page. Yield outside the
+        # transaction, then recheck the same owner without another OKX GET.
+        await asyncio.sleep(.05)
+        await _commit_page(store, owner_uuid, generation, bills, checkpoint)
+
+
+async def _commit_page(store, owner_uuid, generation, bills, checkpoint):
     job = asyncio.create_task(asyncio.to_thread(store.commit, owner_uuid, generation, bills, checkpoint))
     try:
         await asyncio.shield(job)

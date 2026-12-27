@@ -20,6 +20,7 @@ from hummingbot.connector.okx_order_status import (
     order_status_data,
 )
 from hummingbot.core.api_throttler.data_types import TaskLog
+from hummingbot.core.bot_ownership import BotOwnership
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
 
@@ -890,3 +891,57 @@ async def test_rotation_cancel_does_not_restart_polling_unknown_create(monkeypat
     await exchange._update_order_status()
     exchange._request_order_status.assert_awaited_once()
     exchange._api_post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+async def test_shutdown_proof_owns_only_its_exact_cancel_reads_until_drained(connector):
+    exchange = connector('', '', '', trading_pairs=[]) if connector is OkxExchange else connector(trading_pairs=[])
+    order, peer = [InFlightOrder(name, 'BTC-USDT', OrderType.LIMIT, TradeType.BUY, Decimal('1'), 100,
+                                 Decimal('100'), exchange_order_id=name, initial_state=OrderState.PENDING_CANCEL)
+                   for name in ('target', 'peer')]
+    for tracked in (order, peer):
+        exchange._order_tracker.start_tracking_order(tracked)
+    exchange._request_order_status = AsyncMock(side_effect=asyncio.TimeoutError)
+    errors = AsyncMock()
+    barrier = asyncio.Future()
+    proof = asyncio.create_task(BotOwnership._refresh_orders(exchange, [order], cancellation=barrier))
+    try:
+        await asyncio.sleep(0)
+        await exchange._read_cancel_statuses([order, peer], errors, after_ack=True)
+        await exchange._update_orders_with_error_handler([order], errors)
+        exchange._request_order_status.assert_awaited_once_with(tracked_order=peer)
+    finally:
+        proof.cancel()
+        await asyncio.gather(proof, return_exceptions=True)
+        barrier.cancel()
+    await exchange._read_cancel_statuses([order], errors, after_ack=True)
+    exchange._request_order_status.assert_awaited_with(tracked_order=order)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+async def test_shutdown_cancel_burst_keeps_both_fresh_proofs_without_urgent_duplicates(connector):
+    exchange = connector('', '', '', trading_pairs=[]) if connector is OkxExchange else connector(trading_pairs=[])
+    orders = [InFlightOrder(str(i), 'BTC-USDT', OrderType.LIMIT, side, Decimal('1'), 100, Decimal('100'),
+                            exchange_order_id=f'venue-{i}', initial_state=OrderState.PENDING_CANCEL)
+              for i, side in enumerate([TradeType.BUY, TradeType.SELL] * 10)]
+    for order in orders:
+        exchange._order_tracker.start_tracking_order(order)
+
+    async def status(tracked_order):
+        return SimpleNamespace(exchange_order_id=tracked_order.exchange_order_id)
+
+    exchange._request_order_status = AsyncMock(side_effect=status)
+    exchange._all_trade_updates_for_order = AsyncMock(return_value=[])
+    exchange._order_tracker.process_order_update = AsyncMock()
+
+    async def cancel():
+        await exchange._read_cancel_statuses(orders, AsyncMock(), after_ack=True)
+
+    await BotOwnership._refresh_orders(exchange, orders, cancellation=asyncio.create_task(cancel()), worker_limit=10)
+    await BotOwnership._refresh_orders(exchange, orders, worker_limit=10)
+    for read in (exchange._request_order_status, exchange._all_trade_updates_for_order):
+        assert read.await_count == 2 * len(orders)
+        for order in orders:
+            assert sum(call.args == (order,) for call in read.await_args_list) == 2

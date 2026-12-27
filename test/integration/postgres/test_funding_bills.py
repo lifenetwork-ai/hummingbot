@@ -17,6 +17,7 @@ from hummingbot.core.funding_sync import (
     RECENT_MS,
     FundingReader,
     FundingSync,
+    commit_funding_checkpoint,
 )
 from hummingbot.model.bot_state_store import BotStateStore, ControlConflict
 from hummingbot.model.db_migration.postgres.runner import bootstrap_postgres
@@ -379,3 +380,48 @@ def test_funding_checkpoint_read_uses_single_query_and_requires_state(funding, m
             FundingBillStore(engine, 'missing', owner_backend_pid=owner.backend_pid).load()
     finally:
         tracer.detach_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('release', [True, False])
+async def test_funding_retries_only_the_rolled_back_page_after_skip_locked(funding, monkeypatch, release):
+    store, owner, engine = funding
+    write = store.commit
+    conflicts = []
+    checkpoint = dict(covered_until_ms=1700000000001)
+
+    def persist(*args):
+        if release and conflicts:
+            return write(*args)
+        with engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            try:
+                return write(*args)
+            except ControlConflict as error:
+                conflicts.append(error.code)
+                assert not store.load()
+                assert blocker.scalar(select(FundingBill.bill_id)) is None
+                raise
+
+    monkeypatch.setattr(store, 'commit', persist)
+    job = commit_funding_checkpoint(store, owner.owner_uuid, owner.generation, [bill()], checkpoint)
+    if release:
+        await job
+        assert conflicts == ['funding_checkpoint_deferred']
+        assert store.load() == checkpoint
+        with engine.connect() as reader:
+            assert reader.execute(select(FundingBill.bill_id)).scalars().all() == ['1']
+    else:
+        with pytest.raises(ControlConflict):
+            await job
+        assert conflicts == ['funding_checkpoint_deferred'] * 2
+
+
+@pytest.mark.asyncio
+async def test_funding_owner_change_is_not_retried(funding, monkeypatch):
+    store, owner, _ = funding
+    write = Mock(wraps=store.commit)
+    monkeypatch.setattr(store, 'commit', write)
+    with pytest.raises(ControlConflict, match='owner changed'):
+        await commit_funding_checkpoint(store, owner.owner_uuid, owner.generation + 1, [bill()], {})
+    write.assert_called_once()

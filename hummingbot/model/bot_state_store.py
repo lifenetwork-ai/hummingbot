@@ -248,9 +248,17 @@ class BotStateStore:
             return result
 
     @trace_runtime('service.checkpoint_write')
-    def _write_liquidity_checkpoint(self, connection, token, payload):
+    def _write_liquidity_checkpoint(self, connection, token, payload, *, expected_token):
         value = cast(bindparam('liquidity_checkpoint_payload', payload), JSONB)
         existing = select(BotLiquidityCheckpoint.bot_id).where(BotLiquidityCheckpoint.bot_id == self.bot_id)
+        if expected_token is not None:
+            # The publication basis already identified this row. Skip a busy
+            # writer and fail the publication if its reference has changed.
+            target = existing.where(BotLiquidityCheckpoint.token == expected_token).with_for_update(skip_locked=True)
+            statement = update(BotLiquidityCheckpoint).where(
+                BotLiquidityCheckpoint.bot_id.in_(target), BotLiquidityCheckpoint.token == expected_token,
+            ).values(token=token, payload=value)
+            return connection.execute(statement.returning(BotLiquidityCheckpoint.bot_id)).first() is not None
         unlocked = existing.with_for_update(skip_locked=True).cte('liquidity_checkpoint_target')
         # The MVCC read distinguishes a missing row from a locked row. The
         # latter must not reach ON CONFLICT, which would wait for its writer.
@@ -320,7 +328,7 @@ class BotStateStore:
             reference = BotState.status[_CHECKPOINT_REF].astext
             statement = select(guard_status, session_status, session_basis.label('session_basis'), BotState.desired_state,
                                halt_basis.label('halt_basis'), reference.label('checkpoint_ref')).where(*authority)
-            if unchanged:
+            if payload is not None:
                 checkpoint_exists = select(BotLiquidityCheckpoint.bot_id).where(
                     BotLiquidityCheckpoint.bot_id == BotState.bot_id, BotLiquidityCheckpoint.token == reference).exists()
                 statement = statement.add_columns(checkpoint_exists.label('checkpoint_exists'))
@@ -370,7 +378,8 @@ class BotStateStore:
             elif payload is not None:
                 token = uuid4().hex
                 try:
-                    written = self._write_liquidity_checkpoint(connection, token, payload)
+                    written = self._write_liquidity_checkpoint(
+                        connection, token, payload, expected_token=previous_token if previous['checkpoint_exists'] else None)
                 except OperationalError as error:
                     if not _optional_statement_timeout(error):
                         raise

@@ -428,12 +428,39 @@ def test_changed_checkpoint_is_packed_without_rebuilding_buckets_in_postgres(own
         event.remove(owned.engine, 'before_cursor_execute', measure)
     assert len(writes) == 1
     statement, size = writes[0]
+    assert 'UPDATE bot_liquidity_checkpoints' in statement
+    assert 'ON CONFLICT' not in statement
     assert 'jsonb_set' not in statement and 'jsonb_build_object' not in statement
     assert size < 80_000
     with owned.engine.connect() as connection:
         assert set(connection.scalar(select(BotLiquidityCheckpoint.payload))) == {'history_zlib_v1'}
     assert BotStateStore(owned.engine, owned.store.bot_id).read()['status'] == status
     assert owned.store.read()['status']['mm_liquidity']['_coverage_buckets']['spot']['1'][2] is True
+
+
+def test_changed_checkpoint_cannot_overwrite_a_replaced_reference(owned, monkeypatch):
+    status = large_status()
+    args = dict(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,
+                version=1, save_balances=False)
+    assert owned.store.publish(**args, status=status)
+    previous = owned.store.read()['heartbeat']
+    status['mm_liquidity']['_coverage_buckets']['spot'].pop('0')
+    write = owned.store._write_liquidity_checkpoint
+
+    def replace(*args, **kwargs):
+        with owned.engine.begin() as connection:
+            connection.execute(update(BotLiquidityCheckpoint).values(token='replacement'))
+        return write(*args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(owned.store, '_write_liquidity_checkpoint', replace)
+        assert not owned.store.publish(**args, status=status)
+    with owned.engine.connect() as connection:
+        assert connection.scalar(select(BotLiquidityCheckpoint.token)) == 'replacement'
+        assert connection.scalar(select(BotState.heartbeat)) == previous
+    # A subsequent publication with a fresh basis repairs the missing reference.
+    assert owned.store.publish(**args, status=status)
+    assert owned.store.read()['status'] == status
 
 
 def test_locked_private_checkpoint_does_not_stall_publication_or_advance_heartbeat(owned):
@@ -472,7 +499,7 @@ def test_unchanged_private_checkpoint_is_reused_only_with_its_durable_reference(
     writes = []
 
     def measure(connection, cursor, statement, parameters, context, executemany):
-        if 'INSERT INTO bot_liquidity_checkpoints' in statement:
+        if 'INSERT INTO bot_liquidity_checkpoints' in statement or 'UPDATE bot_liquidity_checkpoints' in statement:
             writes.append(statement)
 
     status['phase'] = 'waiting_for_mm_readiness'
