@@ -1,12 +1,16 @@
 import asyncio
 from decimal import Decimal
+from test.hummingbot.data_feed.test_order_book_recovery import snapshot, until
+from test.hummingbot.strategy_v2.controllers.test_mm_book_recovery import book
 from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 
+from hummingbot.core.data_type.order_book_tracker import OrderBookTracker
 from hummingbot.core.operational_warnings import PositionCheckpointBusy, PositionCheckpointPending
+from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors_info import PerformanceReport
@@ -290,7 +294,8 @@ async def test_retained_market_uses_existing_public_subscription_and_safe_read_r
     with patch("scripts.v2_with_controllers.asyncio.sleep", new=AsyncMock()):
         await V2WithControllers.initialize_mm_valuations(item)
     assert source._update_trading_rules.await_count == 2
-    item.market_data_provider.acquire_order_books.assert_awaited_once_with("okx_perpetual", ["LIFE-USDT"], item)
+    item.market_data_provider.acquire_order_books.assert_awaited_once_with(
+        "okx_perpetual", ["LIFE-USDT"], item, recovery_max_age=item.config.mm_drawdown_max_data_age_seconds)
 
 
 @pytest.mark.asyncio
@@ -311,7 +316,7 @@ async def test_retained_valuation_completes_drawdown_without_waiting_for_tick(pn
     runtime.mm_valuation_ready = ready.is_set
     runtime.get_all_reports = MagicMock(return_value=item.controller_reports)
 
-    async def acquire(*args):
+    async def acquire(*args, **kwargs):
         ready.set()
         return {"LIFE-USDT": True}
 
@@ -324,12 +329,158 @@ async def test_retained_valuation_completes_drawdown_without_waiting_for_tick(pn
         await item.initialize_mm_valuations()
         await item.drain_mm_drawdown_checkpoint()
     source._update_trading_rules.assert_not_awaited()
-    item.market_data_provider.acquire_order_books.assert_awaited_once_with('okx_perpetual', ['LIFE-USDT'], item)
+    item.market_data_provider.acquire_order_books.assert_awaited_once_with(
+        'okx_perpetual', ['LIFE-USDT'], item, recovery_max_age=item.config.mm_drawdown_max_data_age_seconds)
     assert item.mm_drawdown_ready() is (pnl == '-2')
     if pnl == '-11':
         app.return_value.stop.assert_called_once_with(mm_drawdown_reason='drawdown_global_limit')
     else:
         app.return_value.stop.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_flat_or_actively_traded_positions_do_not_start_retained_book_recovery():
+    item = runner()
+    item.connectors = {'okx': object()}
+    item.executor_orchestrator.positions_held = {
+        'life_spot': [SimpleNamespace(**SCOPE['life_spot'], net_amount_base=Decimal('1'))],
+        'life_perpetual': [SimpleNamespace(**SCOPE['life_perpetual'], net_amount_base=Decimal('0'))],
+    }
+    item.market_data_provider.get_connector_with_fallback = MagicMock()
+    await V2WithControllers.initialize_mm_valuations(item)
+    item.market_data_provider.get_connector_with_fallback.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('name,scale,age', [('okx_perpetual', 1000, 10), ('okx', 1, 6)])
+@pytest.mark.parametrize('response', ['applied', 'queued', 'stale'])
+async def test_quiet_retained_book_requires_fresh_applied_snapshot_for_drawdown(monkeypatch, name, scale, age, response):
+    monkeypatch.setattr('hummingbot.data_feed.order_book_recovery.OrderBookRecovery.POLL_INTERVAL', .005)
+    pair = 'LIFE-USDT'
+    now = 1000.
+    venue_book = book(1000 * scale)
+    read = AsyncMock(side_effect=lambda trading_pair: snapshot(
+        trading_pair, (980 if response == 'stale' else now) * scale))
+    tracker = OrderBookTracker(SimpleNamespace(_order_book_snapshot=read), [pair])
+    tracker.order_books[pair] = venue_book
+    tracker._tracking_message_queues[pair] = asyncio.Queue()
+    source = SimpleNamespace(is_trading_required=False, trading_rules={pair: object()}, trading_pairs=[pair],
+                             order_book_tracker=tracker, get_order_book=tracker.order_books.__getitem__,
+                             get_price_by_type=lambda *_: Decimal('100'))
+    provider = MarketDataProvider({})
+    provider.get_connector_with_fallback = lambda _: source
+    provider.initialize_order_book = AsyncMock(return_value=True)
+    provider.time = lambda: now
+    item = runner(item=V2WithControllers.__new__(V2WithControllers))
+    item.config.mm_drawdown_max_data_age_seconds = Decimal(age)
+    item.market_data_provider = provider
+    item.connectors = {'okx' if name == 'okx_perpetual' else 'okx_perpetual': object()}
+    item._mm_drawdown_bound = True
+    item.controllers['life_spot'].executors_update_event = asyncio.Event()
+    runtime = item.executor_orchestrator = ExecutorOrchestrator.__new__(ExecutorOrchestrator)
+    runtime.strategy = item
+    runtime.active_executors = {}
+    identity = 'life_perpetual' if name == 'okx_perpetual' else 'life_spot'
+    runtime.positions_held = {identity: [SimpleNamespace(connector_name=name, trading_pair=pair,
+                                                         net_amount_base=Decimal('1'), get_position_summary=lambda mid: mid)]}
+
+    def reports():
+        runtime.get_positions_report()
+        return item.controller_reports
+
+    runtime.get_all_reports = reports
+
+    def ready():
+        with patch('time.time', return_value=now):
+            item.update_executors_info()
+            item._control_mm_drawdown()
+            return item.mm_drawdown_ready()
+
+    try:
+        await item.initialize_mm_valuations()
+        watcher = provider._book_recovery
+        assert watcher is not None and watcher.entries[name, pair].users == {item: age}
+        assert ready()
+        read.assert_not_awaited()
+        now += age / 2
+        await until(lambda: read.await_count and not watcher.jobs)
+        read.assert_awaited_once_with(trading_pair=pair)
+        if response == 'applied':
+            router = asyncio.create_task(tracker._order_book_snapshot_router())
+            consumer = asyncio.create_task(tracker._track_single_book(pair))
+            try:
+                await until(lambda: venue_book.snapshot_uid == now * scale)
+            finally:
+                router.cancel()
+                consumer.cancel()
+                await asyncio.gather(router, consumer, return_exceptions=True)
+        else:
+            assert tracker._order_book_snapshot_stream.qsize() == int(response == 'queued')
+        now = 1000 + age + .017
+        assert ready() is (response == 'applied')
+        if response != 'applied':
+            assert item.mm_drawdown_status()['reason_code'] == 'drawdown_report_unavailable'
+    finally:
+        await item.drain_mm_drawdown_checkpoint()
+        provider.stop()
+        await provider.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_retained_valuation_transfers_one_recovery_job_across_profile_switch():
+    name, pair = 'okx_perpetual', 'LIFE-USDT'
+    provider = MarketDataProvider({})
+    provider.initialize_order_book = AsyncMock(return_value=True)
+    provider.remove_order_book = AsyncMock(return_value=True)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def read(trading_pair):
+        entered.set()
+        await resume.wait()
+        return snapshot(trading_pair, 1000000)
+
+    stream = asyncio.Queue()
+    tracker = SimpleNamespace(order_books={pair: book(990000)}, _order_book_snapshot_stream=stream,
+                              data_source=SimpleNamespace(_order_book_snapshot=AsyncMock(side_effect=read)))
+    source = SimpleNamespace(is_trading_required=False, trading_rules={pair: object()}, trading_pairs=[],
+                             order_book_tracker=tracker)
+    provider.get_connector_with_fallback = lambda _: source
+    provider.time = lambda: 1000
+
+    async def start():
+        item = runner(item=V2WithControllers.__new__(V2WithControllers))
+        item.connectors = {'okx': object()}
+        item.market_data_provider = provider
+        position = SimpleNamespace(connector_name=name, trading_pair=pair, net_amount_base=Decimal('1'))
+        item.executor_orchestrator.positions_held = {'life_perpetual': [position, position]}
+        await item.initialize_mm_valuations()
+        return item
+
+    try:
+        old = await start()
+        watcher = provider._book_recovery
+        assert watcher is not None
+        await asyncio.wait_for(entered.wait(), 1)
+        job = watcher.jobs[name, pair]
+        preparation = object()
+        provider.retain_reference_books_for(old, preparation)
+        await provider.release_reference_books_for(old)
+        assert watcher.entries[name, pair].users == {preparation: 10}
+        new = await start()
+        await provider.release_reference_books_for(preparation)
+        assert watcher.entries[name, pair].users == {new: 10}
+        assert watcher.jobs[name, pair] is job
+        resume.set()
+        await until(lambda: stream.qsize() == 1)
+        tracker.data_source._order_book_snapshot.assert_awaited_once()
+        provider.initialize_order_book.assert_awaited_once()
+        await provider.release_reference_books_for(new)
+        await provider.wait_closed()
+        assert not watcher.entries and not watcher.inflight and watcher.task is None
+        provider.remove_order_book.assert_awaited_once_with(name, pair, require_unsubscribe=True)
+    finally:
+        provider.stop()
+        await provider.wait_closed()
 
 
 @pytest.mark.asyncio
@@ -342,7 +493,7 @@ async def test_stop_can_cancel_pending_read_only_valuation_initialization():
         is_trading_required=False, trading_rules={}, _update_trading_rules=AsyncMock())
     entered = asyncio.Event()
 
-    async def waiting(*args):
+    async def waiting(*args, **kwargs):
         entered.set()
         await asyncio.Event().wait()
     item.market_data_provider.acquire_order_books = waiting

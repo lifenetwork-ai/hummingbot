@@ -41,15 +41,28 @@ class OrderBookRecovery:
         if self.task is None:
             self.task = asyncio.create_task(self.run())
 
+    def retain(self, key, current_consumer, next_consumer):
+        """Keep the same in-flight snapshot and freshness budget across a handoff."""
+        state = self.entries.get(key)
+        if state is not None and current_consumer in state.users:
+            state.users[next_consumer] = state.users[current_consumer]
+
     def release(self, consumer):
-        for key, state in list(self.entries.items()):
-            state.users.pop(consumer, None)
-            if not state.users:
-                del self.entries[key]
-                job = self.jobs.pop(key, None)
-                if job is not None:
-                    job.cancel()
-                    self.provider._retain_stopping_task(job)
+        for key in list(self.entries):
+            self.release_pair(key, consumer)
+
+    def release_pair(self, key, consumer):
+        state = self.entries.get(key)
+        if state is None:
+            return
+        state.users.pop(consumer, None)
+        if state.users:
+            return
+        del self.entries[key]
+        job = self.jobs.pop(key, None)
+        if job is not None:
+            job.cancel()
+            self.provider._retain_stopping_task(job)
         if not self.entries:
             self.stop()
 

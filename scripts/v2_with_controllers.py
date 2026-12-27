@@ -383,7 +383,9 @@ class V2WithControllers(StrategyV2Base):
                     source = self.market_data_provider.get_connector_with_fallback(connector)
                     if not source.is_trading_required and pair not in source.trading_rules:
                         await asyncio.wait_for(source._update_trading_rules(), timeout=30)
-                    result = await asyncio.wait_for(self.market_data_provider.acquire_order_books(connector, [pair], self), timeout=30)
+                    result = await asyncio.wait_for(self.market_data_provider.acquire_order_books(
+                        connector, [pair], self, recovery_max_age=self.config.mm_drawdown_max_data_age_seconds),
+                        timeout=30)
                     if not result.get(pair):
                         raise OSError("Retained drawdown valuation is not available")
                 except Exception as error:

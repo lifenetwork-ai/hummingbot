@@ -683,8 +683,9 @@ class MarketDataProvider:
         scope = pair if connector_name == "okx" and connector_name in self.connectors else None
         return self._reference_book_locks.setdefault((connector_name, scope), asyncio.Lock())
 
-    async def acquire_order_books(self, connector_name: str, trading_pairs: List[str], consumer: object):
-        """Acquire reference books through the existing subscription path."""
+    async def acquire_order_books(self, connector_name: str, trading_pairs: List[str], consumer: object,
+                                  *, recovery_max_age: Optional[Decimal] = None):
+        """Lease reference books and optional quiet-book recovery for the same lifetime."""
         async def acquire(pair):
             key = (connector_name, pair)
             async with self._reference_book_lock(connector_name, pair):
@@ -698,6 +699,8 @@ class MarketDataProvider:
                             self._reference_book_owned.add(key)
                         if not await self.initialize_order_book(connector_name, pair):
                             return False
+                    if recovery_max_age is not None:
+                        self.acquire_book_recovery(connector_name, [pair], consumer, recovery_max_age)
                     users.add(consumer)
                     return True
                 finally:
@@ -723,6 +726,8 @@ class MarketDataProvider:
             key = (connector_name, pair)
             async with self._reference_book_lock(connector_name, pair):
                 users = self._reference_book_users.get(key, set())
+                if consumer in users and self._book_recovery is not None:
+                    self._book_recovery.release_pair(key, consumer)
                 users.discard(consumer)
                 if not users and key in self._reference_book_owned:
                     try:
@@ -787,6 +792,8 @@ class MarketDataProvider:
         for key, users in self._reference_book_users.items():
             if current_consumer in users:
                 users.add(next_consumer)
+                if self._book_recovery is not None:
+                    self._book_recovery.retain(key, current_consumer, next_consumer)
                 retained.append(key)
         return retained
 
