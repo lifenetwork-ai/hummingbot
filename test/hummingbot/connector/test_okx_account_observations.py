@@ -3853,6 +3853,62 @@ async def test_spot_wallet_recheck_polls_urgent_orders_without_repeating_healthy
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('pending', [
+    'cancel', 'sent', 'quarantine', 'missing', 'fill', 'terminal', 'conflict', 'none', 'lost', 'replaced',
+])
+async def test_urgent_wallet_poll_distinguishes_recovery_eligibility_from_pending_proof(monkeypatch, pending):
+    from hummingbot.core import order_submission_guard as guard
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+    from hummingbot.core.okx_fill_proof import order_evidence
+    from hummingbot.model.runtime_journal import mark_prepared_order
+
+    connector = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    recovery = SimpleNamespace(quarantined={'0': {}} if pending == 'quarantine' else {})
+    owner = SimpleNamespace(connectors={'okx': connector if pending != 'replaced' else object()},
+                            sent_intents={'0'} if pending == 'sent' else set(),
+                            automatic_recovery=recovery, lost=pending == 'lost')
+    monkeypatch.setattr(guard, '_guard', owner)
+    monkeypatch.setattr(guard, 'postgres_requested', lambda: True)
+    for i in range(20):
+        side = TradeType.BUY if i < 10 else TradeType.SELL
+        state = OrderState.PENDING_CANCEL if i == 0 and pending == 'cancel' else OrderState.OPEN
+        order = InFlightOrder(str(i), 'BTC-USDT', OrderType.LIMIT_MAKER, side, Decimal(1), 1000., Decimal(2),
+                              exchange_order_id=f'venue-{i}', initial_state=state)
+        mark_prepared_order(order, dict(session=['session', 1], credential_fingerprint='offline', reservation={},
+                                        executor=dict(type='position_executor', connector_name='okx', side=side.name,
+                                                      mm_session_id='session', mm_generation=1),
+                                        order=dict(trade_type=side.name, order_type='LIMIT_MAKER', position='NIL')))
+        assert order._managed_recovery_order
+        connector._order_tracker.start_tracking_order(order)
+        order_evidence(order).observe(dict(ordId=order.exchange_order_id, uTime='1000'), OrderState.OPEN, Decimal(0))
+    # Signed progress can precede the tracker callback, including a zero-fill terminal update.
+    evidence = order_evidence(connector.in_flight_orders['0'])
+    if pending == 'fill':
+        evidence.observe(dict(ordId='venue-0', uTime='1001'), OrderState.PARTIALLY_FILLED, Decimal('.1'))
+    elif pending == 'terminal':
+        evidence.observe(dict(ordId='venue-0', uTime='1001'), OrderState.CANCELED, Decimal(0))
+    elif pending == 'conflict':
+        evidence.unresolved_ids.add('unknown-fill')
+    elif pending == 'missing':
+        connector._order_tracker._order_not_found_records['0'] = 1
+    connector._poll_order_fills = AsyncMock()
+    connector._request_order_status = AsyncMock()
+    connector._order_tracker.process_order_update = Mock()
+    await connector._update_order_status(urgent_only=True)
+    expected = [] if pending == 'none' else ['0']
+    if pending in ('lost', 'replaced'):
+        expected = sorted(connector.in_flight_orders)
+    statuses = connector._request_order_status.await_args_list
+    assert sorted(call.args[0].client_order_id for call in connector._poll_order_fills.await_args_list) == expected
+    assert sorted(call.kwargs['tracked_order'].client_order_id for call in statuses) == expected
+    assert connector._wallet_read_metrics.open_peers_skipped == 20 - len(expected)
+    connector._poll_order_fills.reset_mock()
+    connector._request_order_status.reset_mock()
+    await connector._update_order_status()
+    assert connector._poll_order_fills.await_count == connector._request_order_status.await_count == 20
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('age, fresh', [
     (0, True), (.001, True), (60, True), (60.001, False), (-.001, False), (None, False),
 ])

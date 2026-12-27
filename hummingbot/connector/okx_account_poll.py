@@ -390,12 +390,14 @@ class OKXAccountPolling:
         # cancel. Keep late fills and all unresolved orders on the same path.
         selected = active
         if urgent_only:
+            from hummingbot.core.order_submission_guard import managed_order_needs_wallet_poll
+
             selected = {key: order for key, order in active.items()
                         if order.current_state != OrderState.OPEN or not order.exchange_order_id
                         or order.executed_amount_base != 0
                         or getattr(order, '_restored_fill_receipts_pending', False)
-                        or getattr(order, '_managed_recovery_order', False)
-                        or tracker.order_needs_short_status_poll(order)}
+                        or tracker.order_needs_short_status_poll(order)
+                        or managed_order_needs_wallet_poll(self, order)}
             self._wallet_read_metrics.urgent_polls += 1
             self._wallet_read_metrics.open_peers_skipped += len(active) - len(selected)
         canceling = {key: order for key, order in selected.items()

@@ -192,6 +192,11 @@ class OrderEvidence:
         """A signed observation vetoes rejection even before the tracker applies it."""
         return bool(self.latest or self.minimum or self.trades or self.conflicts or self.unresolved_ids)
 
+    def matches_unfilled(self, exchange_id, state):
+        latest = self.latest
+        return (latest is not None and latest.exchange_id == exchange_id and latest.state == state
+                and not (latest.filled or self.minimum or self.trades or self.unresolved_ids or self.conflicts))
+
     @property
     def snapshot(self):
         # Entries are append-only. Compare without copying history under the recorder lock.

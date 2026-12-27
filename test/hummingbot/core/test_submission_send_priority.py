@@ -6,7 +6,7 @@ import pytest
 
 from hummingbot.core import order_submission_guard as gates
 from hummingbot.core.bot_ownership import BotOwnership
-from hummingbot.core.submission_admission import QueuedWrite
+from hummingbot.core.submission_admission import MAX_READY_SENDS, QueuedWrite
 
 
 class FIFOAdmission(asyncio.Lock):
@@ -121,10 +121,41 @@ async def test_claiming_batch_does_not_skip_an_intervening_recorder_write(final)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('size', [MAX_READY_SENDS, MAX_READY_SENDS + 1])
+async def test_open_batch_crosses_at_most_one_contiguous_ready_burst(size):
+    gate = BotOwnership(None, 'test').submission_admission
+    granted = []
+    ack = QueuedWrite()
+
+    async def send(index):
+        async with gate.write('final_authority', final=True):
+            granted.append(index)
+
+    async def acknowledge():
+        if await gate.acquire(final=True, work=ack, operation='open_ack'):
+            granted.append('ack')
+            gate.release()
+
+    async with gate:
+        tasks = [asyncio.create_task(send(index)) for index in range(size)]
+        tasks.append(asyncio.create_task(acknowledge()))
+        await asyncio.sleep(0)
+        peers = gate.take_work(9, final=True, across_send_write=True)
+        for work, future in peers:
+            assert work is ack
+            future.set_result(None)
+    await asyncio.gather(*tasks)
+    assert ack.claimed == (size <= MAX_READY_SENDS)
+    assert granted == list(range(size)) + ([] if ack.claimed else ['ack'])
+    assert not gate.locked()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('first,second', [('transport_receipt', 'transport_receipt'),
                                           ('final_authority', 'transport_receipt'),
-                                          ('transport_receipt', 'final_authority')])
-async def test_open_batch_only_crosses_one_send_writer_and_keeps_its_next_turn(first, second):
+                                          ('transport_receipt', 'final_authority'),
+                                          ('final_authority', 'final_authority')])
+async def test_open_batch_never_crosses_a_second_group_of_send_writers(first, second):
     gate = BotOwnership(None, 'test').submission_admission
     first_ack, last_ack = QueuedWrite(), QueuedWrite()
     granted = []

@@ -41,7 +41,7 @@ class SubmissionAdmission:
         self._admissions, self._sends, self._intent_writes = deque(), deque(), deque()
         self._queued_writes = {}
         self._intent_since = {}
-        self._send_write_waiters = set()
+        self._send_write_waiters = {}
         self._deferred_authorities = set()
         self._owed_intent = None
         self._send_streak = 0
@@ -66,7 +66,7 @@ class SubmissionAdmission:
             self._queued_writes[future] = work
         send_write = final and operation in ('transport_receipt', 'final_authority')
         if send_write:
-            self._send_write_waiters.add(future)
+            self._send_write_waiters[future] = operation
         # A prepared send can be in the ordinary FIFO behind a tracker
         # update. Remember only those that preceded the waiting intent.
         deferred = queue is self._admissions and operation == 'final_authority' and not self._intent_writes
@@ -111,33 +111,39 @@ class SubmissionAdmission:
             if deferred:
                 self._deferred_authorities.discard(future)
             if send_write:
-                self._send_write_waiters.discard(future)
+                self._send_write_waiters.pop(future, None)
 
     def take_work(self, maximum, compatible=None, *, final=False, across_send_write=False):
-        """Collect ready peers, optionally across one receipt or final authority writer."""
+        """Collect peers across at most one receipt or one contiguous burst of final checks."""
         queue = self._sends if final else self._admissions
         peers = []
-        interleaved = None
+        interleaved = []
+        can_cross = across_send_write
         try:
             while queue and len(peers) < maximum:
                 future = queue[0]
                 if future.done():
                     queue.popleft()
                     continue
-                if across_send_write and interleaved is None and future in self._send_write_waiters:
-                    interleaved = queue.popleft()
+                if can_cross and future in self._send_write_waiters:
+                    authority = self._send_write_waiters[future] == 'final_authority'
+                    if interleaved and not authority:
+                        break
+                    interleaved.append(queue.popleft())
+                    can_cross = authority and len(interleaved) < MAX_READY_SENDS
                     continue
                 work = self._queued_writes.get(future)
                 if work is None or compatible is not None and not compatible(work):
                     break
+                if interleaved:
+                    can_cross = False
                 queue.popleft()
                 work.claimed = True
                 if work.on_claim is not None:
                     work.on_claim()
                 peers.append((work, future))
         finally:
-            if interleaved is not None:
-                queue.appendleft(interleaved)
+            queue.extendleft(reversed(interleaved))
         return peers
 
     def _wake_next(self):

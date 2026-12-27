@@ -330,6 +330,21 @@ def acknowledged_managed_order(order):
             and not order.is_pending_create and not unresolved_submission(order.client_order_id))
 
 
+def managed_order_needs_wallet_poll(connector, order):
+    """Recovery eligibility persists after ACK. Only skip a peer under its current owner."""
+    if not getattr(order, '_managed_recovery_order', False):
+        return False
+    if (not acknowledged_managed_order(order) or _guard.lost
+            or _guard.connectors.get(connector.name) is not connector):
+        return True
+    if order.client_order_id in _guard.automatic_recovery.quarantined:
+        return True
+    # The tracker may still say OPEN while a signed update awaits persistence.
+    evidence = getattr(order, '_recovery_evidence', None)
+    return (evidence is not None and evidence.has_observation
+            and not evidence.matches_unfilled(order.exchange_order_id, OrderState.OPEN))
+
+
 def scoped_sell_wait(connector_name, pair):
     if (connector_name == 'okx' and postgres_requested() and _guard is not None
             and getattr(_guard, 'scoped_recovery_enabled', False) is True):

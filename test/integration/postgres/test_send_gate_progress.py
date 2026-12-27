@@ -351,6 +351,27 @@ async def acknowledged_sell(native, identity):
     return native.market.in_flight_orders[identity]
 
 
+def test_wallet_recheck_skips_managed_peers_after_durable_ack(native, monkeypatch):
+    market = native.market
+    fills, status = AsyncMock(), AsyncMock()
+
+    async def exercise():
+        peer = await acknowledged_sell(native, 'peer')
+        cancel = await acknowledged_sell(native, 'cancel')
+        assert peer._managed_recovery_order and cancel._managed_recovery_order
+        assert peer.client_order_id not in native.owner.sent_intents
+        cancel.current_state = OrderState.PENDING_CANCEL
+        monkeypatch.setattr(market, '_poll_order_fills', fills)
+        monkeypatch.setattr(market, '_request_order_status', status)
+        monkeypatch.setattr(market._order_tracker, 'process_order_update', MagicMock())
+        await market._update_order_status(urgent_only=True)
+        fills.assert_awaited_once_with(cancel)
+        status.assert_awaited_once_with(tracked_order=cancel)
+        assert market._wallet_read_metrics.open_peers_skipped == 1
+
+    native.loop.run_until_complete(exercise())
+
+
 @pytest.mark.parametrize('failure', ['ownership', 'transport', 'http'])
 def test_cancel_only_marks_the_order_uncertain_if_the_request_could_reach_okx(native, monkeypatch, failure):
     identity = 'cancel-proof'

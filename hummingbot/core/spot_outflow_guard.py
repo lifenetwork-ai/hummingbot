@@ -504,9 +504,7 @@ class SpotOutflowGuard:
                     or order.current_state != OrderState.CANCELED):
                 return None
             evidence = getattr(order, '_recovery_evidence', None)
-            latest = evidence.latest if evidence else None
-            if (not latest or latest.state != OrderState.CANCELED or latest.exchange_id != order.exchange_order_id
-                    or latest.filled or evidence.minimum or evidence.trades or evidence.unresolved_ids or evidence.conflicts):
+            if evidence is None or not evidence.matches_unfilled(order.exchange_order_id, OrderState.CANCELED):
                 return None
             if retired_buys and key in retired_buys:
                 if retired_buys[key] is not order:

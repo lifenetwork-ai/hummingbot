@@ -19,6 +19,7 @@ from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 from hummingbot.core.event.event_forwarder import EventForwarder
 from hummingbot.core.event.events import MarketEvent
 from hummingbot.core.order_submission_guard import session_order_scope
+from hummingbot.core.submission_admission import MAX_READY_SENDS
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.db_migration.postgres.connection import _OBSERVATION_ENGINE
 from hummingbot.model.order import Order
@@ -109,10 +110,11 @@ def test_ready_send_passes_admission_waiting_on_recorder(native, monkeypatch):
     assert not native.store.read()['recovery_state'].get('halt')
 
 
-@pytest.mark.parametrize('interleave', ['none', 'receipt', 'authority'])
+@pytest.mark.parametrize('interleave', ['none', 'receipt', 'authority', 'authority_burst'])
 @pytest.mark.parametrize('size', [2, 10])
 def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native, monkeypatch, interleave, size):
     ids = tuple(f'private-open-{index}' for index in range(size))
+    authorities = {'authority': 1, 'authority_burst': MAX_READY_SENDS}.get(interleave, 0)
     receipt_id = 'http-response'
     submitted_ids = (*ids, receipt_id) if interleave == 'receipt' else ids
     dispatched, all_dispatched = set(), native.loop.create_future()
@@ -168,19 +170,22 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
             assert done == {all_dispatched}, f"Submission ended before ACK barrier, dispatched={dispatched}"
             queued_writes = []
             async with slot:
-                if interleave != 'authority':
+                if not authorities:
                     queued_writes.append(asyncio.create_task(ordinary_write()))
                     await asyncio.sleep(0)
-                # Queue a response or a final send check between the first two private OPEN events.
+                # Queue a response or final send checks between the first two private OPEN events.
                 acks = []
                 for index, identity in enumerate(ids):
                     if index == 1:
                         if interleave == 'receipt':
                             release_receipt.set()
                             await asyncio.wait_for(interleaved_queued.wait(), 3)
-                        elif interleave == 'authority':
-                            queued_writes.append(asyncio.create_task(final_authority(), name='interleaved-final-authority'))
-                            await asyncio.wait_for(interleaved_queued.wait(), 3)
+                        elif authorities:
+                            for _ in range(authorities):
+                                interleaved_queued.clear()
+                                queued_writes.append(asyncio.create_task(
+                                    final_authority(), name='interleaved-final-authority'))
+                                await asyncio.wait_for(interleaved_queued.wait(), 3)
                             queued_writes.append(asyncio.create_task(ordinary_write()))
                     acks.append(native.market._order_tracker.process_order_update(OrderUpdate(
                         trading_pair='LIFE-USDT', update_timestamp=time.time(), new_state=OrderState.OPEN,
@@ -197,7 +202,7 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
     monkeypatch.setattr(native.recorder, '_persist_order_acknowledgements', persist_acks)
     native.loop.run_until_complete(asyncio.wait_for(exercise(), 10))
     assert ordinary_observations == [[False] * size]
-    assert authority_observations == ([[False] * size] if interleave == 'authority' else [])
+    assert authority_observations == [[False] * size] * authorities
     assert writes == ([ids, (receipt_id,)] if interleave == 'receipt' else [ids])
     assert native.transport.call.await_count == len(submitted_ids)
     assert not slot.locked()
