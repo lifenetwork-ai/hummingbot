@@ -1,7 +1,6 @@
 """Exercise the managed Spot ladder through real controller proposals and executor reports."""
 from test.hummingbot.connector.test_okx_account_observations import read_wallet
-from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import seed_lifecycle
-from test.hummingbot.strategy_v2.controllers.test_spot_wallet_retention import ladder
+from test.hummingbot.strategy_v2.controllers.test_spot_wallet_retention import acknowledge, ladder, pending
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,21 +12,6 @@ from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.submission_admission import MAX_READY_SENDS
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
-from hummingbot.strategy_v2.models.executors import TrackedOrder
-
-
-def pending(monkeypatch, state, action):
-    action.executor_config.controller_id = action.controller_id
-    entry = seed_lifecycle(monkeypatch, state.controller, action.executor_config)
-    order = entry.order
-    order.client_order_id = action.executor_config.id
-    order.exchange_order_id = None
-    order.current_state = OrderState.PENDING_CREATE
-    entry.executor._open_order = TrackedOrder(order.client_order_id)
-    entry.executor.get_in_flight_order = lambda *args: order
-    state.connector.in_flight_orders[order.client_order_id] = order
-    state.levels.append(entry)
-    return entry
 
 
 async def expired_ladder(monkeypatch, *, buys=10, expired=slice(None)):
@@ -47,10 +31,32 @@ async def expired_ladder(monkeypatch, *, buys=10, expired=slice(None)):
 
 
 @pytest.mark.asyncio
-async def test_one_native_batch_is_not_split(monkeypatch):
-    state = await ladder(monkeypatch, buys=10)
-    assert len(await state.run()) == 10
-    assert not state.controller.spot_depth_waiting
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_one_side_reopens_against_ten_working_peers_without_flooding_the_writer(monkeypatch, side):
+    state = await cold_ladder(monkeypatch, recent=False)
+    controller = state.controller
+    original = controller._admit_candidate
+    # The opposite side opens first, e.g. while the BUY outflow limit is binding.
+
+    def admit(connector, budget, config, **kwargs):
+        if config.side != side:
+            return original(connector, budget, config, **kwargs)
+
+    monkeypatch.setattr(controller, '_admit_candidate', admit)
+    for direction in (TradeType.SELL if side == TradeType.BUY else TradeType.BUY, side):
+        seen = []
+        for size in (4, 4, 2):
+            wave = await state.run()
+            assert len(wave) == size
+            assert all(a.executor_config.side == direction for a in wave)
+            seen.extend(a.executor_config.level_id for a in wave)
+            entries = [pending(monkeypatch, state, a) for a in wave]
+            assert not await state.run()
+            for entry in entries:
+                acknowledge(entry)
+        assert seen == [f'{direction.name.lower()}_{i}' for i in range(10)]
+        monkeypatch.setattr(controller, '_admit_candidate', original)
+    assert not controller.spot_depth_waiting
 
 
 async def cold_ladder(monkeypatch, *, recent):
@@ -87,9 +93,7 @@ async def test_cold_depth_stays_bounded_until_real_acknowledgements(monkeypatch,
             break
         assert state.controller.spot_depth_waiting
         entry = waiting.pop(0)
-        entry.order.exchange_order_id = 'venue-' + entry.order.client_order_id
-        entry.order.current_state = OrderState.OPEN
-        entry.executor._open_order.order = entry.order
+        acknowledge(entry)
         wave = await state.run()
         assert len(wave) == 1
     assert not state.controller.spot_depth_waiting
@@ -176,7 +180,7 @@ async def test_eight_expired_sells_and_one_missing_level_rebuild_once(monkeypatc
     state = await expired_ladder(monkeypatch, buys=1, expired=slice(1, 9))
     c = state.controller
     seen = set()
-    for size in (MAX_READY_SENDS, 9 - MAX_READY_SENDS):
+    for size in (MAX_READY_SENDS, MAX_READY_SENDS, 1):
         wave = await state.run()
         assert len(wave) == size
         assert c.quote_diagnostics['proposed'] == {'SELL': size, 'BUY': 0}
@@ -248,7 +252,7 @@ async def test_early_cancel_ack_cannot_end_rebuild_before_the_rest_retire(monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('confirmed', [False, True])
-async def test_tail_requires_ack_of_current_batch_not_a_resting_peer(monkeypatch, confirmed):
+async def test_one_ack_only_opens_one_slot_even_for_a_short_tail(monkeypatch, confirmed):
     state = await expired_ladder(monkeypatch, buys=1, expired=slice(1, 9))
     first = await state.run()
     entries = [pending(monkeypatch, state, action) for action in first]
@@ -256,4 +260,4 @@ async def test_tail_requires_ack_of_current_batch_not_a_resting_peer(monkeypatch
         entries[0].order.current_state = OrderState.OPEN
         entries[0].order.exchange_order_id = 'venue-confirmed'
     tail = await state.run()
-    assert len(tail) == (9 - MAX_READY_SENDS if confirmed else 0)
+    assert len(tail) == int(confirmed)

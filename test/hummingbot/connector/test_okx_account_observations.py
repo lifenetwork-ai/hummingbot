@@ -3559,7 +3559,7 @@ async def test_signed_recheck_after_cash_change_can_cover_usdt_marks_during_io(c
 @pytest.mark.asyncio
 @pytest.mark.parametrize('asset', ['USDT', 'BTC'])
 @pytest.mark.parametrize('case', ['echo', 'changed', 'roundtrip', 'tie', 'stale', 'different', 'prior_differs',
-                                  'prior_frozen', 'prior_clock', 'fill', 'sibling', 'excess'])
+                                  'prior_frozen', 'prior_clock', 'fill', 'sibling', 'excess', 'valuation', 'valuation_fill', 'valuation_frozen', 'valuation_cash'])
 async def test_wallet_recheck_after_second_debit_covers_only_a_verified_echo(monkeypatch, asset, case):
     """00592 timing pattern with synthetic amounts and a 300 ms retention deadline."""
     connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
@@ -3598,8 +3598,17 @@ async def test_wallet_recheck_after_second_debit_covers_only_a_verified_echo(mon
         if len(reads) == 2:
             if case == 'roundtrip':
                 await frame(1350, first)
-            await frame(1397, first if case == 'changed' else final)
-            if case == 'fill':
+            if case.startswith('valuation'):
+                if case == 'valuation_cash':
+                    await frame(1350, first)
+                latest = dict(final, eq='9.99')
+                if case == 'valuation_frozen':
+                    latest['frozenBal'] = '2'
+                await frame(1397, latest)
+            else:
+                latest = final
+                await frame(1397, first if case == 'changed' else final)
+            if case in ('fill', 'valuation_fill'):
                 connector.request_fill_confirmation(1)
             elif case == 'sibling':
                 other = 'BTC' if asset == 'USDT' else 'USDT'
@@ -3608,7 +3617,7 @@ async def test_wallet_recheck_after_second_debit_covers_only_a_verified_echo(mon
                 assert connector.balance_faults[asset].retention_deadline_ns == deadline
             now = 1_420_000_000
             stamp = {'tie': '1397', 'stale': '1396'}.get(case, '1410')
-            row = first if case in ('different', 'changed') else final
+            row = first if case in ('different', 'changed') else latest
             return dict(code='0', data=[dict(uTime=stamp, details=[row])])
         now = 1_530_000_000
         return dict(code='0', data=[dict(uTime='1520', details=[cash(asset, 7, 1510)])])
@@ -3625,11 +3634,69 @@ async def test_wallet_recheck_after_second_debit_covers_only_a_verified_echo(mon
     finally:
         connector._active_poll_notifier = None
     assert waiter.is_set() and not connector.balance_faults
-    assert len(reads) == (2 if case == 'echo' else 3)
-    assert connector._wallet_read_metrics.fields(now)['wallet_retry_matches_total'] == int(case == 'echo')
-    if case == 'echo':
+    verified = case == 'echo' or (asset == 'USDT' and case == 'valuation')
+    assert len(reads) == (2 if verified else 3)
+    assert connector._wallet_read_metrics.fields(now)['wallet_retry_matches_total'] == int(verified)
+    if verified:
         assert now < deadline
         assert not admission_balance(connector, asset).covers(1.2, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('last_frame', ['mark', 'cash', 'roundtrip', 'reading_fill'])
+async def test_three_usdt_frames_before_retention_deadline(monkeypatch, last_frame):
+    """Replay 00608 frame/receipt offsets with synthetic amounts. Logs contain no balances."""
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    now = 1_000_000_000
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+    original = cash('USDT', 10, 1000)
+    await read_wallet(connector, 1100, original)
+    first = dict(original, availBal='9', availEq='9', frozenBal='0.5')
+    second = dict(original, availBal='7', availEq='7', frozenBal='2.5')
+    last = first if last_frame == 'cash' else dict(second, eq='9.99')
+
+    async def frame(offset, stamp, row):
+        nonlocal now
+        now = (1200 + offset) * 1_000_000
+        await private_account_update(connector, dict(uTime=str(stamp), details=[row]))
+
+    poll = connector._active_poll_notifier = connector._poll_notifier
+    await frame(0, 1200, first)
+    deadline = connector.balance_faults['USDT'].retention_deadline_ns
+    reads = []
+
+    async def request(**kwargs):
+        nonlocal now
+        reads.append(now)
+        assert not admission_balance(connector, 'USDT').trusted
+        if len(reads) == 1:
+            await frame(81, 1306, second)
+            if last_frame == 'reading_fill':
+                connector.request_fill_confirmation(now)
+            now = 1_305_000_000
+            return dict(code='0', data=[dict(uTime='1320', details=[second])])
+        if len(reads) == 2:
+            if last_frame == 'roundtrip':
+                await frame(140, 1360, first)
+            await frame(176, 1401, last)
+            if last_frame == 'reading_fill':
+                assert connector._reading_fill_checks and not connector._fill_confirmation_pending
+            assert connector.balance_faults['USDT'].retention_deadline_ns == deadline
+            now = 1_400_000_000
+            return dict(code='0', data=[dict(uTime='1420', details=[last])])
+        assert len(reads) == 3
+        now = 1_530_000_000
+        return dict(code='0', data=[dict(uTime='1530', details=[cash('USDT', 7, 1510)])])
+
+    connector._api_get = request
+    now += 6_000_000
+    try:
+        await poll.read(connector._update_balances)
+    finally:
+        connector._active_poll_notifier = None
+    assert len(reads) == (2 if last_frame == 'mark' else 3)
+    assert (now < deadline) == (last_frame == 'mark')
+    assert not connector.balance_faults
 
 
 @pytest.mark.asyncio

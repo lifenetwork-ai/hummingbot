@@ -757,6 +757,13 @@ a return to zero requires a post-dispute signed read before new orders can use
 the wallet. A changed cash principal, missing evidence, an overstatement or an
 expired deadline still blocks retention under the corresponding safety checks.
 
+During a USDT retry, an equity-only update can be confirmed without a
+third request if both signed observations agree on cash, availability
+and frozen funds, and the latest signed response matches the full private
+row with a strictly newer envelope. The split must have remained unchanged
+since before the retry. Any outstanding fill verification blocks this
+shortcut. No update extends the original 300 ms retention deadline.
+
 The same comparison applies to the Spot base asset. If any signed or private
 row shows a shortfall in the cash split, the lowest free cash or available
 equity seen across the dispute must cover every SELL again, including the
@@ -819,23 +826,28 @@ the same wallet deadline. A late fill still triggers a check of the entire
 affected side. Invalid timestamps or a session mismatch still invalidate the
 whole retention plan.
 
-When a wallet recheck withdraws at least four levels for `quote_refresh`
-together, the controller initially allows four outstanding entries across
-both sides. If all slots belong to one side, the other can submit one eligible
-entry. An entry without a tracker ID still occupies a slot. Acknowledgments
-request a coalesced executor report. Once all withdrawals retire and a
-current batch entry is confirmed open, the controller can submit the final
-five or fewer levels together. Each turn recomputes deferred levels and
-rechecks funds and prices. The dashboard reports
-`proposal_pending_confirmation` while levels wait. This can restore the first
-quote sooner at the cost of a longer full rebuild.
+Managed Spot depth uses one window for startup, profile changes, refreshes,
+fill replacements and a single side reopening against working quotes. It
+targets four outstanding entries across both sides, or two when opening
+after a recent wallet recheck. An entry counts before it gets a tracker ID.
+An acknowledged OPEN frees one slot, even for a short tail. If all slots
+belong to one side, the opposite side can submit one eligible entry.
+Withdrawals do not wait for a free slot.
 
-When opening more than four eligible levels from an empty managed Spot
-ladder, the controller alternates sides and prioritizes the highest bid and
-lowest ask subject to inventory rules. It targets four outstanding entries,
-or two after a recent wallet recheck. The same exception for an unrepresented
-side applies. A confirmed entry frees one slot, even for a short tail.
-Wallet withdrawal pacing and verified fill handoffs take precedence.
+The controller alternates sides under contention and favors the highest
+bid and lowest ask within each side, subject to inventory and verified fill
+priority. A queued replacement consumes priority only for its own level.
+Each turn recomputes deferred levels and checks funds and prices again.
+The dashboard reports `proposal_pending_confirmation` while levels wait.
+
+Up to four consecutive prepared Spot makers on the same pair and session
+can share a PostgreSQL authority read and reuse an idle connection. A
+different writer, a newer outflow projection or evidence older than 50 ms
+requires a fresh read. Each order still needs its own admission, durable
+send marker and dispatch check. A shared observation requires the marker
+to verify the control row version and exact pending order set. If that
+conditional update affects zero rows, the writer can repeat admission once
+with a fresh read. An unknown commit outcome never allows this retry.
 
 The recorder can group compatible OPEN acknowledgments already waiting
 across one contiguous group of up to four final checks and transport writes

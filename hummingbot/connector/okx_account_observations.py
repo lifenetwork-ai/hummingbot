@@ -228,6 +228,7 @@ class _BalanceFault(NamedTuple):
     retention_failure: str | None = None
     cash_hold: _SpotCashHold | None = None
     amounts_since_ns: int | None = None
+    cash_split_since_ns: int | None = None
     allocation_since_ns: int | None = None
     usdt_mark_only: bool = False
     usdt_cash_capped: bool = False
@@ -735,7 +736,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
         retention_read_ns = None
         failure = 'frame_not_newer'
     cash_hold = None
-    amounts_since_ns = allocation_since_ns = None
+    amounts_since_ns = allocation_since_ns = cash_split_since_ns = None
     usdt_mark_only = usdt_cash_capped = False
     if retention_read_ns:
         # New envelopes always advance the venue fence. Remember when these
@@ -745,6 +746,12 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                     and previous.private_conflict.native_ms == private_conflict.native_ms)
         if same_row:
             amounts_since_ns = previous.amounts_since_ns
+        cash_split_since_ns = amounts_since_ns
+        if previous and asset == 'USDT' and previous.private_conflict.native_ms == private_conflict.native_ms:
+            before, after = dict(previous.private_conflict.amounts), dict(private_conflict.amounts)
+            if (before['frozenBal'] == after['frozenBal']
+                    and _available_change(before, after) in ('unchanged', 'equity')):
+                cash_split_since_ns = previous.cash_split_since_ns
         if previous is None and asset in snapshot.spot_cash_gaps:
             signed = connector.account_balance_observations.get(asset, {})
             cash_hold = _SpotCashHold.from_row(signed, snapshot.spot_cash_gaps[asset])
@@ -776,6 +783,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                                   confirmation, signed_dispute, retention_read_ns, retention_started_ns=retention_started_ns,
                                   retention_snapshot=connector.balance_snapshot if retention_read_ns else None,
                                   retention_failure=failure, cash_hold=cash_hold, amounts_since_ns=amounts_since_ns,
+                                  cash_split_since_ns=cash_split_since_ns,
                                   allocation_since_ns=allocation_since_ns, usdt_mark_only=usdt_mark_only,
                                   usdt_cash_capped=usdt_cash_capped)
 
@@ -886,15 +894,19 @@ def _conflict_amounts(connector, details):
 
 def _repeated_signed_allocation(connector, asset, fault, started_ns):
     """A retry may cover an echo only if the preceding REST row also agrees."""
-    if (connector._fill_confirmation_pending or fault.cash_hold.max_excess
-            or fault.amounts_since_ns is None or started_ns <= fault.amounts_since_ns):
+    # USDT valuation can move during a retry. Both signed rows must still
+    # corroborate the uninterrupted cash allocation and frozen amount.
+    since = fault.cash_split_since_ns if asset == 'USDT' else fault.amounts_since_ns
+    if (_spot_fill_checks(connector) != frozenset() or fault.cash_hold.max_excess
+            or since is None or started_ns <= since):
         return False
     # The published row omits frozenBal. With identical cash and availability,
     # the exact signed cash gap also proves the same frozen amount.
     amounts = dict(fault.private_conflict.amounts)
     previous = connector.account_balance_observations.get(asset, {})
     _, gap = _cash_split_and_gap(connector, asset, amounts)
-    return (_available_change(previous, amounts) == 'unchanged'
+    change = _available_change(previous, amounts)
+    return ((change == 'unchanged' or asset == 'USDT' and change == 'equity')
             and _cash_gap_match(connector.balance_snapshot, asset, gap) is True)
 
 

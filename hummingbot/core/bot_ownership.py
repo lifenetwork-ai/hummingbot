@@ -65,7 +65,7 @@ from hummingbot.core.order_submission_guard import (
 from hummingbot.core.position_scope import checked_position_key
 from hummingbot.core.recovery import gather_venue_proof_reads
 from hummingbot.core.startup_order_reconciliation import UntrackedOpenOrders, reconcile_open_order_visibility
-from hummingbot.core.submission_admission import MAX_INTENT_BATCH, QueuedIntent, SubmissionAdmission
+from hummingbot.core.submission_admission import MAX_INTENT_BATCH, QueuedIntent, QueuedSendRead, SubmissionAdmission
 from hummingbot.core.utils.read_retry import (
     retry_after,
     retryable_order_read_error,
@@ -144,12 +144,41 @@ class OwnershipLost(SubmissionBlocked):
         self.diagnostic = dict(reason_code=reason_code, **(diagnostic or {}))
 
 
+class _SharedReadExpired(SessionSubmissionBlocked):
+    """The conditional UPDATE positively affected zero rows. No marker was written."""
+
+
+# Only a read optimization. An aged peer always takes the normal fresh read.
+MAX_SEND_READ_AGE_SECONDS = .05
+
+
 class _SendConnection:
     """One checkout used sequentially by the authority read and marker workers."""
 
     def __init__(self):
         self.connection = None
         self.confirmed_marker = None
+        self.send_read = None
+        self.peer_ids = ()
+        self.read_at = None
+        self.observation = None
+        self.successor = None
+        self.closed = False
+
+    @contextmanager
+    def marker_connection(self, connection):
+        # A cohort can pass an idle, validated checkout to the next writer.
+        # Never pass an open transaction, an error or a marker receipt.
+        try:
+            with _ownership_autocommit(connection) as implicit:
+                yield
+        except BaseException:
+            connection.close()
+            raise
+        if implicit and self.successor is not None and not connection.closed and not connection.invalidated:
+            self.connection = connection
+        else:
+            connection.close()
 
     def take(self):
         connection, self.connection = self.connection, None
@@ -161,7 +190,23 @@ class _SendConnection:
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *_):
+    async def transfer_idle_checkout(self):
+        # Resolve cancellation of a queued peer *before* the last dispatch
+        # check. No cleanup await may intervene between that check and transport.
+        peer = self.successor
+        if self.connection is not None and peer is not None and not peer.closed and peer.connection is None:
+            peer.connection = self.take()
+        else:
+            await self.release_checkout()
+
+    async def __aexit__(self, error_type, *_):
+        self.closed = True
+        self.send_read = None
+        if error_type is not None and self.successor is not None:
+            self.successor.observation = None
+        await self.release_checkout()
+
+    async def release_checkout(self):
         if self.connection is not None:
             from hummingbot.connector.markets_recorder import MarketsRecorder
 
@@ -495,7 +540,7 @@ class BotOwnership:
         return await self._wait_owner_read()
 
     def _owner_read_statement(self, *, identity_only=False, include_pending=False, order_authority=False,
-                              isolated_order_id=None, send_order_id=None, pooled=False):
+                              isolated_order_id=None, send_order_id=None, pooled=False, peer_ids=()):
         columns = "pg_backend_pid() AS backend_pid" if identity_only else """
             b.bot_id, b.config_file_path, b.config_type, b.desired_state, b.control_version,
             b.acknowledged_version, b.owner_uuid, b.owner_generation, b.heartbeat, b.revision,
@@ -542,6 +587,11 @@ class BotOwnership:
             columns += """, (SELECT a.context FROM public.submission_attempts a
                 WHERE a.order_id=:send_order_id AND a.state='prepared') AS prepared_send_context"""
             parameters["send_order_id"] = send_order_id
+        if peer_ids:
+            columns += """, b.xmin::text AS owner_xmin,
+                (SELECT jsonb_object_agg(a.order_id, a.context) FROM public.submission_attempts a
+                 WHERE a.order_id = ANY(:peer_ids) AND a.state='prepared') AS peer_contexts"""
+            parameters["peer_ids"] = list(peer_ids)
         if order_authority and self.scoped_recovery_enabled and self.automatic_recovery.active:
             # The same statement must see the owner, both bounded attempt
             # sets and the active credential basis. Keep receipt evidence
@@ -568,8 +618,54 @@ class BotOwnership:
             WHERE bot_id=:bot_id AND owner_uuid=:owner AND owner_generation=:generation AND {predicate}
         """), parameters
 
+    def _spot_send_read(self, request, lease):
+        """Only ordinary Spot makers in the same live session may share a SELECT."""
+        scope = current_session_scope()
+        market = self.connectors.get('okx')
+        if scope is None or market is None or self.automatic_recovery.active or self.listing_bootstrap is not None:
+            return None
+        _, _, client_id = self._order_payload(request)
+        order = market.in_flight_orders.get(client_id)
+        if (order is None or order.order_type != OrderType.LIMIT_MAKER
+                or self.intent_scopes.get(client_id) != scope or client_id in self.cleanup_intents):
+            return None
+        return QueuedSendRead(client_id, (scope, self.version, self.generation, self.connection,
+                                          market, order.trading_pair, self.spot_outflow), lease)
+
     async def _read_send_authority(self, client_id, lease, *, new_risk=True):
-        return await self._read_order_authority(new_risk=new_risk, client_id=client_id, lease=lease)
+        ticket = lease.send_read
+        if not new_risk or ticket is None or ticket.client_id != client_id or self.automatic_recovery.active:
+            return await self._read_order_authority(new_risk=new_risk, client_id=client_id, lease=lease)
+        writer = self._order_recorder().order_writes
+        if lease.observation is not None and lease.connection is not None:
+            turn, timestamp, authority = lease.observation
+            age = time.monotonic() - timestamp
+            projection = getattr(self.spot_outflow, 'projection', None)
+            # An intervening grant, slow writer or newer outflow projection
+            # invalidates the whole optimization. Never borrow a later DB clock.
+            if (writer.turn == turn and 0 <= age <= MAX_SEND_READ_AGE_SECONDS
+                    and (projection is None or int(authority['database_now'] * 1000) >= projection.now_ms)):
+                self.require_owner_connection()
+                row = self._validate_owner_row(authority, new_risk=True)
+                lease.read_at = timestamp
+                return row
+        lease.successor = None
+        peers = writer.adjacent_reads(ticket)
+        lease.peer_ids = tuple(peer.client_id for peer in peers)
+        row = await self._read_order_authority(new_risk=True, client_id=client_id, lease=lease)
+        if peers:
+            contexts = row.pop('peer_contexts') or {}
+            version = row.pop('owner_xmin')
+            observed = time.monotonic()
+            previous = lease
+            for offset, peer in enumerate(peers, 1):
+                if peer.client_id not in contexts or peer.lease.closed:
+                    break
+                previous.successor = peer.lease
+                previous = peer.lease
+                previous.observation = (writer.turn + offset, observed, dict(
+                    row, prepared_send_context=contexts[peer.client_id], shared_owner_xmin=version))
+        return row
 
     @trace_runtime('owner.read')
     async def _read_order_authority(self, *, new_risk, client_id=None, lease=None):
@@ -598,7 +694,8 @@ class BotOwnership:
             self._check_shutdown()
         physical = self.require_owner_connection()
         statement, parameters = self._owner_read_statement(
-            include_pending=True, order_authority=new_risk, isolated_order_id=client_id, send_order_id=client_id, pooled=True)
+            include_pending=True, order_authority=new_risk, isolated_order_id=client_id, send_order_id=client_id,
+            pooled=True, peer_ids=lease.peer_ids if lease is not None else ())
 
         try:
             row, cancelled = await MarketsRecorder._drain_order_write(
@@ -1862,6 +1959,17 @@ class BotOwnership:
             func.coalesce(BotState.recovery_state['pending_mutations'].astext, '[]') == '[]',
             func.extract('epoch', func.clock_timestamp()) * 1000 < deadline,
         ).with_for_update(read=True)
+        if 'shared_owner_xmin' in authority:
+            # Revalidate the exact control row and pending set in the marker
+            # itself. A shared read cannot authorize a different DB snapshot.
+            owner = owner.where(text("""
+                bot_state.xmin::text = :proof_xmin AND
+                (SELECT COALESCE(jsonb_object_agg(p.id, p.market), '{}'::jsonb)
+                 FROM (SELECT id, market FROM public.orders WHERE creation_pending IS true
+                       LIMIT :proof_limit) p) = CAST(:proof_pending AS jsonb)
+            """).bindparams(proof_xmin=authority['shared_owner_xmin'],
+                            proof_limit=len(authority['pending_intents']) + 1,
+                            proof_pending=json.dumps(dict(authority['pending_intents']))))
         if cleanup is not None:
             owner = owner.where(
                 func.coalesce(BotState.recovery_state['shutdown_incomplete'].astext, 'false') == 'false',
@@ -1887,7 +1995,7 @@ class BotOwnership:
                 connection = lease.take() or self.engine.connect()
             except SQLAlchemyError:
                 return None  # The worker never issued the marker.
-            with connection, _ownership_autocommit(connection):
+            with lease.marker_connection(connection):
                 try:
                     changed = connection.execute(transition).rowcount
                 except OperationalError as error:
@@ -1910,6 +2018,8 @@ class BotOwnership:
                 raise cancelled
             if changed is None:
                 raise MarketReadinessBlocked('final_send_storage_busy')
+            if 'shared_owner_xmin' in authority:
+                raise _SharedReadExpired('Shared send evidence changed before the send marker.')
             await self.observe_state(identity_only=True)
             raise SessionSubmissionBlocked('Submission authority or its prepared order changed before the send marker.')
         if changed == 1:
@@ -1918,6 +2028,8 @@ class BotOwnership:
             raise cancelled
         if changed != 1:
             raise SubmissionBlocked('Could not confirm the send marker outcome.')
+        if lease.connection is not None:
+            await lease.transfer_idle_checkout()
         if cleanup is None and self._drain_mm_drawdown_checkpoint is not None:
             await self._drain_mm_drawdown_checkpoint()
         if (active_guard() is not self or self.require_owner_connection() is not physical
@@ -2094,12 +2206,17 @@ class BotOwnership:
                         if (writer.locked() and active_guard() is self and self._order_recorder() is recorder
                                 and wallet.should_yield_writer()):
                             continue
+                    lease = _SendConnection()
+                    ticket = None
                     if recorder is None:
                         slot = writer.final_send()
                     else:
+                        if isinstance(writer, SubmissionAdmission):
+                            ticket = self._spot_send_read(request, lease)
                         slot = writer.write(
-                            'final_authority', final=True, observe_wait=True, respect_queued_writes=True)
-                    async with timed_submission_lock(slot, 'final_slot_wait_ms'):
+                            'final_authority', final=True, observe_wait=True, respect_queued_writes=True,
+                            **({'send_read': ticket} if ticket is not None else {}))
+                    async with lease, timed_submission_lock(slot, 'final_slot_wait_ms'):
                         if active_guard() is not self:
                             raise SubmissionBlocked('Trading owner changed before final send authorization.')
                         if self._order_recorder() is not recorder:
@@ -2108,11 +2225,17 @@ class BotOwnership:
                         # Never hold the writer or read authority while waiting.
                         if wallet.should_yield_writer():
                             continue
+                        options = {}
+                        if ticket is not None:
+                            current = self._spot_send_read(request, lease)
+                            if current is not None and current.scope == ticket.scope and current.client_id == ticket.client_id:
+                                lease.send_read = ticket
+                            options['lease'] = lease
                         if wallet.deadline is not None:
-                            return await self._authorize_rest(request, waited_for='wallet')
-                        if checkpoint_deadline is not None:
-                            return await self._authorize_rest(request, waited_for='checkpoint')
-                        return await self._authorize_rest(request)
+                            options['waited_for'] = 'wallet'
+                        elif checkpoint_deadline is not None:
+                            options['waited_for'] = 'checkpoint'
+                        return await self._authorize_rest(request, **options)
                 except PositionCheckpointOrderWait as error:
                     # There is a prepared intent, but no durable send yet.
                     checkpoint_deadline = await self._wait_for_position_checkpoint(checkpoint_deadline, error, checkpoint_ready)
@@ -2166,14 +2289,21 @@ class BotOwnership:
         if active_guard() is not self or self.require_owner_connection() is not physical:
             raise CancelNotDispatched('Trading owner changed before cancel authorization.')
 
-    async def _authorize_rest(self, request, *, waited_for=None):
+    async def _authorize_rest(self, request, *, waited_for=None, lease=None):
         path = urlparse(request.url).path
         if path in CANCEL_PATHS:
             await self._authorize_cancel()
             return None
         if path == ORDER_PATH:
-            async with _SendConnection() as lease:
-                return await self._authorize_order(request, lease, waited_for=waited_for)
+            async with nullcontext(lease) if lease is not None else _SendConnection() as checkout:
+                try:
+                    return await self._authorize_order(request, checkout, waited_for=waited_for)
+                except _SharedReadExpired:
+                    # Even a heartbeat changes xmin. Re-run full admission once
+                    # on a fresh snapshot, only after a proven zero-row UPDATE.
+                    checkout.send_read = checkout.observation = checkout.successor = checkout.read_at = None
+                    checkout.peer_ids = ()
+                    return await self._authorize_order(request, checkout, waited_for=waited_for)
         if path not in ACCOUNT_PATHS:
             self.check_owner()
             raise SubmissionBlocked("Unreviewed authenticated exchange mutation is blocked.")
@@ -2238,7 +2368,7 @@ class BotOwnership:
         cleanup = self.cleanup_intents.get(client_id)
         with submission_timing('final_owner_read_ms'):
             row = await self._read_send_authority(client_id, lease, new_risk=cleanup is None)
-            observed_at = time.monotonic()
+            observed_at = lease.read_at if lease.read_at is not None else time.monotonic()
             if active_guard() is not self:
                 raise SubmissionBlocked('Trading owner changed while reading final send authority.')
         connector, order = next(((connector, connector.in_flight_orders[client_id])
@@ -2333,6 +2463,14 @@ class BotOwnership:
             except SubmissionBlocked as exc:
                 # Wait/refresh signals are only safe before the marker. Never retry a marked identity.
                 raise SessionSubmissionBlocked(str(exc)) from exc
+        except _SharedReadExpired:
+            if (request.data != payload or request.headers != headers or active_guard() is not self
+                    or self._order_recorder() is not recorder or self.intent_scopes.get(client_id) != scope
+                    or connector.in_flight_orders.get(client_id) is not order):
+                raise SessionSubmissionBlocked('Order changed while rechecking shared evidence.') from None
+            if local_maker:
+                order._managed_before_transport = True
+            raise
         except (SubmissionBlocked, asyncio.CancelledError):
             # We are still inside before_rest, holding the final writer slot.
             # A lost marker reply, another task or a restored attempt cannot

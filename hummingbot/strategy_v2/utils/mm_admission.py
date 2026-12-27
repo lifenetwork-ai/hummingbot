@@ -45,7 +45,7 @@ class SpotRequotePacing:
         return self._until is None or now < self._until
 
     def filled_levels(self, levels):
-        # Only the first replacement batch can inherit completed levels.
+        # Only verified completed levels can bypass the ordinary pacing interval.
         self._handoffs = set(levels)
 
     def is_handoff(self, config):
@@ -67,12 +67,12 @@ class SpotRequotePacing:
         self._wake_at(deadline)
         return True
 
-    def queued(self, side, now):
+    def queued(self, side, now, *, level_id=None):
         # Only a successful queue handoff consumes a turn.
         if self._until is None:
             self._until = now + self.REBUILD_NS
-        if self._handoffs:
-            self._handoffs = {key for key in self._handoffs if key[0] != side}
+        # A bounded wave may leave other completed levels waiting for a slot.
+        self._handoffs.discard((side, level_id))
         self._next_side[side] = now + self.INTERVAL_NS
         self._wake_at(self._next_side[side])
 

@@ -659,11 +659,15 @@ def test_native_intent_and_ack_flush_each_snapshot_with_its_order(native):
 @pytest.mark.parametrize('size', [8, 20])
 def test_native_burst_commits_bounded_intent_batches_before_sending(native, size):
     batches, authority_reads, accept_ms = [], [], []
+    covered = set()
     started = None
     reply = native.transport.call.side_effect
 
-    def observe_authority(connection, cursor, statement, *args):
+    def observe_authority(connection, cursor, statement, params, *args):
         if 'public.bot_state' in statement and 'creation_pending IS true' in statement:
+            if 'send_order_id' in params:
+                covered.add(params['send_order_id'])
+                covered.update(params.get('peer_ids', ()))
             assert connection is not native.owner.connection
             assert threading.current_thread() is not threading.main_thread()
             authority_reads.append('AS prepared_send_context' not in statement)
@@ -710,7 +714,8 @@ def test_native_burst_commits_bounded_intent_batches_before_sending(native, size
     report(f'native_burst_owner_reads_{size}', dict(reads=len(authority_reads), accept_ms=accept_ms))
     assert batches == [{f'batch-{i}' for i in range(start, min(start + 10, size))} for start in range(0, size, 10)]
     assert native.transport.call.await_count == size
-    assert len(authority_reads) == len(batches) + native.transport.call.await_count
+    assert covered == {f'batch-{i}' for i in range(size)}
+    assert len(batches) < len(authority_reads) <= len(batches) + size
     assert sum(authority_reads) == len(batches)
 
 

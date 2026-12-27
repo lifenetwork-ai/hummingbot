@@ -10,7 +10,7 @@ from test.integration.postgres.test_submission_admission_fairness import native 
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import event, update
+from sqlalchemy import event, func, literal, select, update
 
 from hummingbot.connector import markets_recorder
 from hummingbot.core import bot_ownership, engine_diagnostics
@@ -277,7 +277,7 @@ def test_two_sided_ladder_uses_native_persistence_with_production_batch_limits(n
 @pytest.mark.parametrize('size', [10, 20])
 @pytest.mark.parametrize('reuse', [False, True], ids=['separate-checkouts', 'shared-checkout'])
 def test_mm_send_burst_reuses_the_connection_that_read_authority(native, monkeypatch, size, reuse):
-    read_connections, marker_connections = {}, {}
+    read_connections, marker_connections, covered = {}, {}, set()
     checkout = native.engine.dialect.do_ping
     select_owner = native.owner._select_pooled_owner
     initially_checked_out = native.engine.pool.checkedout()
@@ -301,6 +301,8 @@ def test_mm_send_burst_reuses_the_connection_that_read_authority(native, monkeyp
     def observe(connection, cursor, statement, parameters, *_):
         if 'prepared_send_context' in statement and 'send_order_id' in parameters:
             read_connections[parameters['send_order_id']] = connection
+            covered.add(parameters['send_order_id'])
+            covered.update(parameters.get('peer_ids', ()))
         if statement.startswith('UPDATE submission_attempts') and 'possibly_sent' in parameters.values():
             marker_connections[parameters['order_id_1']] = connection
 
@@ -319,9 +321,17 @@ def test_mm_send_burst_reuses_the_connection_that_read_authority(native, monkeyp
         native.loop.run_until_complete(asyncio.wait_for(burst(), 10))
     finally:
         event.remove(native.engine, 'before_cursor_execute', observe)
-    assert len(read_connections) == native.transport.call.await_count == size
-    assert set(read_connections) == set(marker_connections)
-    assert sum(connection is marker_connections[key] for key, connection in read_connections.items()) == (size if reuse else 0)
+    assert len(marker_connections) == native.transport.call.await_count == size
+    assert covered == set(marker_connections)
+    assert len(read_connections) * MAX_READY_SENDS >= size
+    # Every marker must use the connection that read its own prepared context,
+    # including a peer that inherited the group's idle checkout.
+    used = set(marker_connections.values())
+    if reuse:
+        assert used == set(read_connections.values())
+        assert all(marker_connections[key] is connection for key, connection in read_connections.items())
+    else:
+        assert used.isdisjoint(read_connections.values())
     assert native.engine.pool.checkedout() == initially_checked_out
     with native.manager.get_new_session() as db:
         assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == size
@@ -333,7 +343,7 @@ def test_mm_send_burst_reuses_the_connection_that_read_authority(native, monkeyp
         'ready_to_dispatch_p95_ms': latencies[p95_index],
         'final_slot_wait_p95_ms': slot_waits[p95_index],
         'ready_to_dispatch_max_ms': latencies[-1],
-        'pooled_authority_and_marker_checkouts': size if reuse else 2 * size,
+        'pooled_authority_and_marker_checkouts': len(used | set(read_connections.values())),
     })
 
 
@@ -440,3 +450,103 @@ def test_control_callback_after_first_prioritized_send_fences_queued_orders(nati
         assert db.query(SubmissionAttempt).filter(SubmissionAttempt.state == 'acknowledged').count() == 1
         assert not db.query(Order).filter(Order.creation_pending.is_(True)).count()
     assert not native.store.read()['recovery_state'].get('halt')
+
+
+@pytest.mark.parametrize('interruption', [
+    'individual', 'none', 'stop', 'cancel', 'new_pending', 'aged', 'context', 'runtime', 'heartbeat', 'projection'
+])
+def test_consecutive_spot_sends_share_only_the_read_not_authorization(native, monkeypatch, interruption):
+    """Queue four prepared orders together. Every dispatch still needs its own marker."""
+    owner, slot = native.owner, native.recorder.order_writes
+    checkouts = native.engine.pool.checkedout()
+    authorize, transport = owner.authorize_rest, native.transport.call.side_effect
+    ready, dispatched, elapsed = [], [], []
+    arrive = asyncio.Event()
+    if interruption == 'individual':
+        monkeypatch.setattr(slot, 'adjacent_reads', lambda first: [])
+    # Force both age branches without depending on runner load.
+    if interruption not in ('runtime', 'individual'):
+        monkeypatch.setattr(bot_ownership, 'MAX_SEND_READ_AGE_SECONDS', 0 if interruption == 'aged' else 30)
+    started = None
+    ids = [f'cohort-{i}' for i in range(MAX_READY_SENDS)]
+
+    async def barrier(request):
+        ready.append((asyncio.current_task(), json.loads(request.data)['clOrdId']))
+        await arrive.wait()
+        return await authorize(request)
+
+    async def venue(request):
+        identity = json.loads(request.data)['clOrdId']
+        elapsed.append(round((time.perf_counter() - started) * 1000, 3))
+        assert identity not in dispatched
+        with native.manager.get_new_session() as db:
+            assert db.get(SubmissionAttempt, identity).state == 'possibly_sent'
+        dispatched.append(identity)
+        if len(dispatched) == 1:
+            if interruption == 'stop':
+                native.store.control(expected_version=owner.version, desired_state='stopped')
+            elif interruption == 'cancel':
+                ready[1][0].cancel()
+            elif interruption == 'context':
+                with native.engine.begin() as db:
+                    db.execute(update(SubmissionAttempt).where(
+                        SubmissionAttempt.order_id == ready[1][1]).values(state='uncertain'))
+            elif interruption == 'projection':
+                projection = owner.spot_outflow.projection
+                with native.engine.connect() as db:
+                    now_ms = int(db.scalar(select(func.extract('epoch', func.clock_timestamp()) * 1000)))
+                assert now_ms > projection.now_ms
+                projection.advance(now_ms)
+            elif interruption == 'heartbeat':
+                with native.engine.begin() as db:
+                    db.execute(update(BotState).values(heartbeat=BotState.heartbeat))
+            elif interruption == 'new_pending':
+                with native.engine.begin() as db:
+                    db.execute(Order.__table__.insert().from_select(
+                        [c.name for c in Order.__table__.columns],
+                        select(*(literal('unrelated') if c.name == 'id' else c for c in Order.__table__.columns))
+                        .where(Order.id == identity)))
+        return await transport(request)
+
+    async def exercise():
+        nonlocal started
+        with session_order_scope(native.session.id, native.session.generation):
+            tasks = [
+                asyncio.create_task(native.market._create_order(
+                    TradeType.BUY, identity, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10')))
+                for identity in ids
+            ]
+            while len(ready) < len(tasks):
+                await asyncio.sleep(.001)
+            async with slot:
+                arrive.set()
+                await asyncio.sleep(0)
+                started = time.perf_counter()
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in outcomes:
+                if isinstance(result, BaseException) and not (interruption == 'cancel' and isinstance(result, asyncio.CancelledError)):
+                    raise result
+
+    monkeypatch.setattr(owner, 'authorize_rest', barrier)
+    native.transport.call.side_effect = venue
+    with queries(native.engine) as statements:
+        native.loop.run_until_complete(asyncio.wait_for(exercise(), 12))
+    assert native.engine.pool.checkedout() == checkouts
+    assert not slot.locked()
+    assert dispatched[0] == ready[0][1]
+    if interruption in ('none', 'individual', 'aged', 'runtime'):
+        assert dispatched == [identity for _, identity in ready]
+        reads = [s for s in statements if 'prepared_send_context' in s and 'pg_locks' in s]
+        if interruption == 'runtime':
+            assert 1 <= len(reads) <= len(ids)
+        else:
+            assert len(reads) == (1 if interruption == 'none' else len(ids))
+        report('prepared_spot_' + interruption, dict(reads=len(reads), dispatch_ms=elapsed))
+    elif interruption in ('heartbeat', 'projection'):
+        assert dispatched == [identity for _, identity in ready]
+        assert sum('prepared_send_context' in s and 'pg_locks' in s for s in statements) >= 2
+        assert not owner.spot_outflow.projection.clock_failure
+    elif interruption in ('cancel', 'context'):
+        assert ready[1][1] not in dispatched
+    else:
+        assert len(dispatched) == 1

@@ -28,6 +28,14 @@ class QueuedIntent(QueuedWrite):
     order: object
 
 
+@dataclass(frozen=True)
+class QueuedSendRead:
+    """A scheduling hint only. Never grants a send or removes a peer from the queue."""
+    client_id: str
+    scope: tuple
+    lease: object = field(repr=False)
+
+
 class SubmissionAdmission:
     """FIFO grants within each class, with bounded priority at the recorder.
 
@@ -38,6 +46,7 @@ class SubmissionAdmission:
 
     def __init__(self, *, track_writes=False):
         self._locked = False
+        self.turn = 0
         self._admissions, self._sends, self._intent_writes = deque(), deque(), deque()
         self._queued_writes = {}
         self._intent_since = {}
@@ -51,7 +60,7 @@ class SubmissionAdmission:
     def locked(self):
         return self._locked
 
-    async def acquire(self, *, final=False, work=None, intent_write=False, operation='other_write'):
+    async def acquire(self, *, final=False, work=None, intent_write=False, operation='other_write', send_read=None):
         queue = self._sends if final else self._intent_writes if intent_write else self._admissions
         if not self._locked and not (self._admissions or self._sends or self._intent_writes):
             self._locked = True
@@ -66,7 +75,7 @@ class SubmissionAdmission:
             self._queued_writes[future] = work
         send_write = final and operation in ('transport_receipt', 'final_authority')
         if send_write:
-            self._send_write_waiters[future] = operation
+            self._send_write_waiters[future] = send_read if send_read is not None else operation
         # A prepared send can be in the ordinary FIFO behind a tracker
         # update. Remember only those that preceded the waiting intent.
         deferred = queue is self._admissions and operation == 'final_authority' and not self._intent_writes
@@ -179,7 +188,25 @@ class SubmissionAdmission:
         self._locked = True
         queue.popleft().set_result(True)
 
+    def adjacent_reads(self, first):
+        """Peek only. Peers keep their own FIFO slots, cancellations and final checks."""
+        if self._admissions or self._intent_writes:
+            return []
+        peers = []
+        seen = {first.client_id}
+        for future in self._sends:
+            work = self._send_write_waiters.get(future)
+            if (future.done() or not isinstance(work, QueuedSendRead)
+                    or work.scope != first.scope or work.client_id in seen):
+                break
+            peers.append(work)
+            seen.add(work.client_id)
+            if len(seen) >= MAX_READY_SENDS:
+                break
+        return peers
+
     def _count_grant(self, queue):
+        self.turn += 1
         self._send_streak = min(MAX_READY_SENDS, self._send_streak + 1) if queue is self._sends else 0
         if queue is self._admissions:
             self._write_streak = min(MAX_READY_SENDS, self._write_streak + 1)
@@ -211,13 +238,16 @@ class SubmissionAdmission:
 
     @asynccontextmanager
     async def write(self, operation, *, final=False, intent_write=False, observe_wait=False,
-                    respect_queued_writes=False):
+                    respect_queued_writes=False, send_read=None):
         timing = self._write_timing if observe_wait and self._locked else None
         wait = timing.begin_wait() if timing is not None else None
         # An earlier ordinary write can retire a prepared order in the tracker.
         if respect_queued_writes and self._admissions:
             final = False
-        await self.acquire(final=final, intent_write=intent_write, operation=operation)
+        if send_read is not None and final:
+            await self.acquire(final=True, operation=operation, send_read=send_read)
+        else:
+            await self.acquire(final=final, intent_write=intent_write, operation=operation)
         try:
             if wait is not None:
                 timing.report_wait(wait)

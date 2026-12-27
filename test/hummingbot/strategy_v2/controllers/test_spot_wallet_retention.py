@@ -18,6 +18,7 @@ from hummingbot.connector.trading_rule import TradingRule
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
+from hummingbot.core.submission_admission import MAX_READY_SENDS
 from hummingbot.logger.service_logging import ServiceFormatter
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors import TrackedOrder
@@ -28,6 +29,26 @@ def use_wallet_clock(monkeypatch, clock, *, observation_clock=None):
     monkeypatch.setattr(time, 'monotonic_ns', clock)
     monkeypatch.setattr(okx_account_poll, 'monotonic_ns', clock)
     monkeypatch.setattr(okx_account_observations, 'monotonic_ns', observation_clock or clock)
+
+
+def pending(monkeypatch, state, action):
+    action.executor_config.controller_id = action.controller_id
+    entry = seed_lifecycle(monkeypatch, state.controller, action.executor_config)
+    order = entry.order
+    order.client_order_id = action.executor_config.id
+    order.exchange_order_id = None
+    order.current_state = OrderState.PENDING_CREATE
+    entry.executor._open_order = TrackedOrder(order.client_order_id)
+    entry.executor.get_in_flight_order = lambda *args: order
+    state.connector.in_flight_orders[order.client_order_id] = order
+    state.levels.append(entry)
+    return entry
+
+
+def acknowledge(entry):
+    entry.order.exchange_order_id = 'venue-' + entry.order.client_order_id
+    entry.order.current_state = OrderState.OPEN
+    entry.executor._open_order.order = entry.order
 
 
 async def ladder(monkeypatch, *, buys=0, skew=False):
@@ -885,8 +906,14 @@ async def test_wallet_refresh_keeps_expired_level_reserved_until_ack(monkeypatch
         replacements = await state.run()
         assert all(isinstance(action, CreateExecutorAction) for action in replacements)
         proposed = [action.executor_config.level_id for action in replacements]
+        reserved = {row.executor.config.level_id for row in state.levels}
+        if c.spot_depth_waiting:
+            for action in replacements:
+                entry = pending(monkeypatch, state, action)
+                acknowledge(entry)
+            proposed.extend(a.executor_config.level_id for a in await state.run())
         assert proposed.count(level.executor.config.level_id) == 1
-        assert not set(proposed).intersection(row.executor.config.level_id for row in state.levels)
+        assert not set(proposed).intersection(reserved)
         return
     if case == 'late_fill':
         level.order.current_state = OrderState.PARTIALLY_FILLED
@@ -3236,6 +3263,15 @@ async def test_wallet_rebuild_bypasses_only_proven_filled_levels(monkeypatch, ca
     proposed = [a.executor_config.level_id for a in actions if a.executor_config.side == side]
     if report in ('published', 'lagging', 'account_wait', 'paced'):
         levels = {item.executor.config.level_id for item in filled}
+
+        assert len(actions) == MAX_READY_SENDS
+        assert {item.executor.config.level_id for item in filled
+                if c._requote.is_handoff(item.executor.config)} == levels - set(proposed)
+        entries = [pending(monkeypatch, state, a) for a in actions]
+        assert not await state.run()
+        for entry in entries:
+            acknowledge(entry)
+        proposed.extend(a.executor_config.level_id for a in await state.run())
         assert levels <= set(proposed)
         assert set(proposed[1:]) <= levels
         assert len(proposed) == len(set(proposed))
@@ -3430,8 +3466,9 @@ def test_fill_handoff_skips_only_the_peer_interval_and_expires_after_queueing(si
     assert not pacing.waiting(filled, 3)
     assert pacing.waiting(peer, 3)
     assert pacing.waiting(repeated, 3)
-    pacing.queued(side, 4)
+    pacing.queued(side, 4, level_id=filled.level_id)
     assert pacing.waiting(filled, 5)
+    assert pacing.is_handoff(repeated)
 
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
