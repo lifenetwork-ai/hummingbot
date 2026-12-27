@@ -79,6 +79,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         self._fill_retry = None
         self._remaining_fill_delays = iter(())
         self._pending_fill_checks = set()
+        self._reading_fill_checks = frozenset()
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     async def reconcile_swap_exposure(self, expected):
@@ -359,11 +360,17 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         async with self._balance_read_lock:
             # Each read consumes one batch. Progress listeners register only
             # fills still uncovered; requests during I/O belong to the next batch.
+            # Keep the consumed identities until the read finishes. Clearing
+            # the poll queue is not evidence that the fills have settled.
+            self._reading_fill_checks = frozenset(self._pending_fill_checks)
             self._pending_fill_checks.clear()
             self._cancel_fill_retry()
             self._fill_confirmation_pending = False
-            await refresh_account_balances(self, self._api_get(
-                path_url=CONSTANTS.OKX_BALANCE_PATH, is_auth_required=True))
+            try:
+                await refresh_account_balances(self, self._api_get(
+                    path_url=CONSTANTS.OKX_BALANCE_PATH, is_auth_required=True))
+            finally:
+                self._reading_fill_checks = frozenset()
 
     def _update_balance_from_details(self, balance_details: Dict[str, Any]):
         apply_balance_detail(self, balance_details)

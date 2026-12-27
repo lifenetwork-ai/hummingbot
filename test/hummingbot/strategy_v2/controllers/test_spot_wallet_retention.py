@@ -1287,6 +1287,210 @@ def publish_peer_completion(state):
     state.connector._order_tracker.fetch_order.return_value = None
 
 
+async def wallet_mark_with_fills(monkeypatch, side, case):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+
+    from hummingbot.core.data_type import in_flight_order
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence, retain_entry_fill
+    from hummingbot.core.okx_fill_proof import order_evidence, record_spot_fill_receipt
+
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    c, connector, wallet = state.controller, state.connector, state.wallet
+    owner = state.levels[0].orchestrator
+    owner.active_executors[c.config.id] = [x.executor for x in state.levels]
+    c.bind_spot_entries(lambda ids: owner.spot_entries(c.config.id, ids),
+                        lambda entries: owner.spot_retention_entries(c.config.id, entries))
+    now = wallet.balance_snapshot.read_started_ns + 20_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    monkeypatch.setattr(in_flight_order, 'monotonic_ns', lambda: now)
+    native = state.stamp + 200
+    pair = c.config.trading_pair
+    base = state.rows[0]
+    # Amounts are identical across transports except for equity and frozen cash.
+    free = '9900'
+    if case == 'short_without_credit':
+        if side == TradeType.SELL:
+            free = '55'  # Covers the ladder only if the pending SELL is credited.
+        else:
+            base = dict(base, availBal='.55', availEq='.55', frozenBal='999.45')
+    private = dict(state.rows[1], uTime=str(native), availBal=free, availEq=free, frozenBal='99')
+    signed = dict(private, eq='9999', frozenBal='98')
+    if case == 'changed_cash':
+        signed['cashBal'] = '9999'
+    elif case == 'changed_available':
+        signed['availBal'] = '9899'
+    frame = dict(details=[private])
+    if case != 'missing_frame':
+        frame['uTime'] = str(native + 50)
+    levels = [x for x in state.levels if x.order.trade_type == side]
+    peers = [x for x in state.levels if x.order.trade_type != side]
+    filled = levels[:2] if case == 'two_fills' else levels[:1]
+    if case == 'both_sides':
+        filled.append(peers[0])
+    if case == 'unproven_partial':
+        levels[1].order.current_state = OrderState.PARTIALLY_FILLED
+        levels[1].order.executed_amount_base = Decimal('.01')
+    if case == 'pending_peer':
+        peers[0].order.current_state = OrderState.PENDING_CREATE
+        peers[0].order.exchange_order_id = None
+
+    def record_fills():
+        nonlocal now
+        for i, level in enumerate(filled):
+            now += 1_000_000
+            order, entry = level.order, level.executor.config
+            order._local_quote_scope = (('session', 3), c.config.id, entry.id, entry.level_id)
+            assert fill(order, str(i + 1), order.amount)
+            if case == 'wrong_credit':
+                order.executed_amount_quote /= 2
+            if case in ('settled', 'expired_settled'):
+                order.current_state = OrderState.FILLED
+                del connector.in_flight_orders[order.client_order_id]
+                order._managed_terminal_proved = True
+                connector._order_tracker.fetch_cached_order.return_value = order
+                connector._settled_cache_entry.side_effect = lambda item: okx_account_poll.OKXAccountPolling._settled_cache_entry(
+                    connector, item)
+                order_evidence(order).observe(dict(ordId=order.exchange_order_id, uTime='1001000'), OrderState.FILLED, order.amount)
+            elif case != 'unproved':
+                record_spot_fill_receipt(order, order.order_fills[str(i + 1)])
+            evidence = EntryFillEvidence.from_orders([order])
+            retain_entry_fill(wallet, pair, order.trade_type, evidence)
+            other = peers[0].order.trade_type
+            scope = ('ETH-USDT' if case == 'foreign' else pair,
+                     other if case == 'wrong_side' else order.trade_type, evidence.timestamp)
+            wallet.request_fill_confirmation(evidence.received_ns + int(case == 'different_receipt'),
+                                             scope=None if case == 'unknown' else scope)
+            if case == 'unrelated_fence':
+                retain_entry_fill(wallet, pair, other, evidence)
+
+    if case == 'before_read':
+        record_fills()
+
+    async def request(**kwargs):
+        nonlocal now
+        if case != 'before_read':
+            record_fills()
+        await private_account_update(wallet, frame)
+        now += 5_000_000
+        return dict(code='0', data=[dict(uTime=str(native + 100), details=[base, signed])])
+
+    wallet._api_get = request
+    await wallet._update_balances()
+    if case == 'changed_fence':
+        retain_entry_fill(wallet, pair, side, EntryFillEvidence(1002, now, 2))
+    elif case == 'missing_reservation':
+        if side == TradeType.SELL:
+            guard.projection.reservations.pop(peers[0].order.client_order_id)
+        else:
+            del peers[0].order._cash_sell_reserved_base
+    elif case == 'expired_settled':
+        now += 296_000_000  # Fill deadline expires before the wallet deadline.
+    elif case == 'later_fill':
+        wallet.request_fill_confirmation(now, scope=(pair, side, 1002))
+    elif case == 'lost_waiter':
+        wallet._pending_fill_checks.clear()
+        wallet._fill_confirmation_pending = False
+    elif case == 'expired':
+        now += 300_000_000
+    elif case == 'echo':
+        await private_account_update(wallet, frame)
+    state.sync()
+    connector._fill_confirmation_pending = wallet._fill_confirmation_pending
+    connector._pending_fill_checks = wallet._pending_fill_checks
+    connector._mm_entry_fills = wallet._mm_entry_fills
+    return state, guard, peers, now, base, signed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.SELL, TradeType.BUY])
+@pytest.mark.parametrize('case', ['in_read', 'new_fill_in_read', 'read_failed', 'read_cancelled'])
+async def test_wallet_mark_during_followup_read(monkeypatch, side, case):
+    state, guard, peers, now, base, signed = await wallet_mark_with_fills(monkeypatch, side, case)
+    c, wallet, connector = state.controller, state.wallet, state.connector
+    pair = c.config.trading_pair
+    native = int(signed['uTime'])
+    use_wallet_clock(monkeypatch, lambda: now + 30_000_000)
+    reserved = guard.projection.reserved()
+    before = wallet._pending_fill_checks.copy()
+    if case in ('read_failed', 'read_cancelled'):
+        failure = IOError if case == 'read_failed' else asyncio.CancelledError
+
+        async def interrupted_read(**kwargs):
+            assert wallet._reading_fill_checks == before
+            raise failure()
+
+        wallet._api_get = interrupted_read
+        with pytest.raises(failure):
+            await wallet._update_balances()
+        assert not wallet._reading_fill_checks
+        connector._fill_confirmation_pending = wallet._fill_confirmation_pending
+        connector._reading_fill_checks = wallet._reading_fill_checks
+        assert len(await state.run()) == len(state.levels)
+        assert not c.create_actions_proposal()
+    else:
+        async def next_read(**kwargs):
+            if case == 'new_fill_in_read':
+                wallet.request_fill_confirmation(now, scope=(pair, side, 1002))
+            connector._fill_confirmation_pending = wallet._fill_confirmation_pending
+            connector._reading_fill_checks = wallet._reading_fill_checks
+            c.executors_info = [x.executor.executor_info for x in state.levels]
+            plan = c.spot_quote_retention()
+            if case == 'in_read':
+                assert plan and plan.keep == {level.executor.config.id for level in peers}
+            else:
+                assert not plan or not plan.keep
+            assert not c.create_actions_proposal()
+            return dict(code='0', data=[dict(uTime=str(native + 150), details=[base, signed])])
+
+        wallet._api_get = next_read
+        await wallet._update_balances()
+        assert not wallet.balance_faults
+    assert guard.projection.reserved() == reserved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.SELL, TradeType.BUY])
+@pytest.mark.parametrize('case', [
+    'tracked', 'settled', 'two_fills', 'echo', 'pending_peer', 'unknown', 'foreign', 'wrong_side',
+    'different_receipt', 'later_fill', 'lost_waiter', 'unproved', 'short_without_credit', 'changed_cash',
+    'changed_available', 'missing_frame', 'expired', 'both_sides', 'unrelated_fence',
+    'service_first', 'missing_reservation', 'expired_settled',
+    'before_read', 'changed_fence', 'wrong_credit', 'unproven_partial',
+])
+async def test_wallet_mark_during_fill_keeps_only_independently_funded_acknowledged_peers(monkeypatch, side, case, caplog):
+    state, guard, peers, now, _, _ = await wallet_mark_with_fills(monkeypatch, side, case)
+    c, wallet = state.controller, state.wallet
+    reserved = guard.projection.reserved()
+    before = wallet._pending_fill_checks.copy()
+    if case == 'service_first':
+        host, _, _ = await setup_host()
+        host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
+                                          request=SimpleNamespace(market_mode='spot'),
+                                          catalogue=SimpleNamespace(drawdown_policy=lambda: None))
+        c.executors_info = [x.executor.executor_info for x in state.levels]
+        assert not host.mm_runtime_ready(controllers=[c], opening=True)
+        await host._withdraw_unverified_quotes([c], halted=False)
+    stops = await state.run()
+    keep = []
+    if case in ('tracked', 'settled', 'two_fills', 'echo', 'service_first', 'before_read'):
+        keep = peers
+    elif case == 'pending_peer':
+        keep = peers[1:]
+    assert {stop.executor_id for stop in stops} == {
+        level.executor.config.id for level in state.levels if level not in keep
+    }, c.processed_data.get('wallet_fault_cause')
+    assert guard.projection.reserved() == reserved
+    assert wallet._pending_fill_checks == before
+    assert not okx_account_observations.balance_trusted(wallet, 'USDT')
+    assert not c.create_actions_proposal()
+    if keep:
+        assert now < c._quote_retention_deadline_ns <= wallet.balance_faults['USDT'].retention_deadline_ns
+        record, = [r for r in caplog.records if getattr(r, 'reason_code', None) == 'wallet_signed_dispute']
+        payload = json.loads(ServiceFormatter('json', {}).format(record))
+        assert payload['wallet_overlap_fill_checks'] == (2 if case == 'two_fills' else 1)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
 @pytest.mark.parametrize('case', ['open', 'partial', 'canceling', 'fresh_report', 'before_commit', 'wrong_scope',

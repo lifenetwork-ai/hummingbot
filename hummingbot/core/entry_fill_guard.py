@@ -2,8 +2,10 @@
 import asyncio
 import math
 from dataclasses import dataclass
+from decimal import Decimal, Inexact, localcontext
 from typing import NamedTuple
 
+from hummingbot.connector.okx_order_status import valid_fill_price
 from hummingbot.core.balance_verifier import BalanceVerifier, _venue_ms
 from hummingbot.core.data_type.common import PositionSide, TradeType
 
@@ -74,13 +76,17 @@ class EntryFillEvidence(NamedTuple):
     def precedes(self, other):
         return self.valid_time() and other.valid_time() and _venue_ms(self.timestamp) < _venue_ms(other.timestamp)
 
+    def confirmation_key(self, pair, side):
+        return self.received_ns, (pair, side, self.timestamp)
+
     def _account_wait(self, connector, name, pair, side, now, max_age, connectors, request):
         if name == 'okx':
             reason = BalanceVerifier.spot_fill_wait(connector, pair, side, self.timestamp, self.received_ns,
                                                     now, max_age, connectors=connectors)
             update = getattr(connector, 'request_fill_confirmation' if reason else 'resolve_fill_confirmation', None)
             if (not reason or request) and self.received_ns > 0 and callable(update):
-                update(self.received_ns, scope=(pair, side, self.timestamp))
+                received, scope = self.confirmation_key(pair, side)
+                update(received, scope=scope)
             return reason
         leg = PositionSide.LONG if side == TradeType.BUY else PositionSide.SHORT
         if BalanceVerifier.position_covers_fill(connector, pair, leg, *self, now, max_age):
@@ -101,6 +107,54 @@ class _PendingEntry:
 def _pending(connector):
     pending = getattr(connector, '_mm_entry_fills', None)
     return pending if isinstance(pending, dict) else {}
+
+
+class SpotFillHandoff(NamedTuple):
+    """Negative evidence for keeping peers only. Never release a fill or fund a new order."""
+    checks: frozenset
+    first_ns: int
+    latest_ns: int
+    base_credit: Decimal
+    quote_credit: Decimal
+
+
+def spot_fill_handoff(connector, pair, orders):
+    """Bind already proved full entries to the entire outstanding account fence."""
+    if not orders:
+        return None
+    side = orders[0].trade_type
+    pending = _pending(connector)
+    if set(pending) != {(pair, side)}:
+        return None
+    combined = None
+    checks = set()
+    credit = Decimal(0)
+    with localcontext() as context:
+        context.traps[Inexact] = True
+        for order in orders:
+            evidence = EntryFillEvidence.from_orders((order,))
+            if (order.trading_pair != pair or order.trade_type != side or evidence is None
+                    or type(evidence.received_ns) is not int or evidence.received_ns <= 0):
+                return None
+            checks.add(evidence.confirmation_key(pair, side))
+            combined = evidence if combined is None else combined.merge(evidence)
+            # Exclude the entire incoming credit even if the new wallet
+            # already includes it. Keep charging the original order debits.
+            amount = Decimal(0)
+            for trade in order.order_fills.values():
+                if (not valid_fill_price(order, trade.fill_price)
+                        or trade.fill_quote_amount != trade.fill_price * trade.fill_base_amount):
+                    return None
+                amount += trade.fill_quote_amount
+            if not 0 < amount == order.executed_amount_quote:
+                return None
+            credit += order.executed_amount_base if side == TradeType.BUY else amount
+    if pending[pair, side].evidence != combined:
+        return None
+    checks.add(combined.confirmation_key(pair, side))
+    return SpotFillHandoff(frozenset(checks), min(t for t, _ in checks), combined.received_ns,
+                           credit if side == TradeType.BUY else Decimal(0),
+                           credit if side == TradeType.SELL else Decimal(0))
 
 
 def _release(pending, pair, side):

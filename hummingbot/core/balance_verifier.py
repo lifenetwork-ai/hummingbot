@@ -2,7 +2,7 @@
 import math
 import time
 from dataclasses import dataclass, replace
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, Inexact, InvalidOperation, localcontext
 from enum import Enum, auto
 from typing import NamedTuple
 
@@ -421,12 +421,12 @@ class BalanceVerifier:
         return deadline
 
     def spot_retention_proof(self, connector, quote, *, reserved_base, sell_costs_known, buy_notional, inventory_cap,
-                             committed_cost, scoped_buy_ack, inventory_time=None, settled_sells=False):
+                             committed_cost, scoped_buy_ack, inventory_time=None, settled_sells=False, handoff=None):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
             raise SpotRetentionDenied('wallet_snapshot_mismatch')
-        faults, failure = spot_retention_faults(connector, self.asset, self.snapshot)
+        faults, failure = spot_retention_faults(connector, self.asset, self.snapshot, handoff=handoff)
         if faults is None:
             raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause=failure)
         for balance in (self, quote):
@@ -465,6 +465,19 @@ class BalanceVerifier:
             # committed ladder again, including fees, even between controller ticks.
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
                        _amount(quote.available_equity), hold.free_floor)
+        overlap = faults['USDT'].signed_overlap if 'USDT' in faults else None
+        pending_fill = overlap is not None and bool(overlap.fill_checks)
+        if pending_fill:
+            # A disputed USDT mark plus an in-progress fill requires a
+            # signed base row and independent cover without the new proceeds.
+            if (not self.trusted or not sell_costs_known or free is None
+                    or self.signed_through_ms is None or self.snapshot.spot_cash_gaps.get(self.asset) != 0):
+                raise SpotRetentionDenied('fill_cover_unverified')
+            base_free = min(self.spendable(spot=True, require_cash=True), _amount(self.available_equity))
+            with localcontext() as context:
+                context.traps[Inexact] = True
+                sells_funded = reserved_base <= base_free - handoff.base_credit
+                free -= handoff.quote_credit
         funded = False
         if failure is None and free is not None and buy_notional:
             cost = committed_cost(inventory_cap - max(cash, equity))
@@ -472,7 +485,7 @@ class BalanceVerifier:
         # A local task cannot dispatch during the dispute. covers_sells has
         # already deducted any sub-lot excess from every free-balance floor.
         # A pending venue ACK still needs the stronger evidence below.
-        can_wait = failure is None and sells_funded
+        can_wait = failure is None and sells_funded and not pending_fill
         exact = can_wait and base_exact and (quote.trusted or (hold is not None and hold.exact))
         # A USDT residual alone need not revoke a sent cash SELL. Require
         # the same signed base row and enough free base to cover every
@@ -506,6 +519,11 @@ class BalanceVerifier:
                 funded = False
         deadlines = [balance._retention_deadline_ns(faults[balance.asset], now=now_ns, independent_sells=independent_sells)
                      for balance in (self, quote) if balance.asset in faults]
+        if pending_fill:
+            fill_deadline = handoff.first_ns + WALLET_RECHECK_WAIT_NS
+            if now_ns >= fill_deadline:
+                raise SpotRetentionDenied('fill_handoff_expired')
+            deadlines.append(fill_deadline)
         return SpotRetentionProof(min(deadlines), can_wait_before_send=can_wait, exact_cash_holds=exact,
                                   independent_sell_cover=independent_sell_cover,
                                   transport_buy_cover=can_wait and funded,

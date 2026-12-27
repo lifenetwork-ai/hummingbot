@@ -25,7 +25,7 @@ from hummingbot.core.engine_diagnostics import (
     observe_spot_withdrawals,
     trace_runtime,
 )
-from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_wait, refresh_entry_fills
+from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_wait, refresh_entry_fills, spot_fill_handoff
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
 from hummingbot.core.okx_fill_proof import settled_spot_fill, spot_fill_handoff_deadline
 from hummingbot.core.order_submission_guard import (
@@ -1589,6 +1589,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 return reject('invalid_evidence')
             resolved = None
             handoff_deadline = None
+            handoffs = []
+            other_fill = False
             retired = set()
             for executor in executors:
                 stopping = executor.status == RunnableStatus.SHUTTING_DOWN
@@ -1652,6 +1654,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                                 settled_ladder = False
                             elif not settled_spot_fill(connector, candidate):
                                 return reject_entry(entry, 'terminal_fill_unverified')
+                            handoffs.append(candidate)
                             filled_sides.add(entry.side)
                             withdrawals[entry.id] = 'fill_pending'
                             stages[entry.id] = 'fill_handoff'
@@ -1690,6 +1693,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     return reject('inconsistent_fill')
                 if executor.is_trading or order.executed_amount_base or order.current_state == OrderState.PARTIALLY_FILLED:
                     # A fill changes inventory across the side. A pending ACK alone does not.
+                    other_fill = True
                     filled_sides.add(entry.side)
                 elif stopping or denial:
                     withdrawals[entry.id] = 'executor_stopping'
@@ -1724,8 +1728,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                                               buy_notional, local_entries=local_buys, retired_buys=retired_buys,
                                               inventory_headroom=inventory_headroom)
 
+            handoff = None
+            if handoffs and not other_fill and len(filled_sides) == 1:
+                handoff = spot_fill_handoff(connector, cfg.trading_pair, handoffs)
             proof = base.spot_retention_proof(
-                connector, quote, reserved_base=reserved_sell, sell_costs_known=sell_costs_known,
+                connector, quote, reserved_base=reserved_sell, sell_costs_known=sell_costs_known, handoff=handoff,
                 buy_notional=buy_notional, committed_cost=committed_cost,
                 scoped_buy_ack=any(resident[key] == TradeType.BUY for key in scoped_transports),
                 # A peer outside policy still has a full debit until cancellation.

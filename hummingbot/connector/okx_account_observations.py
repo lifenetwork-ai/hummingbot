@@ -196,6 +196,8 @@ class _SignedOverlap:
     amounts: tuple = field(repr=False)
     hold: _SpotCashHold
     private_frame: _PrivateConflict | None = field(repr=False)
+    fill_checks: frozenset = field(repr=False)
+    consumed_checks: frozenset = field(repr=False)
 
 
 class _OverlapReview(NamedTuple):
@@ -419,6 +421,18 @@ def _spot_hold_failure(live, detail, native_ms, started_ns):
         return 'amount_invalid'
 
 
+def _spot_fill_checks(connector, consumed=frozenset()):
+    """Combine the in-flight and queued batches without treating either as settled."""
+    reading = getattr(connector, '_reading_fill_checks', None)
+    checks = consumed.union(reading) if isinstance(reading, frozenset) else consumed
+    if connector._fill_confirmation_pending:
+        pending = getattr(connector, '_pending_fill_checks', None)
+        if not isinstance(pending, set) or not pending:
+            return None
+        checks = checks.union(pending)
+    return checks
+
+
 def _signed_usdt_overlap(live, detail, native_ms, snapshot_ms):
     """Review the two views before publishing either, keeping only normalized log fields."""
     signed = _conflict_amounts(live, detail)
@@ -441,8 +455,16 @@ def _signed_usdt_overlap(live, detail, native_ms, snapshot_ms):
 
     if live.balance_faults:
         return deny('wallet_disputed')
-    if live._fill_confirmation_pending:
+    # Preserve both cash floors for the controller. A pending fill still
+    # vetoes retention unless every waiter matches a proved handoff.
+    checks = _spot_fill_checks(live)
+    if checks is None:
         return deny('fill_pending')
+    if checks:
+        diagnostics['wallet_overlap_fill_checks'] = len(checks)
+        if (frame_ms is None or diagnostics['wallet_available_change'] != 'equity'
+                or any(scope is None for _, scope in checks)):
+            return deny('fill_pending')
     if not native_ms or row_ms != native_ms:
         return deny('currency_time_changed')
     # The high-water mark fences REST but may belong to a different currency
@@ -467,10 +489,14 @@ def _signed_usdt_overlap(live, detail, native_ms, snapshot_ms):
     if frame_ms is not None and native_ms <= frame_ms <= bound:
         frame = _PrivateConflict('wallet_signed_conflict', snapshot_ms, native_ms, frame_ms, native_ms,
                                  tuple(private.items()))
-    return _OverlapReview(_SignedOverlap(native_ms, tuple(signed.items()), hold, frame), None, diagnostics)
+    # A fill may have started this very read. Its queue entry disappears
+    # when the HTTP call returns, but the account fence must still match.
+    consumed = live._reading_fill_checks if checks else frozenset()
+    proof = _SignedOverlap(native_ms, tuple(signed.items()), hold, frame, checks, consumed)
+    return _OverlapReview(proof, None, diagnostics)
 
 
-def spot_retention_faults(connector, base, snapshot):
+def spot_retention_faults(connector, base, snapshot, *, handoff=None):
     """Return eligible disputes and the first reason exact holds cannot be proved."""
     faults = getattr(connector, 'balance_faults', None)
     if not isinstance(faults, dict) or not faults or not faults.keys() <= {base, 'USDT'}:
@@ -480,9 +506,13 @@ def spot_retention_faults(connector, base, snapshot):
         # This proof lasts only until the next wallet change. It is never
         # carried to another read or combined with a second currency dispute.
         if (len(faults) != 1 or quote.retention_snapshot is not snapshot or not quote.retention_read_ns
-                or not quote.signed_dispute or quote.signed_confirmation is None
-                or connector._fill_confirmation_pending):
+                or not quote.signed_dispute or quote.signed_confirmation is None):
             return None, 'signed_evidence_changed'
+        checks = quote.signed_overlap.fill_checks
+        if checks != _spot_fill_checks(connector, quote.signed_overlap.consumed_checks):
+            return None, 'fill_scope_changed'
+        if checks and (handoff is None or not checks <= handoff.checks or handoff.latest_ns > quote.received_ns):
+            return None, 'fill_pending'
         return {'USDT': quote}, None
     selected = {}
     failure = None
