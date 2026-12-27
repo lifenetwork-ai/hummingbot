@@ -356,6 +356,14 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
                     return  # Synchronous callers retain the ordinary clock poll.
                 self._fill_retry = loop.call_later(delay, self._retry_fill_confirmation, self._poll_notifier)
 
+    def can_refresh_spot_quotes(self) -> bool:
+        # A rolling cancel and its replacement can each trigger a signed
+        # balance read. This scheduling hint never delays a wallet read.
+        if self.throttler.execute_task(CONSTANTS.OKX_BALANCE_PATH).has_capacity_for(2):
+            return True
+        self._wallet_read_metrics.refresh_deferrals += 1
+        return False
+
     async def _update_balances(self):
         async with self._balance_read_lock:
             # Each read consumes one batch. Progress listeners register only

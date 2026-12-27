@@ -35,6 +35,7 @@ from hummingbot.core.order_submission_guard import (
     admission_observations,
     admission_snapshot,
     matches_quote_scope,
+    proved_zero_fill_rejection,
     retained_spot_buy_cost,
     spot_create_stage,
 )
@@ -1495,7 +1496,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._spot_entries = source
         self._spot_retention_entries = retention_entries
 
-    def _spot_retention_executors(self):
+    def _spot_retention_executors(self, connector):
         # The initial report can precede place_open_order. Resolve only
         # those entries, without replacing a published report or admitting risk.
         published = self.executors_info
@@ -1507,7 +1508,25 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return published
         if sum(row.id in unsent for row in published) != len(unsent):
             raise ValueError('Duplicate initial Spot entry')
-        entries = self._spot_entries(unsent)
+        try:
+            entries = self._spot_entries(unsent)
+        except ValueError:
+            # The first create can already have failed before the next report.
+            # Resolve only exact, zero-fill rejections through the same owner
+            # proof as a reported terminal order. Keep the original reservation
+            # and withdraw that level; every other first attempt must still resolve.
+            if self._spot_retention_entries is None:
+                raise
+            configs = {row.id: row.config for row in published if row.id in unsent}
+            terminal = self._spot_retention_entries(configs)
+            scope = self.config.mm_session_id, self.config.mm_generation
+            rejected = {identity for identity, order in terminal.items()
+                        if proved_zero_fill_rejection(order) and order.client_order_id not in connector.in_flight_orders
+                        and matches_quote_scope(order, configs[identity], scope)}
+            if not rejected:
+                raise
+            unsent -= rejected
+            entries = self._spot_entries(unsent) if unsent else {}
         result = []
         for row in published:
             if row.id not in unsent:
@@ -1584,7 +1603,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             local_buys = {}
             retired_buys = {}
             try:
-                executors = tuple(self._spot_retention_executors())
+                executors = tuple(self._spot_retention_executors(connector))
             except (ValueError, LookupError):
                 self.processed_data['retention_detail'] = 'entry_lookup_unverified'
                 return reject('invalid_evidence')
@@ -2242,6 +2261,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         sides.update(busy)
         retiring = {executor.config.side for executor in self.executors_info
                     if executor.status == RunnableStatus.SHUTTING_DOWN}
+        capacity = getattr(connector, 'can_refresh_spot_quotes', None) if spot else None
         for executor in sorted(expired, key=lambda item: item.timestamp):
             config = executor.config
             # A retiring/pending level cannot protect another quote's removal.
@@ -2250,6 +2270,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     peer.id != executor.id and peer.config.side == config.side
                     and peer.id in valid and peer.id not in mandatory for peer in active)):
                 continue
+            # Only pace discretionary refreshes within their original deadline.
+            # Mandatory withdrawals above must never wait for wallet capacity.
+            if capacity is not None:
+                if capacity() is False:
+                    break
+                capacity = None
             selected.append(StopExecutorAction(controller_id=self.config.id, executor_id=executor.id, keep_position=True))
             sides.add(config.side)
         observe_spot_withdrawals(self.config, expired, selected, 'quote_refresh')

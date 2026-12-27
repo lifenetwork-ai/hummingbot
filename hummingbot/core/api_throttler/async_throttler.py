@@ -18,11 +18,15 @@ class AsyncRequestContext(AsyncRequestContextBase):
     """
 
     def within_capacity(self) -> bool:
-        """
-        Checks if an additional task within the defined RateLimit(s). Logs a warning message if the limit is about to be reached.
-        Note: A task can be associated to one or more RateLimit.
-        :return: True if it is within capacity to add a new task
-        """
+        return self._within_capacity(1, warn=True)
+
+    def has_capacity_for(self, requests: int) -> bool:
+        """Preview current capacity without reserving slots or logging a throttle event."""
+        if requests < 1:
+            raise ValueError("A capacity preview needs at least one request")
+        return self._within_capacity(requests, warn=False)
+
+    def _within_capacity(self, requests: int, *, warn: bool) -> bool:
         if self._rate_limit is not None:
             list_of_limits: List[Tuple[RateLimit, int]] = [(self._rate_limit,
                                                             self._rate_limit.weight)] + self._related_limits
@@ -36,8 +40,8 @@ class AsyncRequestContext(AsyncRequestContextBase):
                                           if
                                           Decimal(str(now)) - Decimal(str(task.timestamp)) - Decimal(str(task.rate_limit.time_interval * self._safety_margin_pct)) <= task.rate_limit.time_interval])
 
-                if capacity_used + weight > rate_limit.limit:
-                    if self._last_max_cap_warning_ts < now - MAX_CAPACITY_REACHED_WARNING_INTERVAL:
+                if capacity_used + requests * weight > rate_limit.limit:
+                    if warn and self._last_max_cap_warning_ts < now - MAX_CAPACITY_REACHED_WARNING_INTERVAL:
                         msg = f"API rate limit on {rate_limit.limit_id} ({rate_limit.limit} calls per " \
                               f"{rate_limit.time_interval}s) has almost reached. Limits used " \
                               f"is {capacity_used} in the last " \

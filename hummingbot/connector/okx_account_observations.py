@@ -33,6 +33,7 @@ class WalletReadMetrics:
     fixed_hold_marks: int = 0
     urgent_polls: int = 0
     open_peers_skipped: int = 0
+    refresh_deferrals: int = 0
     fault_ns: int = 0
     last_confirmed_ns: dict[str, int] = field(default_factory=dict)
     started_ns: int | None = None
@@ -52,6 +53,7 @@ class WalletReadMetrics:
                     wallet_fixed_hold_marks_total=self.fixed_hold_marks,
                     wallet_urgent_polls_total=self.urgent_polls,
                     wallet_open_peers_skipped_total=self.open_peers_skipped,
+                    wallet_refresh_deferrals_total=self.refresh_deferrals,
                     wallet_fault_ms_total=(self.fault_ns + pending_ns) // 1_000_000)
 
 

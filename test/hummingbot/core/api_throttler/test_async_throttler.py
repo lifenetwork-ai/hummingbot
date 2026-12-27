@@ -56,6 +56,16 @@ class AsyncThrottlerUnitTests(unittest.TestCase):
             async with throttler.execute_task(limit_id=limit_id):
                 self._req_counters[limit_id] += 1
 
+    def test_capacity_preview_includes_linked_weights_without_reserving_slots(self):
+        preview = self.throttler.execute_task(TEST_WEIGHTED_TASK_1_ID)
+        self.assertTrue(preview.has_capacity_for(2))
+        self.ev_loop.run_until_complete(self.execute_requests(1, TEST_WEIGHTED_TASK_2_ID, self.throttler))
+        self.assertFalse(preview.has_capacity_for(2))
+        self.assertTrue(preview.within_capacity())
+        self.assertEqual(2, len(self.throttler._task_logs))
+        with self.assertRaises(ValueError):
+            preview.has_capacity_for(0)
+
     def test_init_without_rate_limits_share_pct(self):
         self.assertEqual(0.1, self.throttler._retry_interval)
         self.assertEqual(5, len(self.throttler._rate_limits))

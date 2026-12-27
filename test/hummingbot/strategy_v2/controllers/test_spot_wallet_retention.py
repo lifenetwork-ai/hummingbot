@@ -1582,6 +1582,74 @@ async def test_wallet_wait_during_committed_fill_before_terminal_status(monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['unsent', 'exchange', 'terminated', 'scope', 'sent', 'unknown', 'fill', 'duplicate',
+                                  'tracked', 'missing_peer', 'retry', 'cap'])
+async def test_first_rejection_during_wallet_wait_does_not_cancel_proven_peers(monkeypatch, index, case):
+    from hummingbot.core import order_submission_guard
+
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    level = state.levels[index]
+    actor, order = level.executor, level.order
+    peer = state.levels[-1].executor
+    tracked, other = actor._open_order, peer._open_order
+    actor._open_order = peer._open_order = None
+    published = c.executors_info = [x.executor.executor_info for x in state.levels]
+    actor._open_order, peer._open_order = tracked, other
+    actor._entry_quote_prepared = peer._entry_quote_prepared = True
+    owner = level.orchestrator
+    active = owner.active_executors[c.config.id] = [x.executor for x in state.levels]
+    c.bind_spot_entries(lambda ids: owner.spot_entries(c.config.id, ids),
+                        lambda entries: owner.spot_retention_entries(c.config.id, entries))
+    key = order.client_order_id
+    if case != 'tracked':
+        del state.connector.in_flight_orders[key]
+    order.current_state = OrderState.FAILED
+    order.exchange_order_id = None
+    order._local_quote_scope = (('session', 3), c.config.id, actor.config.id,
+                                'other' if case == 'scope' else actor.config.level_id)
+    if case == 'fill':
+        order.executed_amount_base = Decimal('.01')
+    elif case == 'duplicate':
+        active.append(actor)
+    elif case == 'missing_peer':
+        active.remove(peer)
+    elif case == 'cap':
+        c.config.max_base_inventory = Decimal('1000.49')
+    guard = SimpleNamespace(lost=False, active_intents=set(), sent_intents={key} if case == 'sent' else set(),
+                            connectors={'okx': state.connector}, allow_new_orders=False,
+                            unsent_rejections={} if case in ('exchange', 'unknown') else {key: order},
+                            exchange_rejections={key: order} if case == 'exchange' else {})
+    monkeypatch.setattr(order_submission_guard, '_guard', guard)
+    monkeypatch.setattr(order_submission_guard, 'postgres_requested', lambda: True)
+    actor.process_order_failed_event(0, state.connector, SimpleNamespace(
+        order_id=key, error_type='MarketDataOrderWait', error_message='wallet'))
+    if case == 'terminated':
+        await actor.control_task()
+        assert actor.is_closed
+    elif case == 'retry':
+        actor._failed_orders.append(TrackedOrder('prior'))
+    await state.dispute(frame_offset=200, availBal='999', availEq='999', frozenBal='1')
+    plan = c.spot_quote_retention()
+    if case in ('unsent', 'exchange', 'terminated'):
+        assert plan is not None, c.processed_data.get('retention_detail')
+        assert plan.keep == {x.executor.config.id for x in state.levels if x is not level}
+        await c.control_task()
+        actions = c.actions_queue.get_nowait()
+        assert [action.executor_id for action in actions] == [actor.config.id]
+        assert isinstance(actions[0], StopExecutorAction) and actions[0].keep_position
+        await c.control_task()
+        assert c.actions_queue.empty()
+        guard.lost = True
+        assert c.spot_quote_retention() is None
+    else:
+        assert plan is None or not plan.keep
+    assert c.executors_info is published
+    assert not c.create_actions_proposal()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 5], ids=['buy', 'sell'])
 @pytest.mark.parametrize('case', ['stopping', 'stopped', 'prepared', 'partial', 'other_generation', 'orphan', 'retry', 'peer'])
 async def test_withdrawal_rechecks_executor_retired_before_preparing_its_first_order(monkeypatch, case, index):
     state = await ladder(monkeypatch, buys=5, skew=True)
@@ -3999,6 +4067,40 @@ async def test_rolling_wallet_wait_does_not_refresh_a_whole_ladder(monkeypatch, 
             await read_wallet(state.wallet, state.stamp + 300, *state.rows)
             state.sync()
             assert len(c.executors_to_refresh()) == 1 + bool(buys)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['tight', 'full', 'recovered', 'deadline', 'invalid_price', 'disabled'])
+async def test_ordinary_spot_refresh_leaves_wallet_capacity_for_release_and_replacement(monkeypatch, case):
+    from hummingbot.connector.exchange.okx.okx_constants import OKX_BALANCE_PATH
+
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c, wallet = state.controller, state.wallet
+    state.connector.can_refresh_spot_quotes = lambda: wallet.can_refresh_spot_quotes()
+    c.config.quote_refresh_max_delay_seconds = 0 if case == 'disabled' else 5
+    for level in state.levels:
+        level.executor.config.timestamp -= c.config.executor_refresh_time + (5 if case == 'deadline' else 1)
+    if case == 'invalid_price':
+        state.levels[0].executor.config.entry_price = state.levels[0].order.price = Decimal('201')
+    c.executors_info = [x.executor.executor_info for x in state.levels]
+    limit, _ = wallet.throttler.get_related_limits(OKX_BALANCE_PATH)
+    for _ in range(int(limit.limit) - (0 if case == 'full' else 1)):
+        async with wallet.throttler.execute_task(OKX_BALANCE_PATH):
+            pass
+    if case == 'recovered':
+        monkeypatch.setattr(time, 'time', lambda: 1000. + limit.time_interval + 1)
+    selected = {a.executor_id for a in c.executors_to_refresh()}
+    if case in ('deadline', 'disabled'):
+        assert len(selected) == 10
+    elif case == 'invalid_price':
+        assert selected == {state.levels[0].executor.config.id}
+    elif case == 'recovered':
+        assert len(selected) == 2
+    else:
+        assert not selected
+    assert wallet.throttler.execute_task(OKX_BALANCE_PATH).within_capacity() is (case != 'full')
+    assert wallet._wallet_read_metrics.fields(0)['wallet_refresh_deferrals_total'] == int(
+        case in ('tight', 'full', 'invalid_price'))
 
 
 @pytest.mark.asyncio
