@@ -443,6 +443,12 @@ def spot_outflow_enabled():
     return postgres_requested() and _guard is not None and _guard.spot_outflow is not None
 
 
+def unreserved_spot_buy_quote(connector, queued=()):
+    if not spot_outflow_enabled():
+        return Decimal(0)
+    return _guard.spot_outflow.unreserved_buy_quote(connector, queued)
+
+
 def spot_buy_preview(connector, amount, price, quote_scope=None, *, planned_quote=Decimal(0), fit=None):
     """Return the fee-inclusive cost, any denial and the proposed base amount."""
     if not spot_outflow_enabled():

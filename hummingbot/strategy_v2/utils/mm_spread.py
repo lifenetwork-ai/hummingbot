@@ -8,6 +8,7 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
+from hummingbot.core.admission_snapshot import spot_maker_fee
 from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
 
 ONE = Decimal('1')
@@ -256,9 +257,12 @@ class SpreadPolicy:
     def _fee(self, connector, pair, side, price, amount):
         base, quote = pair.split('-')
         try:
-            extra = dict(position_action=PositionAction.OPEN) if connector.name == "okx_perpetual" else {}
-            fee = connector.get_fee(base_currency=base, quote_currency=quote, order_type=OrderType.LIMIT_MAKER,
-                                    order_side=side, amount=amount, price=price, is_maker=True, **extra)
+            if connector.name == "okx":
+                fee = spot_maker_fee(connector, base, quote, OrderType.LIMIT_MAKER, side, amount, price)
+            else:
+                extra = dict(position_action=PositionAction.OPEN) if connector.name == "okx_perpetual" else {}
+                fee = connector.get_fee(base_currency=base, quote_currency=quote, order_type=OrderType.LIMIT_MAKER,
+                                        order_side=side, amount=amount, price=price, is_maker=True, **extra)
             if (not fee.percent.is_finite() or fee.percent_token not in (None, base, quote)
                     or any(item.token not in (base, quote) or not item.amount.is_finite() for item in fee.flat_fees)):
                 raise ValueError('fee_basis_unavailable')

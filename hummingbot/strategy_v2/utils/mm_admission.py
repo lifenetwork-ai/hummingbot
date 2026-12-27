@@ -104,7 +104,7 @@ class QuoteBudget:
     base: Decimal
     allocation: Optional[Decimal]
     fit_spot: bool = False
-    planned_buy: Decimal = ZERO
+    planned_buy: Optional[Decimal] = ZERO
     fit_outflow: bool = False
 
     def reserve(self, side, amount, price, *, spot, leverage, within_caps, limits=None, closing_fee=None, spot_debit=None):

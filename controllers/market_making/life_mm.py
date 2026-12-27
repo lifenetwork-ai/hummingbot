@@ -1859,6 +1859,24 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return sum((config.amount * config.entry_price for config in self._reserved_entries(exclude_id)
                     if side is None or config.side == side), Decimal(0))
 
+    def _planned_spot_buys(self, connector, *, preparing=None):
+        from hummingbot.core.order_submission_guard import unreserved_spot_buy_quote
+
+        def earlier_entries():
+            for row in self.executors_info:
+                if not row.is_active or row.is_trading or row.config.side != TradeType.BUY:
+                    continue
+                info = row.custom_info or {}
+                ids = info.get('order_ids')
+                if ids and len(ids) == 1 and row.config.id != preparing:
+                    # buy() returns a client ID before the create task starts.
+                    yield row.config, ids[0]
+                elif preparing is None and info.get('entry_not_submitted') is True:
+                    # Preparing peers must never wait on one another's initial reports.
+                    yield row.config, None
+
+        return unreserved_spot_buy_quote(connector, earlier_entries())
+
     def _entry_budget(self, connector, *, exclude_id=None, exposure=None, reject=None):
         reject = reject or self._quote_reason
         # A queued entry may already be in the executor report. Replace only its
@@ -1950,6 +1968,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         cost = Decimal(0)
         # At transport the durable outflow guard already owns this reservation.
         if candidate is not None and self.config.runtime_config_managed and spot and buy:
+            if budget.planned_buy is None:
+                reject('spot_outflow_unavailable', side, level_id=level_id)
+                return None
+
             def fit_buy(notional):
                 return self._fit_managed_spot_amount(connector, candidate, notional)
 
@@ -1971,7 +1993,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if denial:
             reject(denial, side, level_id=level_id)
             return None
-        budget.planned_buy += cost
+        if buy:
+            budget.planned_buy += cost
         return amount
 
     def _admit_candidate(self, connector, budget, config, *, first_limit=None):
@@ -2052,6 +2075,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 return []
             actions = super().create_actions_proposal()
             if budget.fit_outflow and spot_outflow_enabled():
+                if any(a.executor_config.side == TradeType.BUY for a in actions):
+                    budget.planned_buy = self._planned_spot_buys(connector)
                 # Consume limited BUY room nearest the market first, even for unsorted spreads.
                 actions.sort(key=lambda a: -a.executor_config.entry_price if a.executor_config.side == TradeType.BUY else 0)
             if self._inventory_floor is not None:
@@ -2738,6 +2763,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         try:
             budget = self._entry_budget(connector, exclude_id=original.id)
+            if budget is not None and budget.fit_outflow and original.side == TradeType.BUY:
+                budget.planned_buy = self._planned_spot_buys(connector, preparing=original.id)
             return self._admit_candidate(connector, budget, queued)
         except (ArithmeticError, ValueError, TypeError, KeyError):
             self._quote_reason('proposal_evaluation_unavailable', original.side, level_id=original.level_id)

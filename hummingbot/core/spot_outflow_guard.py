@@ -398,6 +398,45 @@ class SpotOutflowGuard:
         if reserve:
             self.orders[order.client_order_id] = (connector, order)
 
+    def _preview_order(self, amount, price):
+        return SimpleNamespace(trading_pair=self.policy["trading_pair"], amount=amount, price=price,
+                               order_type=OrderType.LIMIT_MAKER, trade_type=TradeType.BUY)
+
+    def _preview_cost(self, connector, order):
+        amount, price = Decimal(order.amount), Decimal(order.price)
+        if any(not value.is_finite() or value <= ZERO for value in (amount, price)):
+            raise ValueError('spot_outflow_order_terms_unavailable')
+        flat = self._flat_fee(connector, order)
+        return self.projection.required_quote(amount, price, flat), flat
+
+    def unreserved_buy_quote(self, connector, queued):
+        """Price earlier BUYs between executor publication and intent reservation, once per preview batch."""
+        if self.projection is None or self.reason_code:
+            return ZERO  # preview_candidate reports the authoritative denial.
+        pair = self.policy['trading_pair']
+        total = ZERO
+        try:
+            tracked = connector.in_flight_orders
+            held = self.projection.reservations
+            pending = {entry.id: entry for entry, identity in queued
+                       if identity is None or identity not in tracked and identity not in held}
+            for order in tracked.values():
+                if order.trade_type != TradeType.BUY or order.trading_pair != pair:
+                    continue
+                # A stale initial executor report may already have a native order.
+                scope = getattr(order, '_local_quote_scope', None)
+                if isinstance(scope, tuple) and len(scope) == 4 and matches_quote_scope(
+                        order, pending.get(scope[2]), scope[0]):
+                    pending.pop(scope[2])
+                if order.current_state == OrderState.PENDING_CREATE and order.client_order_id not in held:
+                    total += self._preview_cost(connector, order)[0]
+            for entry in pending.values():
+                order = self._preview_order(entry.amount, entry.entry_price)
+                total += self._preview_cost(connector, order)[0]
+            return total
+        except (ArithmeticError, ValueError, TypeError, AttributeError, LookupError, SubmissionBlocked):
+            return None
+
     def preview(self, connector, amount, price, quote_scope=None, *, planned_quote=ZERO):
         """Return the cost of a feasible proposal without creating a reservation."""
         cost, _ = self.preview_with_reason(connector, amount, price, quote_scope, planned_quote=planned_quote)
@@ -425,18 +464,16 @@ class SpotOutflowGuard:
             if quote_scope is not None:
                 observe_spot_buy_outflow(*quote_scope, reason)
             return None, reason, amount
-        order = SimpleNamespace(trading_pair=self.policy["trading_pair"], amount=amount, price=price,
-                                order_type=OrderType.LIMIT_MAKER, trade_type=TradeType.BUY)
+        order = self._preview_order(amount, price)
         try:
-            flat = self._flat_fee(connector, order)
-            required = self.projection.required_quote(amount, price, flat)
+            required, flat = self._preview_cost(connector, order)
             available = self.projection.available_quote()
             if fit is not None and planned_quote + required > available > planned_quote + flat:
                 smaller = fit(self.projection.funded_notional(available - planned_quote, flat))
                 if smaller is not None and ZERO < smaller < amount:
                     order.amount = amount = smaller
                     # Both the flat fee and the percentage estimate may depend on the new size.
-                    required = self.projection.required_quote(amount, price, self._flat_fee(connector, order))
+                    required, _ = self._preview_cost(connector, order)
             allowed = planned_quote + required <= available
             # Do not forecast speculative levels which depend on another proposal.
             self._denied_required = required if not allowed and not planned_quote else None
