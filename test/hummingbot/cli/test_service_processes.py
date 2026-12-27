@@ -408,3 +408,18 @@ async def test_failed_http_cleanup_cannot_be_marked_clean(monkeypatch):
     with pytest.raises(OSError, match='HTTP cleanup failed'):
         await host.run()
     assert host.closed is False
+
+
+def test_supervisor_boot_does_not_import_dataframe_or_trading_application():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, '-c', '''
+import sys
+from hummingbot.cli.service import main
+from hummingbot.cli.service_processes import run_supervisor
+from hummingbot.client.config.admin_config import AdminSettings
+from hummingbot.logger.service_logging import configure_service_logging
+assert 'pandas' not in sys.modules
+assert 'hummingbot.client.hummingbot_application' not in sys.modules
+'''], check=True)

@@ -9,8 +9,6 @@ from email.utils import parsedate_to_datetime
 
 from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ClientResponseError, ClientSSLError
 
-from hummingbot.connector.okx_order_status import OKX_RATE_LIMIT_CODE, OKXRateLimitError
-
 
 def http_status(error):
     if isinstance(error, ClientResponseError):
@@ -44,6 +42,8 @@ def transient_read(error):
 
 
 def retryable_order_read_error(error):
+    from hummingbot.connector.okx_order_status import OKXRateLimitError
+
     if isinstance(error, ClientSSLError):
         return False
     if isinstance(error, (ConnectionError, TimeoutError, ClientConnectionError, ClientPayloadError, OKXRateLimitError)):
@@ -53,6 +53,8 @@ def retryable_order_read_error(error):
 
 async def shutdown_order_read(fetch, *args, deadline=None, timeout=None, limiter=None, **kwargs):
     """Retry transient venue reads within a single shutdown deadline."""
+    from hummingbot.connector.okx_order_status import OKX_RATE_LIMIT_CODE, OKXRateLimitError
+
     loop = asyncio.get_running_loop()
     delays = (.15, .35, None) if deadline is not None else (None,)
     async with asyncio.timeout_at(deadline) as budget:

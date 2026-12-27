@@ -4,7 +4,6 @@ from typing import List, Optional
 import pandas as pd
 from pydantic import Field, field_validator
 
-from hummingbot.client.ui.interface_utils import format_df_for_printout
 from hummingbot.core.data_type.common import MarketDict, OrderType, PositionMode, PriceType, TradeType
 from hummingbot.strategy_v2.controllers.controller_base import ControllerBase, ControllerConfigBase
 from hummingbot.strategy_v2.executors.data_types import ConnectorPair
@@ -221,4 +220,6 @@ class DirectionalTradingControllerBase(ControllerBase):
         df = self.processed_data.get("features", pd.DataFrame())
         if df.empty:
             return []
+        from hummingbot.client.ui.interface_utils import format_df_for_printout
+
         return [format_df_for_printout(df.tail(5), table_format="psql",)]

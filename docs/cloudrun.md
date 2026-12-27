@@ -717,6 +717,17 @@ See [minimum instances](https://docs.cloud.google.com/run/docs/configuring/min-i
 [maximum instances](https://docs.cloud.google.com/run/docs/configuring/max-instances)
 and [CPU/billing behavior](https://docs.cloud.google.com/run/docs/configuring/billing-settings).
 
+Measure cold starts and ownership transfer separately. The supervisor defers
+dataframe imports and the API can initialize without loading the terminal UI.
+For overlapping instances, record when the new instance reports standby,
+when the previous owner stops and when the next owner generation appears.
+For a running session also measure the gap between the last verified two-sided
+quotes and the first verified pair under the new owner. A successful startup
+probe alone cannot establish quoting readiness. With only one instance,
+replacement may include the full cold start. Before keeping a standby warm,
+allow for its CPU, memory and PostgreSQL connections and verify API routing
+during overlap. Keep the database ownership fence in place.
+
 ### FE and first session
 
 - [ ] Complete the [FE browser acceptance](fe-integration.md#browser-acceptance-checklist)

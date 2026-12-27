@@ -67,31 +67,47 @@ async def cold_ladder(monkeypatch, *, recent):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('recent', [False, True])
-async def test_cold_depth_balances_sides_and_only_paces_a_recent_wallet_dispute(monkeypatch, recent):
+async def test_cold_depth_stays_bounded_until_real_acknowledgements(monkeypatch, recent):
     state = await cold_ladder(monkeypatch, recent=recent)
-    first = await state.run()
-    if not recent:
-        assert [a.executor_config.side for a in first] == [TradeType.BUY, TradeType.SELL] * 10
-        assert not state.controller.spot_depth_waiting
-        return
-    assert [a.executor_config.side for a in first] == [TradeType.BUY, TradeType.SELL] * 5
-    entries = [pending(monkeypatch, state, a) for a in first]
-    assert await state.run() == []
-    entry = entries[0]
-    entry.order.exchange_order_id = 'venue-' + entry.order.client_order_id
-    entry.order.current_state = OrderState.OPEN
-    entry.executor._open_order.order = entry.order
-    second = await state.run()
-    assert [a.executor_config.side for a in second] == [TradeType.BUY, TradeType.SELL] * 5
-    assert len({a.executor_config.level_id for a in first + second}) == 20
+    limit = 2 if recent else MAX_READY_SENDS
+    wave = await state.run()
+    assert [a.executor_config.side for a in wave] == [TradeType.BUY, TradeType.SELL] * (limit // 2)
+    assert {a.executor_config.level_id for a in wave} == {
+        f'{side}_{i}' for side in ('buy', 'sell') for i in range(limit // 2)}
+    waiting, seen = [], set()
+    while True:
+        assert len(wave) + len(waiting) <= limit
+        for action in wave:
+            level = action.executor_config.level_id
+            assert level not in seen
+            seen.add(level)
+            waiting.append(pending(monkeypatch, state, action))
+        assert not await state.run()
+        if len(seen) == 20:
+            break
+        assert state.controller.spot_depth_waiting
+        entry = waiting.pop(0)
+        entry.order.exchange_order_id = 'venue-' + entry.order.client_order_id
+        entry.order.current_state = OrderState.OPEN
+        entry.executor._open_order.order = entry.order
+        wave = await state.run()
+        assert len(wave) == 1
     assert not state.controller.spot_depth_waiting
+
+
+@pytest.mark.asyncio
+async def test_opening_prioritizes_closest_prices_even_with_reversed_spreads(monkeypatch):
+    state = await cold_ladder(monkeypatch, recent=True)
+    state.controller.config.buy_spreads.reverse()
+    state.controller.config.sell_spreads.reverse()
+    assert [a.executor_config.level_id for a in await state.run()] == ['buy_9', 'sell_9']
 
 
 @pytest.mark.asyncio
 async def test_first_ack_cannot_release_cold_depth_into_another_wallet_dispute(monkeypatch):
     state = await cold_ladder(monkeypatch, recent=True)
     entries = [pending(monkeypatch, state, action) for action in await state.run()]
-    assert len(entries) == 10
+    assert len(entries) == 2
     await state.dispute(frame_offset=400)
     assert state.wallet.balance_faults
     entry = entries[0]

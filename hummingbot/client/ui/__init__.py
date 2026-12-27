@@ -3,15 +3,18 @@ import sys
 from os.path import dirname, join, realpath
 from typing import Type
 
+import pandas as pd
 from prompt_toolkit.shortcuts import input_dialog, message_dialog
 from prompt_toolkit.styles import Style
 
 from hummingbot import root_path
+from hummingbot.client import format_decimal
 from hummingbot.client.config.conf_migration import migrate_configs, migrate_non_secure_configs_only
 from hummingbot.client.config.config_crypt import BaseSecretsManager, store_password_verification
 from hummingbot.client.config.security import Security
 from hummingbot.client.settings import CONF_DIR_PATH
 
+pd.options.display.float_format = format_decimal
 sys.path.insert(0, str(root_path()))
 
 

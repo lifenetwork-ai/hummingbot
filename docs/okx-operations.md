@@ -702,6 +702,15 @@ On `okx_wallet_recheck`, compare `wallet_read_age_ms` with the target
 the initial threshold applies. `wallet_read_in_flight` means a request is
 outstanding. Only accepted evidence can renew a snapshot.
 
+For overlapping wallet disputes, `okx_wallet_recheck` and wallet-triggered
+`mm_spot_withdrawal` can include a breakdown of `wallet_episode_ms` from the
+first unresolved currency. `wallet_reader_wait_ms` measures the wait for
+the first signed read. `wallet_rest_ms` covers time awaiting requests,
+including rate limiting and only the overlapping portion of an existing read.
+`wallet_followup_wait_ms` covers the remaining time, including gaps between
+attempts while proof is missing. `wallet_episode_reads` counts attempts.
+These connector-wide timings do not extend an individual order's deadline.
+
 During a USDT recheck, a managed Spot-only session can keep existing BUYs
 for up to 300 ms from the first dispute, with a maximum signed read age of
 one second. Each must have an exact committed ACK and an unfilled reservation
@@ -819,9 +828,19 @@ current batch entry is confirmed open, the controller can submit the final
 five or fewer levels together. Each turn recomputes deferred levels and
 rechecks funds and prices. The dashboard reports
 `proposal_pending_confirmation` while levels wait. This can restore the first
-quote sooner at the cost of a longer full rebuild. Normal startup retains
-batch submission. The separate wallet withdrawal pacing and verified fill
-handoff rules above take precedence.
+quote sooner at the cost of a longer full rebuild.
+
+When opening more than four eligible levels from an empty managed Spot
+ladder, the controller alternates sides and prioritizes the highest bid and
+lowest ask subject to inventory rules. It targets four outstanding entries,
+or two after a recent wallet recheck. The same exception for an unrepresented
+side applies. A confirmed entry frees one slot, even for a short tail.
+Wallet withdrawal pacing and verified fill handoffs take precedence.
+
+The recorder can group compatible OPEN acknowledgments already waiting
+across one contiguous group of up to four final checks and transport writes
+with at most one transport receipt. The skipped writes keep their order.
+Each send still requires its own final authorization.
 
 An executor may finish before its last running report is replaced. During
 that gap, an exact zero-fill cancellation or rejection for the reported order

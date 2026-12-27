@@ -3772,6 +3772,7 @@ async def test_scoped_transport_survives_joint_wallet_recheck_only_while_funded(
     assert not actions
     assert state.controller._quote_retention_deadline_ns == now + 300_000_000
     if case == 'timeout':
+        state.connector.wallet_evidence = state.wallet.wallet_evidence
         now += 300_000_000
         assert len(await state.run()) == 10
         record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
@@ -3779,6 +3780,8 @@ async def test_scoped_transport_survives_joint_wallet_recheck_only_while_funded(
         assert fields['retention_detail'] == 'dispute_timeout'
         assert fields['wallet_wait_ms'] == 300
         assert fields['wallet_last_frame_age_ms'] == 300
+        assert fields['wallet_reader_wait_ms'] == fields['wallet_episode_ms'] == 300
+        assert fields['wallet_episode_reads'] == fields['wallet_rest_ms'] == fields['wallet_followup_wait_ms'] == 0
     elif case == 'stop':
         assert len(state.controller.stop_quote_actions(reason='session_not_admitted')) == 10
     elif case == 'confirmed':

@@ -40,7 +40,7 @@ from hummingbot.core.order_submission_guard import (
     spot_create_stage,
 )
 from hummingbot.core.position_scope import validate_initial_positions
-from hummingbot.core.submission_admission import MAX_INTENT_BATCH, MAX_READY_SENDS
+from hummingbot.core.submission_admission import MAX_READY_SENDS
 from hummingbot.core.uncertain_order_reservations import retained_sell_debit, spot_cash_debit
 from hummingbot.core.utils.read_retry import retry_delay, transient_read
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
@@ -298,7 +298,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._wallet_confirmations = ()
         self._requote: Optional[SpotRequotePacing] = None
         self._spot_depth_batch: Optional[set[str]] = None
-        self._spot_depth_limit = MAX_READY_SENDS
+        self._spot_opening_limit: Optional[int] = None
         self._spot_entries = None
         self._spot_retention_entries = None
         self._quote_retention_deadline_ns = None
@@ -1215,8 +1215,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             reason = self._session_admission_reason or 'session_not_admitted'
         stages = retention.stages if retention is not None else None
         handoff_count = None
+        wallet_timing = None
         if (actions and reason == 'account_balance_unavailable' and self._executor_progress is not None
                 and self.config.connector_name == 'okx'):
+            markets = getattr(self.market_data_provider, 'connectors', None)
+            evidence = getattr(markets.get('okx'), 'wallet_evidence', None) if isinstance(markets, dict) else None
+            if isinstance(evidence, okx_account_observations.WalletEvidence):
+                wallet_timing = evidence.wait_fields(time.monotonic_ns())
             stopped = {action.executor_id for action in actions}
             handoffs = self._wallet_fill_handoffs(executors, stopped | waiting)
             if stages:
@@ -1229,7 +1234,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if retention is not None and sum(retention.withdrawals.get(key) == 'quote_refresh'
                                              for key in stopped) >= MAX_READY_SENDS:
                 self._spot_depth_batch = set()
-                self._spot_depth_limit = MAX_READY_SENDS
+                self._spot_opening_limit = None
             now = time.monotonic_ns()
             for row in executors:
                 if row.id in stopped and (retention is None or retention.withdrawals.get(row.id) in (
@@ -1246,7 +1251,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 self._requote.filled_levels(levels)
                 handoff_count = len(levels)
         observe_spot_withdrawals(
-            self.config, executors, actions, reason,
+            self.config, executors, actions, reason, wallet_timing=wallet_timing,
             withdrawals=retention.withdrawals if retention is not None else None,
             stages=stages, wallet_handoff_levels=handoff_count,
             policy_reasons=retention.policy_reasons if retention is not None else None,
@@ -2063,14 +2068,19 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if budget is None:
                 return []
             actions = super().create_actions_proposal()
-            if budget.fit_outflow and spot_outflow_enabled():
-                if any(a.executor_config.side == TradeType.BUY for a in actions):
-                    budget.planned_buy = self._planned_spot_buys(connector)
+            rebuilding = self._requote is not None and self._requote.rebuilding(now := time.monotonic_ns())
+            opening = budget.fit_outflow and not rebuilding and (
+                self._spot_opening_limit is not None if self.spot_depth_waiting else
+                len(actions) > MAX_READY_SENDS and not any(row.is_active for row in self.executors_info))
+            capped = budget.fit_outflow and spot_outflow_enabled()
+            if capped and any(a.executor_config.side == TradeType.BUY for a in actions):
+                budget.planned_buy = self._planned_spot_buys(connector)
+            if opening or capped:
                 # Consume limited BUY room nearest the market first, even for unsorted spreads.
-                actions.sort(key=lambda a: -a.executor_config.entry_price if a.executor_config.side == TradeType.BUY else 0)
+                actions.sort(key=lambda a: -a.executor_config.entry_price if a.executor_config.side == TradeType.BUY
+                             else a.executor_config.entry_price if opening else 0)
             if self._inventory_floor is not None:
                 actions.sort(key=lambda action: action.executor_config.level_id != self._inventory_floor.level_id)
-            rebuilding = self._requote is not None and self._requote.rebuilding(now := time.monotonic_ns())
             if rebuilding:
                 staged = set()
                 ready = []
@@ -2101,21 +2111,19 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if config is not action.executor_config:
                     action = action.model_copy(update={'executor_config': config})
                 accepted.append(action)
-            # Share the first durable batch across sides. Only defer the
-            # remaining depth when the wallet just needed signed verification.
-            if (budget.fit_outflow and not rebuilding and not self.spot_depth_waiting
-                    and len(accepted) > MAX_INTENT_BATCH and not any(row.is_active for row in self.executors_info)):
+            # Size the initial window for the serial final writer, not the
+            # larger intent insert. Even a clean wallet can change on the first ACK.
+            if opening and not self.spot_depth_waiting and len(accepted) > MAX_READY_SENDS:
                 rechecked = getattr(connector, 'recent_wallet_recheck', None)
-                if rechecked is not None and rechecked(self.config.trading_pair) is True:
-                    self._spot_depth_batch = set()
-                    self._spot_depth_limit = MAX_INTENT_BATCH
-                else:
-                    self._balance_spot_depth(accepted)
+                recent = rechecked is not None and rechecked(self.config.trading_pair) is True
+                self._spot_depth_batch = set()
+                self._spot_opening_limit = 2 if recent else MAX_READY_SENDS
             # Wallet recovery already stages one level per side and
             # explicitly prioritizes the first verified fill handoff.
             if self.spot_depth_waiting and accepted:
                 if rebuilding:
                     self._spot_depth_batch = None
+                    self._spot_opening_limit = None
                 else:
                     accepted = self._stage_spot_depth(connector, accepted)
             for action in accepted:
@@ -2160,22 +2168,23 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 pending[row.config.side] += 1
             elif row.id in self._spot_depth_batch:
                 progressed = True
-        room = max(0, self._spot_depth_limit - sum(pending.values()))
+        room = max(0, (self._spot_opening_limit or MAX_READY_SENDS) - sum(pending.values()))
         # A stalled side cannot monopolize the writer. Allow the other
         # side one entry even if the previous burst filled every slot.
         if not room and any(not pending[a.executor_config.side] for a in actions):
             room = 1
 
-        # A verified ACK can release a freshly priced native batch at
-        # startup. For expired depth allow only one extra tail level.
-        tail_limit = max(MAX_READY_SENDS + 1, self._spot_depth_limit)
-        short_tail = progressed and not self._stops_requested and len(actions) <= tail_limit
+        # Only an expired ladder can release its short tail on a single ACK.
+        # On startup each ACK frees exactly one slot.
+        short_tail = (self._spot_opening_limit is None and progressed and not self._stops_requested
+                      and len(actions) <= MAX_READY_SENDS + 1)
         if len(actions) <= room or short_tail:
             # A partial cancellation report can precede the rest of the withdrawal.
+            if self._spot_opening_limit is not None:
+                self._balance_spot_depth(actions, pending)
             if not self._stops_requested:
                 self._spot_depth_batch = None
-            if self._spot_depth_limit == MAX_INTENT_BATCH:
-                self._balance_spot_depth(actions)
+                self._spot_opening_limit = None
             return actions
 
         self._balance_spot_depth(actions, pending)

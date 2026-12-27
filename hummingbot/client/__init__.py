@@ -1,8 +1,6 @@
 import decimal
 import logging
 
-import pandas as pd
-
 FLOAT_PRINTOUT_PRECISION = 8
 
 
@@ -21,6 +19,3 @@ def format_decimal(n):
                 return str(n)
     except Exception as e:
         logging.getLogger().error(str(e))
-
-
-pd.options.display.float_format = lambda x: format_decimal(x)

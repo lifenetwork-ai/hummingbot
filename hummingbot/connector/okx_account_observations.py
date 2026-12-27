@@ -709,7 +709,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     # hold. The latest receipt still fences any signed reads already in flight.
     received_ns = monotonic_ns()
     if not faults:
-        connector._wallet_read_metrics.started_ns = received_ns
+        connector.wallet_evidence.begin_wait(received_ns)
     retention_read_ns = retention_started_ns = None
     failure = None
     if (signed_dispute and private_conflict and connector.name == 'okx'
@@ -1002,6 +1002,29 @@ class WalletEvidence:
     prefetched_read_ns: int | None = None
     durations: deque[int] = field(default_factory=lambda: deque(maxlen=16))
     p90_ns: int = 0
+    first_read_ns: int | None = None
+    episode_rest_ns: int = 0
+    episode_reads: int = 0
+
+    def begin_wait(self, now_ns):
+        """One interval across currencies. Count only the overlap of an existing GET."""
+        self.metrics.started_ns = now_ns
+        self.first_read_ns = now_ns if self.in_flight_ns is not None else None
+        self.episode_reads = int(self.in_flight_ns is not None)
+        self.episode_rest_ns = 0
+
+    def wait_fields(self, now_ns):
+        start = self.metrics.started_ns
+        if start is None:
+            return {}
+        elapsed = max(0, now_ns - start)
+        queue = elapsed if self.first_read_ns is None else max(0, self.first_read_ns - start)
+        rest = self.episode_rest_ns
+        if self.in_flight_ns is not None:
+            rest += max(0, now_ns - max(start, self.in_flight_ns))
+        return dict(wallet_episode_ms=elapsed // 1_000_000, wallet_episode_reads=self.episode_reads,
+                    wallet_reader_wait_ms=queue // 1_000_000, wallet_rest_ms=rest // 1_000_000,
+                    wallet_followup_wait_ms=max(0, elapsed - queue - rest) // 1_000_000)
 
     @property
     def prefetch_interval_ns(self):
@@ -1024,14 +1047,21 @@ class WalletEvidence:
         if self.faults:
             self.metrics.fault_reads += 1
         self.in_flight_ns = started = monotonic_ns()
+        if self.metrics.started_ns is not None:
+            self.episode_reads += 1
+            if self.first_read_ns is None:
+                self.first_read_ns = started
         try:
             response = await request
-            return started, monotonic_ns() - started, response
         finally:
+            finished = monotonic_ns()
+            if self.metrics.started_ns is not None:
+                self.episode_rest_ns += max(0, finished - max(started, self.metrics.started_ns))
             self.in_flight_ns = None
+        return started, finished - started, response
 
     def diagnostics(self, now_ns):
-        return dict(**self.metrics.fields(now_ns), wallet_read_p90_ms=self.p90_ns // 1_000_000,
+        return dict(**self.metrics.fields(now_ns), **self.wait_fields(now_ns), wallet_read_p90_ms=self.p90_ns // 1_000_000,
                     wallet_prefetch_after_ms=self.prefetch_interval_ns // 1_000_000,
                     wallet_read_age_ms=max(0, now_ns - self.snapshot.read_started_ns) // 1_000_000
                     if self.snapshot.read_started_ns else None)

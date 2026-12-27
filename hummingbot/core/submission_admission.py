@@ -114,11 +114,12 @@ class SubmissionAdmission:
                 self._send_write_waiters.pop(future, None)
 
     def take_work(self, maximum, compatible=None, *, final=False, across_send_write=False):
-        """Collect peers across at most one receipt or one contiguous burst of final checks."""
+        """Collect peers across one bounded send burst, preserving writer order."""
         queue = self._sends if final else self._admissions
         peers = []
         interleaved = []
         can_cross = across_send_write
+        crossed_receipt = False
         try:
             while queue and len(peers) < maximum:
                 future = queue[0]
@@ -126,11 +127,12 @@ class SubmissionAdmission:
                     queue.popleft()
                     continue
                 if can_cross and future in self._send_write_waiters:
-                    authority = self._send_write_waiters[future] == 'final_authority'
-                    if interleaved and not authority:
+                    receipt = self._send_write_waiters[future] == 'transport_receipt'
+                    if receipt and crossed_receipt:
                         break
+                    crossed_receipt |= receipt
                     interleaved.append(queue.popleft())
-                    can_cross = authority and len(interleaved) < MAX_READY_SENDS
+                    can_cross = len(interleaved) < MAX_READY_SENDS
                     continue
                 work = self._queued_writes.get(future)
                 if work is None or compatible is not None and not compatible(work):

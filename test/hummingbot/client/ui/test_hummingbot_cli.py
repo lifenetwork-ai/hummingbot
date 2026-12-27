@@ -1,5 +1,4 @@
-import asyncio
-import unittest
+from test.isolated_asyncio_wrapper_test_case import LocalClassEventLoopWrapperTestCase
 from unittest.mock import MagicMock, patch
 
 from prompt_toolkit.widgets import Button
@@ -14,14 +13,13 @@ from hummingbot.core.event.event_listener import EventListener
 from hummingbot.core.event.events import HummingbotUIEvent
 
 
-class HummingbotCLITest(unittest.TestCase):
+class HummingbotCLITest(LocalClassEventLoopWrapperTestCase):
     command_name = "command_1"
 
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls.ev_loop = asyncio.get_event_loop()
-        cls.ev_loop.run_until_complete(read_system_configs_from_yml())
+        cls.local_event_loop.run_until_complete(read_system_configs_from_yml())
 
     def setUp(self) -> None:
         super().setUp()

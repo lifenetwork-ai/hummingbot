@@ -11,7 +11,7 @@ import pytest
 
 def test_startup_boundary_keeps_runtime_cycles_collectable_and_never_refreezes():
     script = textwrap.dedent('''
-        import gc, weakref
+        import gc, sys, weakref
         from hummingbot.cli.api_gc import prepare_api_gc
 
         class Cycle:
@@ -21,6 +21,7 @@ def test_startup_boundary_keeps_runtime_cycles_collectable_and_never_refreezes()
         assert gc.is_tracked(static)
         enabled, thresholds = gc.isenabled(), gc.get_threshold()
         prepare_api_gc()
+        assert 'hummingbot.client.ui' not in sys.modules
         assert id(static) not in {id(value) for value in gc.get_objects()}
         assert gc.get_freeze_count() > 0
         assert gc.isenabled() == enabled and gc.get_threshold() == thresholds

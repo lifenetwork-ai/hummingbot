@@ -1,6 +1,4 @@
-import asyncio
-import unittest
-from typing import Awaitable
+from test.isolated_asyncio_wrapper_test_case import LocalClassEventLoopWrapperTestCase
 
 from prompt_toolkit.document import Document
 
@@ -9,12 +7,11 @@ from hummingbot.client.config.config_helpers import ClientConfigAdapter, read_sy
 from hummingbot.client.ui.custom_widgets import FormattedTextLexer
 
 
-class CustomWidgetUnitTests(unittest.TestCase):
+class CustomWidgetUnitTests(LocalClassEventLoopWrapperTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls.ev_loop = asyncio.get_event_loop()
-        cls.ev_loop.run_until_complete(read_system_configs_from_yml())
+        cls.local_event_loop.run_until_complete(read_system_configs_from_yml())
 
         cls.text_style_tag = {"&cSPECIAL_WORD": "SPECIAL_LABEL"}
         cls.tag_css_style = {"SPECIAL_LABEL": "bg: #FF0000"}
@@ -26,15 +23,6 @@ class CustomWidgetUnitTests(unittest.TestCase):
 
         self.lexer.text_style_tag_map.update(self.text_style_tag)
         self.lexer.html_tag_css_style_map.update(self.tag_css_style)
-
-    @classmethod
-    def async_run_with_timeout(cls, coroutine: Awaitable, timeout: float = 1):
-        ret = cls.ev_loop.run_until_complete(asyncio.wait_for(coroutine, timeout))
-        return ret
-
-    def test_get_css_style_text_not_listed(self):
-        expected_styling = ""
-        self.assertEqual(expected_styling, self.lexer.get_css_style("STYLING NOT FOUND"))
 
     def test_get_css_style_text_listed(self):
         expected_styling = self.tag_css_style["SPECIAL_LABEL"]

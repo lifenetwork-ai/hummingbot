@@ -298,3 +298,37 @@ async def test_okx_busy_burst_delays_only_new_entries_before_intent(monkeypatch)
     assert owner._entry_delay(connector, order) == pytest.approx(.1)
     now = 7.
     assert owner._entry_delay(connector, order) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operations,grouped', [
+    (['transport_receipt', 'final_authority'], True),
+    (['final_authority', 'transport_receipt', 'final_authority'], True),
+    (['transport_receipt', 'transport_receipt'], False),
+    (['final_authority'] * MAX_READY_SENDS + ['transport_receipt'], False),
+    (['transport_receipt', 'other_write'], False),
+])
+async def test_open_can_share_one_bounded_mixed_burst_without_reordering_writers(operations, grouped):
+    gate = BotOwnership(None, 'test').submission_admission
+    ack = QueuedWrite()
+    grants = []
+
+    async def writer(index, op):
+        async with gate.write(op, final=True):
+            grants.append(index)
+
+    async def receive():
+        if await gate.acquire(final=True, work=ack, operation='open_ack'):
+            gate.release()
+
+    async with gate:
+        tasks = [asyncio.create_task(writer(i, op)) for i, op in enumerate(operations)]
+        tasks.append(asyncio.create_task(receive()))
+        await asyncio.sleep(0)
+        for work, future in gate.take_work(8, final=True, across_send_write=True):
+            assert work is ack
+            future.set_result(None)
+    await asyncio.gather(*tasks)
+    assert grants == list(range(len(operations)))
+    assert ack.claimed is grouped
+    assert not gate.locked()

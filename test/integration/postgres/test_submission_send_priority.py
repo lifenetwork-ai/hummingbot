@@ -110,13 +110,14 @@ def test_ready_send_passes_admission_waiting_on_recorder(native, monkeypatch):
     assert not native.store.read()['recovery_state'].get('halt')
 
 
-@pytest.mark.parametrize('interleave', ['none', 'receipt', 'authority', 'authority_burst'])
+@pytest.mark.parametrize('interleave', ['none', 'receipt', 'authority', 'authority_burst', 'mixed'])
 @pytest.mark.parametrize('size', [2, 10])
 def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native, monkeypatch, interleave, size):
     ids = tuple(f'private-open-{index}' for index in range(size))
-    authorities = {'authority': 1, 'authority_burst': MAX_READY_SENDS}.get(interleave, 0)
+    authorities = {'authority': 1, 'authority_burst': MAX_READY_SENDS, 'mixed': MAX_READY_SENDS - 1}.get(interleave, 0)
+    with_receipt = interleave in ('receipt', 'mixed')
     receipt_id = 'http-response'
-    submitted_ids = (*ids, receipt_id) if interleave == 'receipt' else ids
+    submitted_ids = (*ids, receipt_id) if with_receipt else ids
     dispatched, all_dispatched = set(), native.loop.create_future()
     release_rest, release_receipt, interleaved_queued = (asyncio.Event() for _ in range(3))
     ack_queued = asyncio.Queue()
@@ -177,10 +178,10 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
                 acks = []
                 for index, identity in enumerate(ids):
                     if index == 1:
-                        if interleave == 'receipt':
+                        if with_receipt:
                             release_receipt.set()
                             await asyncio.wait_for(interleaved_queued.wait(), 3)
-                        elif authorities:
+                        if authorities:
                             for _ in range(authorities):
                                 interleaved_queued.clear()
                                 queued_writes.append(asyncio.create_task(
@@ -203,7 +204,7 @@ def test_received_open_acks_commit_as_a_batch_before_queued_recorder_work(native
     native.loop.run_until_complete(asyncio.wait_for(exercise(), 10))
     assert ordinary_observations == [[False] * size]
     assert authority_observations == [[False] * size] * authorities
-    assert writes == ([ids, (receipt_id,)] if interleave == 'receipt' else [ids])
+    assert writes == ([ids, (receipt_id,)] if with_receipt else [ids])
     assert native.transport.call.await_count == len(submitted_ids)
     assert not slot.locked()
     with native.manager.get_new_session() as db:

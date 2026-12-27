@@ -211,3 +211,40 @@ async def test_cash_capped_valuation_can_only_protect_funded_resting_sells(monke
         assert state.controller._quote_retention_deadline_ns == start + 1_250_000_000
         clock[0] = start + 1_250_000_000
         assert len(await state.run()) == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('overlap', [False, True])
+async def test_wallet_timeout_partitions_reader_rest_and_followup_wait(monkeypatch, overlap):
+    state, clock, read = await timed_wallet(monkeypatch, [100] * 4)
+    wallet = state.wallet
+    original = clock[0]
+
+    async def dispute():
+        await state.dispute(frame_offset=210)
+
+    async def response(**kwargs):
+        if overlap:
+            clock[0] += 30_000_000
+            await dispute()
+        clock[0] += 100_000_000
+        # A regressed signed reply does not settle the private update.
+        return dict(code='0', data=[dict(uTime=str(state.stamp + 101), details=state.rows)])
+
+    if not overlap:
+        await dispute()
+        clock[0] += 30_000_000
+    wallet._api_get = response
+    await wallet._update_balances()
+    clock[0] += 50_000_000
+    await read(80, 102)
+    clock[0] = original + (335 if overlap else 305) * 1_000_000
+    timing = wallet.wallet_evidence.wait_fields(clock[0])
+    assert timing['wallet_reader_wait_ms'] == (0 if overlap else 30)
+    assert timing['wallet_rest_ms'] == 180
+    assert timing['wallet_followup_wait_ms'] == (125 if overlap else 95)
+    assert timing['wallet_episode_reads'] == 2
+    assert timing['wallet_episode_ms'] == 305
+    assert not balance_trusted(wallet, 'BTC')
+    await read(100, 400)
+    assert wallet.wallet_evidence.wait_fields(clock[0]) == {}

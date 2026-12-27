@@ -1,11 +1,13 @@
 import errno
 import functools
 import socket
+from typing import TYPE_CHECKING
 from weakref import ref
 
 import cachetools
-import numpy as np
-import pandas as pd
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 def async_ttl_cache(ttl: int = 3600, maxsize: int = 1):
@@ -38,7 +40,9 @@ def async_ttl_cache(ttl: int = 3600, maxsize: int = 1):
     return decorator
 
 
-def map_df_to_str(df: pd.DataFrame) -> pd.DataFrame:
+def map_df_to_str(df: "pd.DataFrame") -> "pd.DataFrame":
+    import numpy as np
+
     return df.apply(lambda series: series.map(lambda x: np.format_float_positional(x, trim="-") if isinstance(x, float) else x)).astype(str)
 
 
