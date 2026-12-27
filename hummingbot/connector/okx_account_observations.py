@@ -28,6 +28,7 @@ class WalletReadMetrics:
     fault_reads: int = 0
     inflight_matches: int = 0
     retry_matches: int = 0
+    capped_equity_matches: int = 0
     cash_preserving_marks: int = 0
     fixed_hold_marks: int = 0
     urgent_polls: int = 0
@@ -46,6 +47,7 @@ class WalletReadMetrics:
         return dict(wallet_reads_total=self.reads, wallet_fault_reads_total=self.fault_reads,
                     wallet_inflight_matches_total=self.inflight_matches,
                     wallet_retry_matches_total=self.retry_matches,
+                    wallet_capped_equity_matches_total=self.capped_equity_matches,
                     wallet_cash_preserving_marks_total=self.cash_preserving_marks,
                     wallet_fixed_hold_marks_total=self.fixed_hold_marks,
                     wallet_urgent_polls_total=self.urgent_polls,
@@ -215,6 +217,7 @@ class _BalanceFault(NamedTuple):
     amounts_since_ns: int | None = None
     allocation_since_ns: int | None = None
     usdt_mark_only: bool = False
+    usdt_cash_capped: bool = False
     signed_overlap: _SignedOverlap | None = None
 
     @property
@@ -512,10 +515,15 @@ def _remember_wallet_frame(connector, details, native_ms, event_ms, replay_bound
     frames[asset] = event_ms
 
 
-def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_ms):
-    """Keep signed cash on a proven valuation change, otherwise return the recheck reason."""
+def _spot_only_wallet(connector):
     from hummingbot.core.order_submission_guard import admission_connectors
 
+    markets = admission_connectors(connector, None)
+    return connector.name == 'okx' and bool(markets) and 'okx_perpetual' not in markets
+
+
+def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_ms):
+    """Keep signed cash on a proven valuation change, otherwise return the recheck reason."""
     snapshot = connector.balance_snapshot
     if connector.balance_faults:
         return 'wallet_disputed'
@@ -529,8 +537,7 @@ def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_m
     if (not event_ms or not 0 < event_ms - snapshot.venue_ms <= WALLET_CLOCK_TOLERANCE_MS
             or event_ms <= connector._wallet_frame_ms.get('USDT', 0)):
         return 'frame_time'
-    markets = admission_connectors(connector, None)
-    if connector.name != 'okx' or not markets or 'okx_perpetual' in markets:
+    if not _spot_only_wallet(connector):
         return 'market_scope'
     signed = connector.account_balance_observations['USDT']
     if (_available_change(signed, observation) != 'equity'
@@ -624,7 +631,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
         failure = 'frame_not_newer'
     cash_hold = None
     amounts_since_ns = allocation_since_ns = None
-    usdt_mark_only = False
+    usdt_mark_only = usdt_cash_capped = False
     if retention_read_ns:
         # New envelopes always advance the venue fence. Remember when these
         # exact amounts first appeared, without carrying across an A-B-A change.
@@ -646,6 +653,13 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
             # debit or release, even if REST exactly matches the final row.
             usdt_mark_only = (asset == 'USDT' and available_change == 'equity'
                               and (previous is None or previous.usdt_mark_only))
+            # A change to availEq above the cash cap cannot increase or
+            # decrease Spot buying power. Never use this to retain orders or
+            # spend the prior row. It only allows an exact concurrent REST match.
+            if (previous is None and asset == 'USDT' and available_change == 'available_equity'
+                    and not connector._fill_confirmation_pending and _spot_only_wallet(connector)):
+                usdt_cash_capped = (signed['equity'] != row['equity']
+                                    and 0 < row['available_cash'] == _free_cash(signed) == _free_cash(row))
             # Fence the last allocation separately from the last exact row.
             # A pending fill always requires the stricter exact-row fence.
             allocation_since_ns = received_ns
@@ -659,7 +673,8 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                                   confirmation, signed_dispute, retention_read_ns, retention_started_ns=retention_started_ns,
                                   retention_snapshot=connector.balance_snapshot if retention_read_ns else None,
                                   retention_failure=failure, cash_hold=cash_hold, amounts_since_ns=amounts_since_ns,
-                                  allocation_since_ns=allocation_since_ns, usdt_mark_only=usdt_mark_only)
+                                  allocation_since_ns=allocation_since_ns, usdt_mark_only=usdt_mark_only,
+                                  usdt_cash_capped=usdt_cash_capped)
 
 
 def _cash_change(previous, current, gap_match):
@@ -787,9 +802,10 @@ def _confirms_inflight_freeze(connector, detail, snapshot_ms, native_ms, started
     hold = fault.cash_hold
     if hold is None:
         return False
-    # A Spot USDT valuation can move equity and frozen funds together.
-    # Both availability fields must have stayed unchanged throughout.
-    mark_only = fault.usdt_mark_only and not connector._fill_confirmation_pending
+    # An in-flight read still needs a strictly newer envelope and identical
+    # amounts below. Recheck account scope before using the cash cap.
+    mark_only = (not connector._fill_confirmation_pending
+                 and (fault.usdt_mark_only or (fault.usdt_cash_capped and _spot_only_wallet(connector))))
     if fault.retention_read_ns != connector.balance_snapshot.read_started_ns:
         # An intervening read invalidates the original shortcut. Require
         # independent agreement on both signed reads and the latest frame.
@@ -898,6 +914,8 @@ def _confirm_wallet(connector, *, discarded_read_ns=None, matching_freezes=None)
         connector._wallet_read_metrics.settled()
         if matched:
             connector._wallet_read_metrics.inflight_matches += 1
+            if any(f.usdt_cash_capped and started_ns <= f.received_ns for f in matching_freezes.values()):
+                connector._wallet_read_metrics.capped_equity_matches += 1
             if any(f.retention_read_ns != f.retention_snapshot.read_started_ns for f in matching_freezes.values()):
                 connector._wallet_read_metrics.retry_matches += 1
         connector._poll_notifier.settle_wallet_refresh(matched=matched)

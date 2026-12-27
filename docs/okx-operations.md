@@ -627,13 +627,22 @@ that cash and its allocation stayed constant while equity changed.
 Routine Spot freezes, releases and USDT equity updates can log at INFO
 when the clocks and cash split agree with the signed evidence. Check both
 INFO and WARNING for recheck counts. Both still require signed verification.
-`wallet_refresh_action` distinguishes a wallet read (`wallet`), a full sweep
-(`full`) and a request sharing pending work (`coalesced`). Count actual REST
-requests separately. A signed read that confirms all disputed currencies can
-clear a pending wallet-only wakeup. Fill confirmations and full sweeps remain
-scheduled. A wallet-only poll yields one event-loop turn so buffered BTC
+`wallet_refresh_action` records what was requested. Values are a wallet
+read (`wallet`), a request for order checks too (`full`), or a request
+sharing pending work (`coalesced`). Count actual REST requests separately.
+A signed read that confirms all disputed currencies can clear a pending
+wallet-only wakeup. Fill confirmations and full sweeps remain scheduled.
+A wallet-only poll yields one event-loop turn so buffered BTC
 and USDT updates can share a single request. An update arriving after the
 request begins still needs evidence covering that update.
+
+A Spot wallet request for order checks can skip healthy open orders if
+a full sweep started less than five seconds ago and completed. The connector
+checks WebSocket freshness against wall time at dispatch, since a frame can
+arrive between strategy ticks. Scheduled sweeps, stale or future timestamps
+and pending fill confirmations still require the full check. Compare deltas
+of `wallet_urgent_polls_total` and `wallet_open_peers_skipped_total` within
+one process. The second counter counts orders skipped across those polls.
 
 If a signed Spot read starts after a USDT allocation change, later updates
 to equity and frozen funds together can share that read. Total cash, both
@@ -641,6 +650,14 @@ availability limits and the currency timestamp must stay unchanged. The
 signed response must be strictly newer than the last frame and match all
 its amounts. A change and reversal of either availability limit still
 requires a fresh read. This optimization cannot confirm a fill.
+
+On a Spot-only account, a first USDT valuation update may change available
+equity while it stays at or above the same available cash limit. The wallet
+remains blocked until a signed response confirms the amounts. An in-flight
+read can settle this case when the currency timestamp is unchanged, the
+account timestamp is strictly newer than the frame and every amount matches.
+`wallet_capped_equity_matches_total` counts these matches as a subset of
+`wallet_inflight_matches_total`. This does not establish fill coverage.
 
 If a debit changes during a signed read, the reader still retries. An
 identical WebSocket update during that retry can settle with the retry

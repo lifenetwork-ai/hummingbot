@@ -346,6 +346,14 @@ class OKXAccountPolling:
         elapsed = monotonic() - started
         return elapsed if elapsed >= 0 else None
 
+    def _wallet_stream_fresh(self, now):
+        # WSConnection stamps receipts with time.time(). The strategy clock
+        # advances in ticks and can still precede the frame requesting this poll.
+        stream = self._user_stream_tracker
+        received = stream.last_recv_time if stream is not None else 0
+        # The tick only establishes that regular polling is running.
+        return self.current_timestamp > 0 and received > 0 and 0 <= now - received <= self.TICK_INTERVAL_LIMIT
+
     def can_refresh_wallet_only(self, *, valuation_update=False):
         """A dated Spot dispute needs fresh cash, even just after a full sweep."""
         notifier = self._poll_notifier
@@ -359,9 +367,9 @@ class OKXAccountPolling:
             return True
         # A USDT valuation update still needs a signed read. Use the normal
         # stream/urgent-order cadence for order history, without moving it.
-        return (valuation_update and not self._fill_confirmation_pending and self._user_stream_tracker is not None
-                and self.current_timestamp > 0 and self._user_stream_tracker.last_recv_time > 0
-                and elapsed < super()._get_poll_interval(self.current_timestamp))
+        now = time()
+        return (valuation_update and not self._fill_confirmation_pending and self._wallet_stream_fresh(now)
+                and elapsed < super()._get_poll_interval(now))
 
     def _can_limit_wallet_poll(self, notifier):
         # Recheck at dispatch. A queued request may have aged out, lost its
@@ -369,10 +377,7 @@ class OKXAccountPolling:
         if not notifier.wallet_triggered or self._fill_confirmation_pending:
             return False
         elapsed = self._spot_sweep_age(notifier)
-        stream = self._user_stream_tracker
-        received = stream.last_recv_time if stream is not None else 0
-        return (elapsed is not None and elapsed < self.SHORT_POLL_INTERVAL and received > 0
-                and 0 <= self.current_timestamp - received <= self.TICK_INTERVAL_LIMIT)
+        return elapsed is not None and elapsed < self.SHORT_POLL_INTERVAL and self._wallet_stream_fresh(time())
 
     async def _update_order_status(self, *, urgent_only=False):
         tracker = self._order_tracker

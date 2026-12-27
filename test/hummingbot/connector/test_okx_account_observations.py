@@ -3406,6 +3406,7 @@ async def test_spot_mark_recheck_uses_signed_wallet_without_extra_order_sweep(mo
     connector._user_stream_tracker = SimpleNamespace(last_recv_time=now if case != 'stale_stream' else 1.)
     connector._time_synchronizer.add_time_offset_ms_sample(100)
     monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic', lambda: now)
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.time', lambda: now)
     row = dict(cash('USDT', 10, 1100), availBal='8', availEq='8', frozenBal='1')
     await read_wallet(connector, 1200, row)
     poll.last_full_started = now - (connector.LONG_POLL_INTERVAL if case == 'overdue' else 6.)
@@ -3796,8 +3797,9 @@ async def test_spot_wallet_recheck_polls_urgent_orders_without_repeating_healthy
     notifier = connector._poll_notifier
     now = 1000.
     monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic', lambda: now)
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.time', lambda: now + .252)
     connector._set_current_timestamp(now)
-    connector._user_stream_tracker = SimpleNamespace(last_recv_time=now)
+    connector._user_stream_tracker = SimpleNamespace(last_recv_time=now + .250)
     connector._time_synchronizer.add_time_offset_ms_sample(100)
     await read_wallet(connector, 1200, cash('USDT', 10, 1100))
     notifier.last_full_started = now - .5
@@ -3848,3 +3850,96 @@ async def test_spot_wallet_recheck_polls_urgent_orders_without_repeating_healthy
     await connector._run_status_poll(notifier)
     assert connector._poll_order_fills.await_count == len(states)
     assert notifier.last_full_started == now
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('age, fresh', [
+    (0, True), (.001, True), (60, True), (60.001, False), (-.001, False), (None, False),
+])
+async def test_wallet_stream_clock_uses_receive_time_not_last_strategy_tick(monkeypatch, age, fresh):
+    from hummingbot.core.web_assistant.connections.ws_connection import WSConnection
+    from hummingbot.core.web_assistant.ws_assistant import WSAssistant
+
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    connector._time_synchronizer.add_time_offset_ms_sample(100)
+    connector._set_current_timestamp(1000.)
+    now = 1000.252
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.time', lambda: now)
+    ws = WSConnection(None)
+    connector._user_stream_tracker.data_source._ws_assistant = WSAssistant(ws)
+    if age is not None:
+        monkeypatch.setattr('hummingbot.core.web_assistant.connections.ws_connection.time',
+                            SimpleNamespace(time=lambda: now - age))
+        ws._update_last_recv_time(None)
+    poll = connector._poll_notifier
+    poll.last_full_started = time.monotonic() - 6
+    assert connector.can_refresh_wallet_only(valuation_update=True) is fresh
+    poll.last_full_started = time.monotonic() - .5
+    poll.set(wallet_triggered=True)
+    assert connector._can_limit_wallet_poll(poll) is fresh
+    connector._set_current_timestamp(float('nan'))  # detached from the regular polling clock
+    assert not connector._can_limit_wallet_poll(poll)
+    poll.clear()
+    poll.last_full_started = time.monotonic() - 6
+    assert not connector.can_refresh_wallet_only(valuation_update=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'lower', 'higher', 'at_cap', 'prior_below', 'below', 'intervening_debit', 'cash', 'margin_only',
+    'wrong_equity', 'wrong_frozen', 'tied', 'older', 'fill', 'shared', 'attach_perp', 'unbound', 'peer_fault',
+])
+async def test_inflight_signed_read_confirms_cash_capped_equity_only_with_matching_proof(monkeypatch, case):
+    from hummingbot.core import order_submission_guard
+
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    markets = {'okx': connector}
+    if case == 'shared':
+        markets['okx_perpetual'] = object()
+    monkeypatch.setattr(order_submission_guard, '_guard', None if case == 'unbound' else SimpleNamespace(connectors=markets))
+    original = dict(cash('USDT', 100, 1000), availBal='80', availEq='79' if case == 'prior_below' else '85', frozenBal='10')
+    await read_wallet(connector, 1100, original)
+    update = dict(original, eq='98', frozenBal='9', availEq={'higher': '86', 'at_cap': '80', 'below': '79'}.get(case, '84'))
+    if case == 'cash':
+        update['availBal'] = '79'
+    if case == 'margin_only':
+        update['eq'] = original['eq']
+    poll = connector._active_poll_notifier = connector._poll_notifier
+    reads = []
+
+    async def request(**kwargs):
+        reads.append(1)
+        assert len(reads) <= 2
+        if len(reads) == 2:
+            assert 'USDT' in connector.balance_faults and not BalanceVerifier.capture(connector, 'USDT').trusted
+            return dict(code='0', data=[dict(uTime='1400', details=[update])])
+        if case == 'intervening_debit':
+            await private_account_update(connector, dict(uTime='1150', details=[dict(update, availEq='69')]))
+        await private_account_update(connector, dict(uTime='1200', details=[update]))
+        assert 'USDT' in connector.balance_faults and not BalanceVerifier.capture(connector, 'USDT').trusted
+        if case == 'fill':
+            connector.request_fill_confirmation(1)
+        if case == 'peer_fault':
+            await private_account_update(connector, dict(uTime='1250', details=[dict(cash('BTC', 1, 1100), eq='bad')]))
+        if case == 'attach_perp':
+            markets['okx_perpetual'] = object()
+        signed = dict(update)
+        if case == 'wrong_equity':
+            signed['availEq'] = '83'
+        if case == 'wrong_frozen':
+            signed['frozenBal'] = '8'
+        return dict(code='0', data=[dict(uTime={'tied': '1200', 'older': '1199'}.get(case, '1300'), details=[signed])])
+
+    connector._api_get = request
+    try:
+        await poll.read(connector._update_balances)
+    finally:
+        connector._active_poll_notifier = None
+    matched = case in ('lower', 'higher', 'at_cap')
+    assert len(reads) == (1 if matched else 2)
+    assert connector._wallet_read_metrics.fields(time.monotonic_ns())['wallet_capped_equity_matches_total'] == int(matched)
+    assert not connector.balance_faults
+    if matched:
+        assert available_quote(connector) == 80
+    assert connector.account_balance_observations['USDT']['available_equity'] == Decimal(update['availEq'])
+    assert not BalanceVerifier.capture(connector, 'USDT').covers(1.2, 1)
