@@ -326,7 +326,7 @@ def test_spot_buy_requires_verified_inventory_after_send_marker(owned, monkeypat
         else:
             await read_wallet(wallet, stamp, quote)
             if case == 'stale_zero':
-                wallet.balance_snapshot = replace(wallet.balance_snapshot, observed_at=time.time() - 600)
+                wallet.wallet_evidence.snapshot = replace(wallet.balance_snapshot, observed_at=time.time() - 600)
                 await private_account_update(wallet, dict(details=[cash('USDT', 10000, stamp + 500)]))
             if case in ('reappears', 'invalid_reappearance', 'reconfirmed_zero'):
                 row = dict(base, uTime='')

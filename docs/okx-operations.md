@@ -370,10 +370,10 @@ For `mm_spot_withdrawal`, match `withdrawal_policy` to `withdrawal_reasons`
 in executor order. A `quote_policy` withdrawal distinguishes price bounds,
 the configured spread floor, volatility defense and the actual maker fee.
 Only fully acknowledged and independently funded Spot cash SELLs can bridge
-a USDT mark dispute with unchanged principal and availability. The recheck
-ends at the earlier of 300 ms from the first dispute and 1.3 s from the signed
-read. Other disputes retain the 1 s signed-read bound. No new quote can use
-the disputed balance.
+a USDT mark dispute with unchanged cash principal and effective availability.
+The recheck ends at the earlier of 300 ms from the first dispute and 1.3 s
+from the signed read. BUYs and other disputes retain the 1 s signed-read
+bound. No new quote can use the disputed balance.
 
 A complete native Spot BUY execution may finish its spending reservation without
 another REST lookup only when its exact order/trade identities, quantities,
@@ -653,7 +653,11 @@ requires a fresh read. This optimization cannot confirm a fill.
 
 On a Spot-only account, a first USDT valuation update may change available
 equity while it stays at or above the same available cash limit. The wallet
-remains blocked until a signed response confirms the amounts. An in-flight
+remains blocked until a signed response confirms the amounts.
+`wallet_cash_capped` identifies this case on `okx_wallet_recheck`. Existing
+SELLs may bridge the 1 s boundary only if the dispute began before expiry,
+no fill check is pending or in progress, and signed free base still covers
+every SELL including fees. A repeated frame cannot extend the wait. An in-flight
 read can settle this case when the currency timestamp is unchanged, the
 account timestamp is strictly newer than the frame and every amount matches.
 `wallet_capped_equity_matches_total` counts these matches as a subset of
@@ -685,11 +689,18 @@ schedule while it fetches the signed balance. This requires a healthy
 private stream and no urgent order or fill check. A scheduled full sweep
 still runs. Wallet-only reads never postpone the next sweep.
 
-When a managed Spot-only controller queues a create batch, it can request
-a signed wallet refresh before the first ACK if the previous read is at
-least 700 ms old. The serial reader deduplicates requests for that snapshot
-and respects pending fills and rate limits. Scheduling a refresh never
-extends the validity of the preceding read.
+With an open maker order or a queued create batch, a managed Spot-only
+controller can request one early signed refresh per snapshot. The initial
+threshold is 700 ms from the start of the last signed read. After four
+samples, the controller subtracts the p90 duration of the last 16 accepted
+dated reads plus 25 ms, down to a minimum threshold of 500 ms. If fewer
+than two request slots remain, it waits until 700 ms and checks capacity
+again. Urgent fill and dispute checks keep their own schedule.
+
+On `okx_wallet_recheck`, compare `wallet_read_age_ms` with the target
+`wallet_prefetch_after_ms`. A zero `wallet_read_p90_ms` during warmup means
+the initial threshold applies. `wallet_read_in_flight` means a request is
+outstanding. Only accepted evidence can renew a snapshot.
 
 During a USDT recheck, a managed Spot-only session can keep existing BUYs
 for up to 300 ms from the first dispute, with a maximum signed read age of

@@ -10,10 +10,9 @@ from time import monotonic, monotonic_ns, time
 
 from hummingbot.connector.exchange.okx.okx_constants import OKX_BALANCE_PATH
 from hummingbot.connector.okx_account_observations import (
+    BASE_PREFETCH_INTERVAL_NS,
     MAX_RETENTION_READ_AGE_NS,
-    WALLET_RECHECK_WAIT_NS,
-    BalanceSnapshot,
-    WalletReadMetrics,
+    WalletEvidence,
 )
 from hummingbot.connector.okx_order_status import (
     FILL_ARCHIVE_AGE_SECONDS,
@@ -72,7 +71,6 @@ class OKXAccountPoll(asyncio.Event):
         self._wallet_only_refresh = False
         self.wallet_refresh = False
         self._wallet_retry = None
-        self.prefetched_read_ns = None
         self.prefetch_logged_ns = {}
         self.cancel_ready = asyncio.Event()
         self.pending_cancels = {}
@@ -216,10 +214,7 @@ class OKXAccountPolling:
         self.account_balance_observations = {}
         self._wallet_observer = None
         self.balance_observation_times = {}
-        self._wallet_frame_ms = {}
-        self._balance_read_lock = asyncio.Lock()
-        self._wallet_read_metrics = WalletReadMetrics()
-        self.balance_snapshot = BalanceSnapshot()
+        self.wallet_evidence = WalletEvidence()
         self._account_update_ms = 0
         self._account_equity_version = (0, None)
         self.account_equity_conflict = None
@@ -227,7 +222,6 @@ class OKXAccountPolling:
         self.frozen_quote_observation = None
         self._last_confirmation_requested_ns = 0
         self._fill_confirmation_pending = False
-        self.balance_faults = {}
         super().__init__(*args, **kwargs)
         self._clock_refresh_lock = asyncio.Lock()
         self._clock_generation = 0
@@ -235,6 +229,26 @@ class OKXAccountPolling:
         self._status_reads = {}
         self._shutdown_reads = Counter()
         self._fill_reads = {}
+
+    @property
+    def balance_snapshot(self):
+        return self.wallet_evidence.snapshot
+
+    @property
+    def balance_faults(self):
+        return self.wallet_evidence.faults
+
+    @property
+    def _wallet_frame_ms(self):
+        return self.wallet_evidence.frames
+
+    @property
+    def _balance_read_lock(self):
+        return self.wallet_evidence.lock
+
+    @property
+    def _wallet_read_metrics(self):
+        return self.wallet_evidence.metrics
 
     async def _api_get(self, *args, **kwargs):
         if not kwargs.get('is_auth_required'):
@@ -284,7 +298,7 @@ class OKXAccountPolling:
         age = now - start
         if age < 0:
             return None
-        interval = MAX_RETENTION_READ_AGE_NS - WALLET_RECHECK_WAIT_NS
+        interval = self.wallet_evidence.prefetch_interval_ns
         # A poll in progress is not proof of renewal. Always arm the original
         # deadline even when another read is currently holding the reader.
         if not create_queued and not any(
@@ -317,13 +331,18 @@ class OKXAccountPolling:
             return deferred('in_flight', retry=True)
         if poll.is_set() or poll.refresh.is_set():
             return deferred('poll_queued', retry=True)
-        if poll.prefetched_read_ns == start:
+        if self.wallet_evidence.prefetched_read_ns == start:
             return deferred('already_requested')
         # At most one speculative request per snapshot, even after a stale
         # response. Urgent wallet/fill polls never consult this marker.
-        if not self.throttler.execute_task(OKX_BALANCE_PATH).within_capacity():
+        capacity = self.throttler.execute_task(OKX_BALANCE_PATH)
+        # Keep the last slot available for a fill or dispute during the extra lead time.
+        if age < BASE_PREFETCH_INTERVAL_NS:
+            if not capacity.has_capacity_for(2):
+                return (BASE_PREFETCH_INTERVAL_NS - age) / 1e9
+        elif not capacity.within_capacity():
             return deferred('throttled', retry=True)
-        poll.prefetched_read_ns = start
+        self.wallet_evidence.prefetched_read_ns = start
         poll.request_refresh(active=self._active_poll_notifier is poll, wallet=True)
         return interval / 1e9
 

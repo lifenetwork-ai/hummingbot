@@ -48,8 +48,19 @@ class SpotRetentionProof(NamedTuple):
     committed_buys_funded: bool
     sells_funded: bool
 
-    def withdraw_buy(self, *, awaiting_ack):
-        return self.quote_disputed and (awaiting_ack or not self.committed_buys_funded)
+    def withdrawal_reason(self, *, buy, before_send, pending, scoped_transport):
+        """Decide only whether to withdraw an existing reservation. Never authorize dispatch."""
+        if scoped_transport and (self.transport_buy_cover if buy else self.transport_sell_cover):
+            return None
+        if before_send:
+            return None if self.can_wait_before_send else 'pending_create'
+        if buy and self.quote_disputed and (pending or not self.committed_buys_funded):
+            return 'quote_balance_unverified'
+        if not buy and not self.sells_funded:
+            return 'base_balance_unverified'
+        if pending and not self.exact_cash_holds and (buy or not self.independent_sell_cover):
+            return 'pending_create'
+        return None
 
 
 def _amount(value):
@@ -510,12 +521,8 @@ class BalanceVerifier:
         independent_sells = False
         if settled_sells and independent_sell_cover:
             dispute = faults['USDT']
-            other = dict(dispute.retention_row.amounts)
-            independent_sells = (
-                dispute.usdt_mark_only and dispute.retention_read_ns == self.snapshot.read_started_ns
-                and _amount(other['available_cash']) == _amount(quote.available_cash)
-                and _amount(other['available_equity']) == _amount(quote.available_equity)
-                and hold.free_floor == min(_amount(quote.available_cash), _amount(quote.available_equity)))
+            independent_sells = dispute.protects_resting_sells(
+                connector, self.snapshot, _amount(quote.available_cash), _amount(quote.available_equity))
         # On a mixed ladder keep the shorter wakeup until the BUY fence
         # expires. Only the already acknowledged cash SELLs may bridge it.
         # Every BUY stays fully reserved until its terminal proof arrives.

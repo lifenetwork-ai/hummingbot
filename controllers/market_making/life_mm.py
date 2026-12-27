@@ -1775,23 +1775,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 pending = stage == 'recording_send' or stage in SPOT_ACK_STAGES
                 if side in filled_sides:
                     withdrawals.setdefault(identity, 'fill_pending')
-                elif identity in scoped_transports and not filled_sides and (
-                        proof.transport_buy_cover if side == TradeType.BUY else proof.transport_sell_cover):
-                    # Only wait for the existing request. Preserve all earlier
-                    # policy denials and never infer an ACK or release a hold.
                     continue
-                elif stage == 'before_send':
-                    # The full size is still reserved. A stop would irrevocably
-                    # revoke the very executor waiting for this signed read.
-                    if not proof.can_wait_before_send:
-                        withdrawals.setdefault(identity, 'pending_create')
-                elif side == TradeType.BUY and proof.withdraw_buy(awaiting_ack=pending):
-                    withdrawals.setdefault(identity, 'quote_balance_unverified')
-                elif side == TradeType.SELL and not proof.sells_funded:
-                    withdrawals.setdefault(identity, 'base_balance_unverified')
-                elif (pending and not proof.exact_cash_holds
-                      and not (side == TradeType.SELL and proof.independent_sell_cover)):
-                    withdrawals.setdefault(identity, 'pending_create')
+                reason = proof.withdrawal_reason(
+                    buy=side == TradeType.BUY, before_send=stage == 'before_send', pending=pending,
+                    scoped_transport=identity in scoped_transports and not filled_sides)
+                if reason:
+                    withdrawals.setdefault(identity, reason)
             keep = resident.keys() - withdrawals.keys()
             if not keep:
                 # Preserve the per-level decision even on a full withdrawal.

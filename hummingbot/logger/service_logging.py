@@ -60,7 +60,7 @@ class ServiceFormatter(logging.Formatter):
                      "wallet_overlap_fill_checks", "wallet_reads_total", "wallet_fault_reads_total", "wallet_inflight_matches_total", "wallet_fault_ms_total",
                      "wallet_cash_preserving_marks_total", "wallet_fixed_hold_marks_total",
                      "wallet_urgent_polls_total", "wallet_open_peers_skipped_total", "wallet_capped_equity_matches_total",
-                     "wallet_refresh_deferrals_total",
+                     "wallet_refresh_deferrals_total", "wallet_read_p90_ms", "wallet_prefetch_after_ms", "wallet_cash_capped",
                      "wallet_wait_ms", "wallet_read_age_ms", "wallet_last_frame_age_ms", "wallet_retry_matches_total", "wallet_handoff_levels",
                      "proof_status_us", "proof_fills_us", "proof_recheck_us", "proof_record_us", "proof_release_us", "proof_total_us",
                      "retention_denial", "retention_detail", "retention_executor", "wallet_fault_cause",

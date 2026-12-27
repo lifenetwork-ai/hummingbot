@@ -1,0 +1,213 @@
+"""Replays of Spot wallet read deadlines and conflicting private frames, without wall-clock sleeps."""
+import asyncio
+import json
+from test.hummingbot.connector.test_okx_account_observations import private_account_update, read_wallet
+from test.hummingbot.strategy_v2.controllers.test_spot_wallet_retention import (
+    committed_buy_guard,
+    ladder,
+    use_wallet_clock,
+)
+
+import pytest
+
+from hummingbot.connector.exchange.okx.okx_constants import OKX_BALANCE_PATH
+from hummingbot.connector.okx_account_observations import balance_trusted
+from hummingbot.core import order_submission_guard
+from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.logger.service_logging import ServiceFormatter
+
+
+async def timed_wallet(monkeypatch, durations):
+    state = await ladder(monkeypatch, buys=3, skew=True)
+    wallet = state.wallet
+    wallet._time_synchronizer.add_time_offset_ms_sample(100)
+    wallet.in_flight_orders.update(state.connector.in_flight_orders)
+    clock = [wallet.balance_snapshot.read_started_ns + 1_000_000]
+    use_wallet_clock(monkeypatch, lambda: clock[0])
+    state.rows[1].update(availBal='9998', availEq='9999', frozenBal='.5')
+
+    async def read(delay_ms, stamp):
+        async def response(**kwargs):
+            clock[0] += delay_ms * 1_000_000
+            return dict(code='0', data=[dict(uTime=str(state.stamp + stamp), details=state.rows)])
+        wallet._api_get = response
+        await wallet._update_balances()
+        state.sync()
+
+    for i, duration in enumerate(durations):
+        await read(duration, 110 + i)
+    return state, clock, read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('latencies,due', [([100] * 5, 575), ([300] * 5, 500), ([850] + [80] * 15, 595)])
+async def test_prefetch_reserves_observed_latency_with_bounded_headroom(monkeypatch, latencies, due):
+    state, clock, _ = await timed_wallet(monkeypatch, latencies)
+    wallet = state.wallet
+    start = wallet.balance_snapshot.read_started_ns
+    clock[0] = start + (due - 1) * 1_000_000
+    assert wallet.prefetch_quote_wallet('BTC-USDT') == pytest.approx(.001)
+    clock[0] += 1_000_000
+    wallet.prefetch_quote_wallet('BTC-USDT')
+    assert wallet._poll_notifier.wallet_refresh
+
+
+@pytest.mark.asyncio
+async def test_early_prefetch_leaves_last_slot_for_urgent_confirmation(monkeypatch):
+    state, clock, _ = await timed_wallet(monkeypatch, [100] * 4)
+    wallet = state.wallet
+    limit, _ = wallet.throttler.get_related_limits(OKX_BALANCE_PATH)
+    for _ in range(int(limit.limit) - 1):
+        async with wallet.throttler.execute_task(OKX_BALANCE_PATH):
+            pass
+    start = wallet.balance_snapshot.read_started_ns
+    clock[0] = start + 575_000_000
+    assert wallet.prefetch_quote_wallet('BTC-USDT') == pytest.approx(.125)
+    assert not wallet._poll_notifier.wallet_refresh
+    clock[0] = start + 700_000_000
+    wallet.prefetch_quote_wallet('BTC-USDT')
+    assert wallet._poll_notifier.wallet_refresh
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('result', ['fresh', 'regressed', 'cancelled', 'error'])
+async def test_signed_read_lifecycle_clears_inflight_without_renewing_stale_proof(monkeypatch, result):
+    state, clock, _ = await timed_wallet(monkeypatch, [100] * 4)
+    wallet = state.wallet
+    original = wallet.balance_snapshot
+    clock[0] += 50_000_000
+    started = clock[0]
+
+    async def response(**kwargs):
+        assert wallet.wallet_evidence.in_flight_ns == started
+        assert wallet.balance_snapshot is original
+        clock[0] += 120_000_000
+        if result == 'cancelled':
+            raise asyncio.CancelledError
+        if result == 'error':
+            raise IOError('read failed')
+        return dict(code='0', data=[dict(uTime=str(state.stamp + (200 if result == 'fresh' else 102)), details=state.rows)])
+
+    wallet._api_get = response
+    if result in ('cancelled', 'error'):
+        with pytest.raises(asyncio.CancelledError if result == 'cancelled' else IOError):
+            await wallet._update_balances()
+    else:
+        await wallet._update_balances()
+    assert wallet.wallet_evidence.in_flight_ns is None
+    assert not wallet._balance_read_lock.locked()
+    assert (wallet.balance_snapshot is original) == (result != 'fresh')
+    assert wallet.wallet_evidence.p90_ns == (120_000_000 if result == 'fresh' else 100_000_000)
+    assert wallet.wallet_evidence.snapshot is wallet.balance_snapshot
+    assert wallet.wallet_evidence.faults is wallet.balance_faults
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['renewed', 'stale', 'reordered', 'fill'])
+async def test_demo_recheck_during_renewal_keeps_original_deadlines(monkeypatch, case, caplog):
+    # 22:22:36.414 / .499 / .589 / .709. Replay observed offsets with synthetic amounts.
+    state, clock, read = await timed_wallet(monkeypatch, [100] * 5)
+    wallet = state.wallet
+    original = wallet.balance_snapshot.read_started_ns
+    guard = committed_buy_guard(state, monkeypatch)
+    clock[0] = original + 575_000_000
+    wallet.prefetch_quote_wallet('BTC-USDT')
+    if wallet._poll_notifier.wallet_refresh:
+        await read(100, 102 if case == 'stale' else 180)
+    clock[0] = original + 707_000_000
+    wallet._poll_notifier.set()
+    signed = state.rows[1]
+    mark = dict(signed, eq='10001', availEq='10000', frozenBal='.7')
+
+    async def frame(at, offset, row):
+        clock[0] = original + at * 1_000_000
+        await private_account_update(wallet, dict(uTime=str(state.stamp + offset), details=[row]))
+        state.sync()
+
+    async def delayed(**kwargs):
+        await frame(792, 210, mark)
+        record = next(r for r in caplog.records if getattr(r, 'event', '') == 'okx_wallet_recheck')
+        fields = json.loads(ServiceFormatter('json', {}).format(record))
+        assert fields['wallet_read_in_flight']
+        assert fields['wallet_read_p90_ms'] == 100
+        assert fields['wallet_prefetch_after_ms'] == 575
+        assert fields['wallet_read_age_ms'] == (792 if case == 'stale' else 217)
+        await frame(882, 205 if case == 'reordered' else 300, signed)
+        if case == 'fill':
+            wallet.request_fill_confirmation(clock[0])
+        clock[0] = original + 1_002_000_000
+        assert not balance_trusted(wallet, 'USDT')
+        actions = await state.run()
+        assert not state.controller.create_actions_proposal()
+        if case in ('renewed', 'fill'):
+            assert not actions
+            assert state.controller._quote_retention_deadline_ns == original + 1_092_000_000
+        else:
+            assert len(actions) == 10
+        assert len(guard.projection.reservations) == 3
+        return dict(code='0', data=[dict(uTime=str(state.stamp + 310), details=state.rows)])
+
+    wallet._api_get = delayed
+    await wallet._update_balances()
+    # The in-flight read started before both private frames. Only a subsequent
+    # signed read can settle this sequence.
+    assert not balance_trusted(wallet, 'USDT')
+    if case == 'fill':
+        assert wallet._fill_confirmation_pending
+    clock[0] += 1_000_000
+    await read_wallet(wallet, state.stamp + 400, *state.rows)
+    assert balance_trusted(wallet, 'USDT')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['capped', 'below', 'changed_cash', 'reverted', 'short_base', 'pending', 'fill',
+                                  'late_fill', 'reading_fill', 'shared', 'already_expired', 'replay'])
+async def test_cash_capped_valuation_can_only_protect_funded_resting_sells(monkeypatch, case, caplog):
+    state, clock, _ = await timed_wallet(monkeypatch, [100] * 4)
+    wallet = state.wallet
+    if case == 'short_base':
+        state.rows[0].update(availBal='.5', availEq='.5', frozenBal='999.5')
+        await read_wallet(wallet, state.stamp + 130, *state.rows)
+    if case == 'pending':
+        state.levels[-1].order.current_state = OrderState.PENDING_CREATE
+    if case == 'fill':
+        wallet.request_fill_confirmation(clock[0])
+    if case == 'reading_fill':
+        wallet._reading_fill_checks = frozenset({(clock[0], 'BTC-USDT')})
+    guard = committed_buy_guard(state, monkeypatch)
+    start = wallet.balance_snapshot.read_started_ns
+    clock[0] = start + (1_000_000_000 if case == 'already_expired' else 950_000_000)
+    row = dict(state.rows[1], eq='10001', availEq='9997' if case == 'below' else '10000', frozenBal='.7')
+    if case == 'changed_cash':
+        row['availBal'] = '9997'
+    # The fixture has separate adapter and controller views of the same account.
+    owner = order_submission_guard._guard
+    owner.connectors = {'okx': wallet}
+    if case == 'reverted':
+        await private_account_update(wallet, dict(uTime=str(state.stamp + 180), details=[dict(row, availBal='9997')]))
+    await private_account_update(wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    if case in ('capped', 'below', 'changed_cash', 'reading_fill', 'fill'):
+        record = next(r for r in caplog.records if getattr(r, 'event', '') == 'okx_wallet_recheck')
+        assert json.loads(ServiceFormatter('json', {}).format(record))['wallet_cash_capped'] is (case == 'capped')
+    if case == 'replay':
+        await private_account_update(wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    if case == 'late_fill':
+        wallet.request_fill_confirmation(clock[0])
+    owner.connectors = {'okx': state.connector}
+    if case == 'shared':
+        owner.connectors['okx_perpetual'] = object()
+    state.connector._fill_confirmation_pending = wallet._fill_confirmation_pending
+    state.connector._reading_fill_checks = wallet._reading_fill_checks
+    state.connector._pending_fill_checks = wallet._pending_fill_checks
+    state.sync()
+    clock[0] = start + 1_001_000_000
+    actions = await state.run()
+    assert not balance_trusted(wallet, 'USDT')
+    assert not state.controller.create_actions_proposal()
+    assert len(guard.projection.reservations) == 3
+    expected = state.levels[:3] if case in ('capped', 'replay') else state.levels
+    assert {a.executor_id for a in actions} == {e.executor.config.id for e in expected}
+    if case in ('capped', 'replay'):
+        assert state.controller._quote_retention_deadline_ns == start + 1_250_000_000
+        clock[0] = start + 1_250_000_000
+        assert len(await state.run()) == 7

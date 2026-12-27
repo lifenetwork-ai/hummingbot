@@ -5,6 +5,7 @@ without changing the connector's trading balance semantics or valuing positions.
 """
 import asyncio
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal, Inexact, InvalidOperation, localcontext
 from enum import Enum, auto
@@ -19,6 +20,7 @@ WALLET_CLOCK_TOLERANCE_MS = 1000
 WALLET_RECHECK_WAIT_SECONDS = .3
 MAX_RETENTION_READ_AGE_NS = 1_000_000_000
 WALLET_RECHECK_WAIT_NS = int(WALLET_RECHECK_WAIT_SECONDS * 1e9)
+BASE_PREFETCH_INTERVAL_NS = MAX_RETENTION_READ_AGE_NS - WALLET_RECHECK_WAIT_NS
 
 
 @dataclass(slots=True)
@@ -250,6 +252,23 @@ class _BalanceFault(NamedTuple):
         # Neither a repeated frame nor a lagging read can renew the first wait.
         age = MAX_RETENTION_READ_AGE_NS + (WALLET_RECHECK_WAIT_NS if independent_sells else 0)
         return min(self.retention_read_ns + age, self.retention_started_ns + WALLET_RECHECK_WAIT_NS)
+
+    def protects_resting_sells(self, connector, snapshot, available_cash, available_equity):
+        """Only allow a short USDT recheck for SELLs independently funded in base."""
+        if (self.retention_read_ns != snapshot.read_started_ns or self.retention_started_ns is None
+                or self.cash_hold is None or self.retention_row is None):
+            return False
+        other = dict(self.retention_row.amounts)
+        if (other['available_cash'] != available_cash
+                or self.cash_hold.free_floor != min(available_cash, available_equity)):
+            return False
+        if self.usdt_mark_only:
+            return other['available_equity'] == available_equity
+        # A change in availEq can be non-binding for Spot. It is still
+        # disputed for every send, pending ACK and BUY. Never revive old proof.
+        return (self.usdt_cash_capped and self.retention_started_ns < self.retention_read_ns + MAX_RETENTION_READ_AGE_NS
+                and _spot_only_wallet(connector) and _spot_fill_checks(connector) == frozenset()
+                and 0 < available_cash <= min(available_equity, other['available_equity']))
 
     def private_supersedes(self, native_ms):
         return not self.needs_signed_read and (native_ms or 0) > max(self.currency_ms, self.account_ms)
@@ -739,11 +758,9 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
             # debit or release, even if REST exactly matches the final row.
             usdt_mark_only = (asset == 'USDT' and available_change == 'equity'
                               and (previous is None or previous.usdt_mark_only))
-            # A change to availEq above the cash cap cannot increase or
-            # decrease Spot buying power. Never use this to retain orders or
-            # spend the prior row. It only allows an exact concurrent REST match.
+            # Only the first frame may establish a non-binding availEq change.
             if (previous is None and asset == 'USDT' and available_change == 'available_equity'
-                    and not connector._fill_confirmation_pending and _spot_only_wallet(connector)):
+                    and _spot_fill_checks(connector) == frozenset() and _spot_only_wallet(connector)):
                 usdt_cash_capped = (signed['equity'] != row['equity']
                                     and 0 < row['available_cash'] == _free_cash(signed) == _free_cash(row))
             # Fence the last allocation separately from the last exact row.
@@ -844,8 +861,9 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                  wallet_row_ms=private_conflict.native_ms if private_conflict else None,
                  wallet_refresh_action=action, wallet_cash_change=change,
                  wallet_available_change=available_change, wallet_mark_recheck_reason=mark_recheck_reason,
-                 wallet_read_in_flight=connector._balance_read_lock.locked(),
-                 **connector._wallet_read_metrics.fields(connector.balance_faults[asset].received_ns),
+                 wallet_read_in_flight=connector.wallet_evidence.in_flight_ns is not None,
+                 wallet_cash_capped=connector.balance_faults[asset].usdt_cash_capped,
+                 **connector.wallet_evidence.diagnostics(connector.balance_faults[asset].received_ns),
                  wallet_changed_fields=changed_fields, wallet_cash_split=split,
                  wallet_signed_cash_split=signed_split, wallet_cash_gap_match=gap_match)
     if reason == 'wallet_signed_dispute' and asset == 'USDT' and connector.name == 'okx':
@@ -941,7 +959,7 @@ def _request_private_recheck(connector, details, event_ms, native_ms, *, reason,
             elif frame.same_frame(key):
                 return
         if not connector.balance_faults:
-            resolved = getattr(connector, '_resolved_wallet_replays', {}).get(details['ccy'])
+            resolved = connector.wallet_evidence.resolved_replays.get(details['ccy'])
             if resolved is not None:
                 observation, conflict = resolved
                 if (connector.account_balance_observations.get(details['ccy']) is observation
@@ -967,69 +985,119 @@ def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None, lo
                                       review=review if previous is None and local_dispute else None)
 
 
-def _confirm_wallet(connector, *, discarded_read_ns=None, matching_freezes=None):
-    """Settle all currencies against the same signed response, coalescing any retry."""
-    snapshot = connector.balance_snapshot
-    if discarded_read_ns is None:
-        connector._resolved_wallet_replays = {}
-        if snapshot.observed_at is None:
+@dataclass(slots=True)
+class WalletEvidence:
+    """One connector's signed snapshot, disputed frames and serialized REST lifecycle.
+
+    Requests and latency samples are scheduling evidence only. Only the signed
+    merge can publish a new snapshot or settle a disputed balance.
+    """
+    snapshot: BalanceSnapshot = field(default_factory=BalanceSnapshot)
+    faults: dict[str | None, _BalanceFault] = field(default_factory=dict)
+    frames: dict[str, int] = field(default_factory=dict)
+    resolved_replays: dict = field(default_factory=dict)
+    metrics: WalletReadMetrics = field(default_factory=WalletReadMetrics)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    in_flight_ns: int | None = None
+    prefetched_read_ns: int | None = None
+    durations: deque[int] = field(default_factory=lambda: deque(maxlen=16))
+    p90_ns: int = 0
+
+    @property
+    def prefetch_interval_ns(self):
+        # Leave the full dispute window plus one observed REST trip and
+        # 25 ms scheduler slack. Limit speculation to two requests/second.
+        lead = min(200_000_000, self.p90_ns + 25_000_000) if self.p90_ns else 0
+        return BASE_PREFETCH_INTERVAL_NS - lead
+
+    def observe_latency(self, duration_ns):
+        if duration_ns <= 0:
             return
-        started_ns = snapshot.read_started_ns
-    else:
-        snapshot = None
-        started_ns = discarded_read_ns
-    # Never settle a subset from a concurrent read. Invalid, missing or
-    # superseded siblings must leave the ordinary signed recheck in place.
-    faults = connector.balance_faults
-    matched = (bool(matching_freezes) and matching_freezes.keys() == faults.keys()
-               and (len(faults) == 1 or len(faults) == 2 and 'USDT' in faults)
-               and any(started_ns <= fault.received_ns for fault in faults.values())
-               and all(faults[asset] is fault for asset, fault in matching_freezes.items()))
-    retry = deferred = False
-    retry_deadline = None
-    for asset, fault in tuple(connector.balance_faults.items()):
-        decision = fault.signed_decision(asset, snapshot, started_ns, present=asset in connector.account_balance_observations,
-                                         matching_freeze=matched)
-        if decision in (_WalletDecision.RETRY, _WalletDecision.DEFER):
-            connector.balance_faults[asset] = fault._replace(lagging_retries=fault.lagging_retries + 1)
-            retry |= decision is _WalletDecision.RETRY
-            deferred |= decision is _WalletDecision.DEFER
-            if decision is _WalletDecision.DEFER and (deadline := fault.retention_deadline_ns) is not None:
-                retry_deadline = deadline if retry_deadline is None else min(retry_deadline, deadline)
-        if decision is not _WalletDecision.CONFIRM:
-            continue
-        conflict = fault.replay_frame
-        if (conflict and conflict.reason == 'wallet_signed_conflict'
-                and snapshot.venue_ms > max(conflict.event_ms, conflict.signed_through)
-                and snapshot.confirmed_times.get(asset) == conflict.floor_ms):
-            connector._resolved_wallet_replays[asset] = (connector.account_balance_observations[asset], conflict)
-        del connector.balance_faults[asset]
-        if fault.signed_confirmation is not None:
-            if asset is not None:
-                connector._wallet_read_metrics.last_confirmed_ns[asset] = monotonic_ns()
-            fault.signed_confirmation.set()
-    if snapshot is not None and not connector.balance_faults:
-        connector._wallet_read_metrics.settled()
-        if matched:
-            connector._wallet_read_metrics.inflight_matches += 1
-            if any(f.usdt_cash_capped and started_ns <= f.received_ns for f in matching_freezes.values()):
-                connector._wallet_read_metrics.capped_equity_matches += 1
-            if any(f.retention_read_ns != f.retention_snapshot.read_started_ns for f in matching_freezes.values()):
-                connector._wallet_read_metrics.retry_matches += 1
-        connector._poll_notifier.settle_wallet_refresh(matched=matched)
-    if retry:
-        notifier = connector._poll_notifier
-        notifier.request_refresh(active=getattr(connector, '_active_poll_notifier', None) is notifier, wallet=True)
-    elif deferred:
-        delay = .1
-        if retry_deadline is not None:
-            now = monotonic_ns()
-            if started_ns <= now < retry_deadline:
-                # Reserve the last read's duration and split any remaining
-                # slack between venue catch-up and response-time variation.
-                slack = retry_deadline - now - (now - started_ns)
-                delay = min(delay, max(0, slack) / 2e9)
-        connector._poll_notifier.defer_wallet_refresh(connector, delay=delay)
+        self.durations.append(duration_ns)
+        if len(self.durations) >= 4:
+            # Nearest-rank p90. Sort only at publication, never on a controller tick.
+            self.p90_ns = sorted(self.durations)[-1 - len(self.durations) // 10]
+
+    async def read(self, notifier, request):
+        notifier.consume_wallet_refresh()
+        self.metrics.reads += 1
+        if self.faults:
+            self.metrics.fault_reads += 1
+        self.in_flight_ns = started = monotonic_ns()
+        try:
+            response = await request
+            return started, monotonic_ns() - started, response
+        finally:
+            self.in_flight_ns = None
+
+    def diagnostics(self, now_ns):
+        return dict(**self.metrics.fields(now_ns), wallet_read_p90_ms=self.p90_ns // 1_000_000,
+                    wallet_prefetch_after_ms=self.prefetch_interval_ns // 1_000_000,
+                    wallet_read_age_ms=max(0, now_ns - self.snapshot.read_started_ns) // 1_000_000
+                    if self.snapshot.read_started_ns else None)
+
+    def settle(self, connector, *, discarded_read_ns=None, matching_freezes=None):
+        """Settle all currencies against the same signed response, coalescing any retry."""
+        snapshot = self.snapshot
+        if discarded_read_ns is None:
+            self.resolved_replays.clear()
+            if snapshot.observed_at is None:
+                return
+            started_ns = snapshot.read_started_ns
+        else:
+            snapshot = None
+            started_ns = discarded_read_ns
+        # Never settle a subset from a concurrent read. Invalid, missing or
+        # superseded siblings must leave the ordinary signed recheck in place.
+        matched = (bool(matching_freezes) and matching_freezes.keys() == self.faults.keys()
+                   and (len(self.faults) == 1 or len(self.faults) == 2 and 'USDT' in self.faults)
+                   and any(started_ns <= fault.received_ns for fault in self.faults.values())
+                   and all(self.faults[asset] is fault for asset, fault in matching_freezes.items()))
+        retry = deferred = False
+        retry_deadline = None
+        for asset, fault in tuple(self.faults.items()):
+            decision = fault.signed_decision(asset, snapshot, started_ns, present=asset in connector.account_balance_observations,
+                                             matching_freeze=matched)
+            if decision in (_WalletDecision.RETRY, _WalletDecision.DEFER):
+                self.faults[asset] = fault._replace(lagging_retries=fault.lagging_retries + 1)
+                retry |= decision is _WalletDecision.RETRY
+                deferred |= decision is _WalletDecision.DEFER
+                if decision is _WalletDecision.DEFER and (deadline := fault.retention_deadline_ns) is not None:
+                    retry_deadline = deadline if retry_deadline is None else min(retry_deadline, deadline)
+            if decision is not _WalletDecision.CONFIRM:
+                continue
+            conflict = fault.replay_frame
+            if (conflict and conflict.reason == 'wallet_signed_conflict'
+                    and snapshot.venue_ms > max(conflict.event_ms, conflict.signed_through)
+                    and snapshot.confirmed_times.get(asset) == conflict.floor_ms):
+                self.resolved_replays[asset] = (connector.account_balance_observations[asset], conflict)
+            del self.faults[asset]
+            if fault.signed_confirmation is not None:
+                if asset is not None:
+                    self.metrics.last_confirmed_ns[asset] = monotonic_ns()
+                fault.signed_confirmation.set()
+        if snapshot is not None and not self.faults:
+            self.metrics.settled()
+            if matched:
+                self.metrics.inflight_matches += 1
+                if any(f.usdt_cash_capped and started_ns <= f.received_ns for f in matching_freezes.values()):
+                    self.metrics.capped_equity_matches += 1
+                if any(f.retention_read_ns != f.retention_snapshot.read_started_ns for f in matching_freezes.values()):
+                    self.metrics.retry_matches += 1
+            connector._poll_notifier.settle_wallet_refresh(matched=matched)
+        if retry:
+            notifier = connector._poll_notifier
+            notifier.request_refresh(active=getattr(connector, '_active_poll_notifier', None) is notifier, wallet=True)
+        elif deferred:
+            delay = .1
+            if retry_deadline is not None:
+                now = monotonic_ns()
+                if started_ns <= now < retry_deadline:
+                    # Reserve the last read's duration and split any remaining
+                    # slack between venue catch-up and response-time variation.
+                    slack = retry_deadline - now - (now - started_ns)
+                    delay = min(delay, max(0, slack) / 2e9)
+            connector._poll_notifier.defer_wallet_refresh(connector, delay=delay)
 
 
 def account_bindings(connectors):
@@ -1152,16 +1220,12 @@ def valid_account_time(row, stamp, account_ms=None):
 async def refresh_account_balances(connector, request):
     """Merge a full REST response with any private updates received during the read."""
     # Requests during I/O stay queued unless this response proves the disputed freeze.
-    connector._poll_notifier.consume_wallet_refresh()
     observations = connector.account_balance_observations
     before = {asset: observations.get(asset) for asset in observations.keys() | connector._account_balances.keys()
               | connector._account_available_balances.keys()}
     equity_version = connector._account_equity_version
-    connector._wallet_read_metrics.reads += 1
-    if connector.balance_faults:
-        connector._wallet_read_metrics.fault_reads += 1
-    started_ns = monotonic_ns()
-    response = await request
+    evidence = connector.wallet_evidence
+    started_ns, duration_ns, response = await evidence.read(connector._poll_notifier, request)
     if isinstance(response, dict) and 'code' in response and response['code'] != '0':
         raise IOError(response.get('msg', 'OKX account balance request failed'))
     accounts = response.get('data') if isinstance(response, dict) and response.get('code') == '0' else None
@@ -1187,10 +1251,11 @@ async def refresh_account_balances(connector, request):
                     _invalidate(connector, asset, currency_ms=stamp, account_ms=snapshot_ms)
             raise
         if snapshot_ms is not None:
+            evidence.observe_latency(duration_ns)
             connector._account_update_ms = max(connector._account_update_ms, snapshot_ms)
     else:
         # A regressed read consumed a poll without publishing a snapshot.
-        _confirm_wallet(connector, discarded_read_ns=started_ns)
+        evidence.settle(connector, discarded_read_ns=started_ns)
         # Re-evaluate pending fills against the unchanged, trusted evidence.
         _notify_balance_update(connector)
     if connector._trading_required:
@@ -1324,13 +1389,13 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         current.clear()
         current.update(updated)
     live.frozen_quote_observation = connector.frozen_quote_observation
-    live.balance_snapshot = connector.balance_snapshot
+    live.wallet_evidence.snapshot = connector.balance_snapshot
     for asset, (stamp, account_ms) in conflicts.items():
         _request_balance_verification(live, asset, stamp, account_ms, reason='wallet_snapshot_conflict')
     for asset, currency_ms in signed_rechecks.items():
         request_wallet_recheck(live, asset, live.balance_snapshot.venue_ms, currency_ms=currency_ms,
                                local_dispute=snapshot_ms is not None, review=usdt_review if asset == 'USDT' else None)
-    _confirm_wallet(live, matching_freezes=matching_freezes)
+    live.wallet_evidence.settle(live, matching_freezes=matching_freezes)
     # Confirmation takes precedence. Only a surviving dispute can carry its
     # original deadlines, including when the reader scheduled a lagging retry.
     for asset, (conflict, failure) in hold_checks.items():
@@ -1343,7 +1408,9 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
                 retention_snapshot=live.balance_snapshot if failure is None else None,
                 retention_failure=failure, cash_hold=cash_hold)
     if snapshot_ms and live._wallet_frame_ms:
-        live._wallet_frame_ms = {asset: stamp for asset, stamp in live._wallet_frame_ms.items() if stamp > snapshot_ms}
+        for asset, stamp in tuple(live._wallet_frame_ms.items()):
+            if stamp <= snapshot_ms:
+                del live._wallet_frame_ms[asset]
     _observe_wallet(live)
     _notify_balance_update(live)
 
