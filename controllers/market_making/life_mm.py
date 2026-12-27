@@ -1302,7 +1302,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         # Preserve the upstream create-then-stop ordering. Pass a local snapshot
         # only along this synchronous proposal call; public/send gates stay fresh
         # and no snapshot survives the queue await in control_task.
-        return self._create_actions_proposal(exposure) + self.stop_actions_proposal()
+        creates = self._create_actions_proposal(exposure)
+        return creates + self.stop_actions_proposal(creates=creates)
 
     def _completed_entry_actions(self):
         # A fully filled entry has no resting liquidity. Transfer it through the
@@ -1589,6 +1590,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 return reject('invalid_evidence')
             resolved = None
             handoff_deadline = None
+            refresh_deadline = None
+            checked_ns = time.monotonic_ns()
             handoffs = []
             other_fill = False
             retired = set()
@@ -1698,9 +1701,15 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 elif stopping or denial:
                     withdrawals[entry.id] = 'executor_stopping'
                 elif age >= cfg.executor_refresh_time:
-                    # Refresh only this level. Keep counting its full exposure
-                    # while the native order can still fill during cancellation.
-                    withdrawals.setdefault(entry.id, 'quote_refresh')
+                    # Avoid another freeze/release while waiting for the wallet.
+                    # Only an acknowledged order may use its remaining rolling
+                    # refresh allowance. All funding and policy checks still apply.
+                    slack = self._refresh_slack(executor, now)
+                    if order.current_state != OrderState.OPEN or slack <= 0:
+                        withdrawals.setdefault(entry.id, 'quote_refresh')
+                    else:
+                        due = checked_ns + int(slack * 1e9)
+                        refresh_deadline = min(refresh_deadline or due, due)
                 elif order.current_state != OrderState.OPEN:
                     stage = spot_create_stage(connector, order, entry.mm_session_id, entry.mm_generation, entry=entry)
                     stages[entry.id] = stage or 'unverified'
@@ -1773,6 +1782,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     denial = 'quote_refresh'
                 self.processed_data['retention_denial'] = denial
             deadline = min(proof.deadline_ns, handoff_deadline) if handoff_deadline else proof.deadline_ns
+            if refresh_deadline:
+                deadline = min(deadline, refresh_deadline)
             return _SpotRetention(deadline, frozenset(keep), withdrawals, executors, stages, policy_reasons)
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
@@ -2180,14 +2191,21 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return None
         return amount
 
-    def stop_actions_proposal(self):
+    def stop_actions_proposal(self, *, creates=()):
         # Revoke send authority as soon as a refresh requests a stop, before
         # the action queue can yield to an in-flight native create.
-        actions = super().stop_actions_proposal()
+        actions = self.executors_to_refresh(creates=creates) + self.executors_to_early_stop()
         self._stops_requested.update(action.executor_id for action in actions)
         return actions
 
-    def executors_to_refresh(self):
+    def _refresh_slack(self, executor, now):
+        cfg = self.config
+        spreads = cfg.buy_spreads if executor.config.side == TradeType.BUY else cfg.sell_spreads
+        if len(spreads) < 2:
+            return 0
+        return cfg.executor_refresh_time + cfg.quote_refresh_max_delay_seconds - (now - executor.timestamp)
+
+    def executors_to_refresh(self, *, creates=()):
         now = self.market_data_provider.time()
         expired = [executor for executor in self.executors_info if executor.is_active
                    and now - executor.timestamp > self.config.executor_refresh_time]
@@ -2201,19 +2219,25 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return selected
         active = [executor for executor in self.executors_info if executor.is_active]
         valid = set()
+        spot = self.config.connector_name == 'okx' and self.config.runtime_config_managed
+        busy = {action.executor_config.side for action in creates} if spot else set()
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         for executor in active:
             order = self._acknowledged_entry(connector, executor.config, (executor.custom_info or {}).get('order_ids'))
-            if order is not None and self.spread_quote_valid(
+            if spot and (order is None or executor.id in self._stops_requested):
+                busy.add(executor.config.side)
+            if order is not None and (not spot or self.quote_price_valid(order.price)) and self.spread_quote_valid(
                     executor.config.side, quote_price(executor.config), order.amount - order.executed_amount_base,
                     level_id=executor.config.level_id, resting=True):
                 valid.add(executor.id)
         mandatory = {executor.id for executor in expired
-                     if (len(self.config.buy_spreads if executor.config.side == TradeType.BUY else self.config.sell_spreads) < 2
-                         or now - executor.timestamp >= self.config.executor_refresh_time + delay or executor.id not in valid)}
+                     if self._refresh_slack(executor, now) <= 0 or executor.id not in valid}
         selected = [StopExecutorAction(controller_id=self.config.id, executor_id=executor.id, keep_position=True)
                     for executor in expired if executor.id in mandatory]
         sides = {executor.config.side for executor in expired if executor.id in mandatory}
+        # Do not schedule an optional release together with a new freeze on
+        # the same wallet. Mandatory withdrawals have already been selected.
+        sides.update(busy)
         retiring = {executor.config.side for executor in self.executors_info
                     if executor.status == RunnableStatus.SHUTTING_DOWN}
         for executor in sorted(expired, key=lambda item: item.timestamp):

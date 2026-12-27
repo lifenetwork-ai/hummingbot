@@ -86,6 +86,7 @@ class SpotOutflowGuard:
         self._terminal_arrival: asyncio.Event | None = None
         self.terminal_stages = {}
         self.terminal_failures = {}
+        self._late_fill_commits = set()
         self._on_terminal_pending = on_terminal_pending
         self.initializing = False
         self._advance_lock = asyncio.Lock()
@@ -598,7 +599,34 @@ class SpotOutflowGuard:
         identity = order.client_order_id
         retained = self.orders.get(identity)
         if retained is not None and retained[0] is connector and retained[1] is order and order.is_done:
+            # A full execution makes is_done true before the native FILLED
+            # transition commits. A running worker may already be reading REST.
+            if identity in self.terminal_pending and order.current_state == OrderState.FILLED:
+                self._late_fill_commits.add(identity)
+                if self._on_terminal_pending is not None and self.has_local_retry():
+                    self._on_terminal_pending(terminal_guard=self)
+                return
             self.mark_terminal_pending(identity)
+
+    def _local_retry(self, identity):
+        return self.terminal_failures.get(identity) in (
+            ('fill_coverage', 'ValueError'), ('recording', 'not_terminal'))
+
+    def has_local_retry(self):
+        return not self.reason_code and any(self._local_retry(key) for key in self._late_fill_commits)
+
+    async def reconcile_late_commits(self, can_recheck):
+        """Recheck committed receipts only. Never retry exchange I/O during backoff."""
+        # Bound the pass to existing failures, but accept their notifications
+        # while another receipt awaits the asynchronous ownership check.
+        eligible = {key for key in self.terminal_failures if self._local_retry(key)}
+        while can_recheck() and (ready := eligible & self._late_fill_commits):
+            identity = ready.pop()
+            eligible.remove(identity)
+            self._late_fill_commits.remove(identity)
+            if await self._confirm_committed_fill(identity):
+                self._forget_terminal_order(identity)
+        return not self.terminal_pending
 
     def _mark_terminal_orders(self):
         for client_id, (_, order) in self.orders.items():
@@ -746,6 +774,7 @@ class SpotOutflowGuard:
         self._recorded_creations.pop(client_id, None)
         self.terminal_stages.pop(client_id, None)
         self.terminal_failures.pop(client_id, None)
+        self._late_fill_commits.discard(client_id)
         if not self.terminal_pending:
             self._wake_terminal_waiters()
 

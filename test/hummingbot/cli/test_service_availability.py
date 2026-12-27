@@ -724,3 +724,53 @@ async def test_live_outflow_new_cancel_uses_idle_worker_during_first_proof():
     assert started == ['order-0', 'second', 'third', 'fourth']
     assert not guard.terminal_pending
     controller.notify_spot_outflow_ready.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sibling', ['commit', 'failed', 'unattempted'])
+async def test_terminal_commit_during_local_retry_preserves_other_proofs(sibling):
+    from test.hummingbot.core.test_spot_outflow_fairness import guard_with_pending
+
+    from hummingbot.core.data_type.in_flight_order import OrderState
+
+    item = host()
+    guard = guard_with_pending(2)
+    item.owner = SimpleNamespace(spot_outflow=guard, allow_new_orders=True)
+    item.running = True
+    controller = MagicMock()
+    item._mm_controllers = lambda: [controller]
+    guard._on_terminal_pending = item.poll_outflow
+    guard.reason_code = None
+    guard.projection = SimpleNamespace()
+    guard._confirm = AsyncMock()
+    first, other = guard.orders
+    for key, (_, order) in guard.orders.items():
+        order.client_order_id = key
+        order.current_state = OrderState.FILLED
+        if key == first or sibling == 'commit':
+            guard.terminal_failures[key] = ('recording', 'not_terminal')
+        elif sibling == 'failed':
+            guard.terminal_failures[key] = ('order_read', 'OSError')
+    until = item.next_outflow_poll = item._outflow_retry_at = time.monotonic() + 20
+
+    async def confirm(key):
+        if key == first and sibling == 'commit':
+            guard.terminal_committed(*guard.orders[other])
+            await asyncio.sleep(0)
+        return True
+
+    guard._confirm_committed_fill = AsyncMock(side_effect=confirm)
+    guard.terminal_committed(*guard.orders[first])
+    await item.outflow_task
+    guard._confirm.assert_not_awaited()
+    if sibling == 'commit':
+        assert not guard.terminal_pending
+        controller.notify_spot_outflow_ready.assert_called_once_with(guard.policy['trading_pair'])
+    else:
+        assert set(guard.terminal_pending) == {other}
+        controller.notify_spot_outflow_ready.assert_not_called()
+        if sibling == 'failed':
+            assert item._outflow_retry_at == item.next_outflow_poll == until
+        else:
+            assert item._outflow_retry_at == 0
+            assert item.next_outflow_poll < until

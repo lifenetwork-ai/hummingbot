@@ -3856,3 +3856,77 @@ async def test_aging_wallet_prefetch_rearms_after_temporary_blocker(monkeypatch,
     now += int(delay * 1e9)
     wallet.prefetch_quote_wallet('BTC-USDT')
     assert poll.wallet_refresh and not poll.full_poll
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('buys', [0, 5])
+@pytest.mark.parametrize('case', ['freeze', 'policy', 'expired', 'deadline', 'timeout', 'partial', 'disabled'])
+async def test_rolling_wallet_wait_does_not_refresh_a_whole_ladder(monkeypatch, buys, case):
+    state = await ladder(monkeypatch, buys=buys, skew=True)
+    c = state.controller
+    c.config.quote_refresh_max_delay_seconds = 0 if case == 'disabled' else 5
+    now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    for level in state.levels:
+        level.executor.config.timestamp -= c.config.executor_refresh_time + 1
+    last = state.levels[-1]
+    if case == 'policy':
+        last.executor.config.entry_price = last.order.price = Decimal('201')
+    elif case == 'expired':
+        last.executor.config.timestamp -= 4
+    elif case == 'deadline':
+        last.executor.config.timestamp -= 3.875
+    elif case == 'partial':
+        last.order.current_state = OrderState.PARTIALLY_FILLED
+        last.order.executed_amount_base = Decimal('.01')
+    await state.dispute(frame_offset=200, availBal='998', availEq='998', frozenBal='1')
+    if case == 'timeout':
+        now += 300_000_000
+    actions = await state.run()
+    assert not c.create_actions_proposal()
+    selected = {action.executor_id for action in actions}
+    if case in ('timeout', 'disabled'):
+        assert len(selected) == 10
+    elif case == 'partial':
+        assert selected == {level.executor.config.id for level in state.levels[buys:]}
+    elif case in ('expired', 'policy'):
+        assert selected == {last.executor.config.id}
+    else:
+        assert not selected
+        if case == 'deadline':
+            assert c._quote_retention_deadline_ns == now + 125_000_000
+        else:
+            assert c._quote_retention_deadline_ns == now + 300_000_000
+            await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+            state.sync()
+            assert len(c.executors_to_refresh()) == 1 + bool(buys)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['proposed', 'pending', 'ack', 'deadline', 'invalid_price'])
+async def test_rolling_wallet_refresh_waits_for_same_side_replacement_only(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    c = state.controller
+    c.config.quote_refresh_max_delay_seconds = 5
+    for level in state.levels[:-1]:
+        level.executor.config.timestamp -= c.config.executor_refresh_time + (5 if case == 'deadline' else 1)
+    if case == 'invalid_price':
+        state.levels[5].executor.config.entry_price = state.levels[5].order.price = Decimal('201')
+    last = state.levels[-1]
+    creates = []
+    if case == 'proposed':
+        state.levels.pop()
+        del state.connector.in_flight_orders[last.order.client_order_id]
+        creates.append(CreateExecutorAction(controller_id=c.config.id, executor_config=last.executor.config))
+    elif case != 'ack':
+        last.order.current_state = OrderState.PENDING_CREATE
+        last.order.exchange_order_id = None
+    c.executors_info = [x.executor.executor_info for x in state.levels]
+    monkeypatch.setattr(c, '_create_actions_proposal', lambda exposure: creates)
+    actions = c.determine_executor_actions()
+    assert actions[:len(creates)] == creates
+    selected = {a.executor_id for a in actions if isinstance(a, StopExecutorAction)}
+    assert len(selected & {x.executor.config.id for x in state.levels[:5]}) == (5 if case == 'deadline' else 1)
+    assert len(selected & {x.executor.config.id for x in state.levels[5:]}) == {
+        'proposed': 0, 'pending': 0, 'ack': 1, 'deadline': 4, 'invalid_price': 1
+    }[case]

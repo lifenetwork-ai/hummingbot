@@ -1172,3 +1172,76 @@ def test_spot_outflow_dispatch_only_verifies_existing_reservation(owned, monkeyp
         asyncio.run(owned.owner.authorize_rest(spot_order_request(order)))
     assert order.client_order_id in owned.owner.sent_intents
     assert (order.client_order_id in projection.reservations) is (change != 'lost')
+
+
+@pytest.mark.parametrize('case', ['late', 'during', 'recording', 'conflict', 'uncommitted', 'stopping', 'offline'])
+def test_committed_buy_wakes_only_local_proof_after_history_lag(owned, case):
+    from test.hummingbot.cli.test_service_availability import host
+
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    order, event = fully_executed_buy(owned, commit=case != 'uncommitted')
+    order.current_state = OrderState.OPEN
+    assert order.is_done and order.is_open
+    guard = owned.owner.spot_outflow
+    service = host()
+    service.owner = owned.owner
+    service.running = True
+    controller = MagicMock()
+    service._mm_controllers = lambda: [controller]
+    guard._on_terminal_pending = service.poll_outflow
+    native = OrderUpdate(order.trading_pair, time.time(), OrderState.FILLED,
+                         client_order_id=order.client_order_id, exchange_order_id=order.exchange_order_id)
+    detail = dict(ordId=order.exchange_order_id, clOrdId='a', instId=order.trading_pair, side='buy',
+                  sz=str(order.amount), px=str(order.price), state='filled', accFillSz=str(order.amount),
+                  tdMode='cash', ordType='post_only', uTime=str(int(event.timestamp * 1000)))
+    fill = dict(tradeId='1', billId='2', ordId='42', instId=order.trading_pair, side='buy',
+                fillSz=str(order.amount), fillPx=str(order.price), fee='-.000000573448', feeCcy='LIFE',
+                ts=detail['uTime'])
+    owned.market._request_order_update = AsyncMock(return_value=dict(code='0', data=[detail]))
+    owned.market._request_order_fills = AsyncMock(return_value=dict(code='0', data=[]))
+    if case == 'recording':
+        order._managed_recovery_order = True
+        owned.market._request_order_fills.return_value['data'].append(fill)
+        owned.market._order_update_from_data.return_value = native
+    if case == 'offline':
+        owned.market._request_order_update.side_effect = OSError('offline')
+
+    async def commit():
+        await owned.market._order_tracker._persist_order_update(owned.recorder, order, native)
+
+    original = guard._confirm
+
+    async def lagging(identity):
+        try:
+            return await original(identity)
+        finally:
+            if case == 'during':
+                await commit()
+
+    async def run():
+        guard._confirm = AsyncMock(side_effect=lagging)
+        service.poll_outflow()
+        await service.outflow_task
+        if case != 'during':
+            assert service._outflow_retry_at > time.monotonic()
+            stage = {'recording': 'recording', 'offline': 'order_read'}.get(case, 'fill_coverage')
+            assert guard.terminal_stages['a'] == stage
+            assert 'a' in guard.projection.reservations
+            if case == 'conflict':
+                order_evidence(order).unresolved_ids.add('other')
+            if case == 'stopping':
+                service.stop.set()
+            await commit()
+            await service.outflow_task
+        guard._confirm.assert_awaited_once_with('a')
+        if case in ('during', 'late', 'recording'):
+            assert not guard.terminal_pending and not guard.projection.reservations
+            assert guard.projection.net == order.amount * order.price
+            assert service._outflow_retry_at == 0
+            controller.notify_spot_outflow_ready.assert_called_once_with(order.trading_pair)
+        else:
+            assert 'a' in guard.terminal_pending and 'a' in guard.projection.reservations
+            controller.notify_spot_outflow_ready.assert_not_called()
+
+    owned.loop.run_until_complete(run())

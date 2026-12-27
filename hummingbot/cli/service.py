@@ -1733,28 +1733,43 @@ class ServiceHost:
         if terminal_guard is not None and (guard is not terminal_guard or not self.running or not self.owner.allow_new_orders):
             return
         now = time.monotonic()
-        if now < (self._outflow_retry_at if terminal_guard is not None else self.next_outflow_poll):
-            return
-        self.next_outflow_poll = now + 1
+        local_only = now < (self._outflow_retry_at if terminal_guard is not None else self.next_outflow_poll)
+        if local_only:
+            if terminal_guard is None or not guard.has_local_retry():
+                return
+        else:
+            self.next_outflow_poll = now + 1
 
         async def observe():
             try:
                 if guard.projection is None:
                     await guard.initialize()
 
-                def can_join():
-                    return (not guard.terminal_reason_code() and not guard.reason_code and self.owner is owner
+                def can_recheck():
+                    return (not guard.reason_code and self.owner is owner
                             and owner.spot_outflow is guard and self.running and owner.allow_new_orders
                             and not self.stop.is_set())
 
-                drained = await guard.reconcile_terminal(can_join=can_join)
+                def can_join():
+                    return not guard.terminal_reason_code() and can_recheck()
+
+                drained = not local_only and await guard.reconcile_terminal(can_join=can_join)
                 # Only the first batch may take arrivals into idle slots.
                 # Snapshot the remaining backlog once; later batches stay fixed.
-                backlog = min(len(guard.terminal_pending), MAX_MM_QUOTE_LEVELS_PER_SIDE)
+                backlog = 0 if local_only else min(len(guard.terminal_pending), MAX_MM_QUOTE_LEVELS_PER_SIDE)
                 for _ in range(0, backlog, TERMINAL_BATCH_SIZE):
                     if not guard.terminal_pending or not can_join():
                         break
                     drained = await guard.reconcile_terminal()
+                # A terminal commit can arrive while REST is running or after
+                # its retry timer was armed. Both paths use the same worker.
+                if guard.has_local_retry():
+                    drained = await guard.reconcile_late_commits(can_recheck)
+                if local_only:
+                    if not can_join():
+                        return  # Preserve the retry budget of any remaining failure.
+                    if not drained:
+                        self.next_outflow_poll = 0  # Unattempted arrivals can run on the next tick.
                 if guard.reason_code == "spot_outflow_observation_unavailable":
                     guard.reason_code = None
                 terminal_failure = guard.terminal_reason_code()
