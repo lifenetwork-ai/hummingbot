@@ -504,3 +504,32 @@ async def test_readmit_after_committed_full_hold_waits_for_wallet(monkeypatch, s
         state.account_event.set()
         await asyncio.wait_for(state.created.wait(), 5)
         assert_replaced(state, side)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', ['pending', 'covered', 'stale_generation', 'stopped', 'provider_error'])
+async def test_full_fill_starts_wallet_check_before_report_without_releasing_level(monkeypatch, side, case):
+    async with replay(monkeypatch, side) as state:
+        connector = state.connector
+        connector.request_fill_confirmation = Mock()
+        if case == 'covered':
+            account_observed(state, side, initial=(2000, 0))
+        elif case == 'stale_generation':
+            state.executor.config = state.executor.config.model_copy(update={'mm_generation': 2})
+        elif case == 'stopped':
+            state.strategy._is_stop_triggered = True
+        elif case == 'provider_error':
+            state.controller.prefetch_spot_fill = Mock(side_effect=RuntimeError('unavailable'))
+        complete(state)
+        if case == 'provider_error':
+            state.controller.prefetch_spot_fill.assert_called_once()
+            assert state.strategy._managed_report_handle is not None
+        # Still inside this event-loop turn. The executor report has not run.
+        assert state.executor.is_active and not state.creates
+        state.recorder.checkpoint_held_positions.assert_not_called()
+        if case == 'pending':
+            connector.request_fill_confirmation.assert_called_once_with(
+                state.order.last_fill_received_ns, scope=(state.order.trading_pair, side, 1001))
+        else:
+            connector.request_fill_confirmation.assert_not_called()

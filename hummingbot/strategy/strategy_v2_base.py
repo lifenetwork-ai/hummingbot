@@ -847,10 +847,12 @@ class StrategyV2Base(StrategyPyBase):
 
     def notify_executor_entry_filled(self, executor):
         """Expose a proven full entry promptly; the controller still owns handoff."""
-        if (executor.is_active and getattr(executor, '_is_managed_maker_entry', False)
-                and executor._completed_entry_fill_timestamp() is not None):
-            # The wallet can precede the fill, with no later event to wake us.
-            self._queue_managed_executor_report(executor, immediate=executor.config.connector_name == 'okx')
+        if executor.is_active and getattr(executor, '_is_managed_maker_entry', False):
+            fill = executor._completed_entry_fill()
+            if fill is not None:
+                # The wallet can precede the fill, with no later event to wake us.
+                self._queue_managed_executor_report(executor, immediate=executor.config.connector_name == 'okx',
+                                                    entry_fill=fill)
 
     async def _watch_entry_account_progress(self, name, connector, event):
         """A later balance or position update may cover a full fill after its first report.
@@ -919,7 +921,7 @@ class StrategyV2Base(StrategyPyBase):
             # without adding a report on every subsequent account update.
             reported = covered_entries
 
-    def _queue_managed_executor_report(self, executor, *, immediate=False):
+    def _queue_managed_executor_report(self, executor, *, immediate=False, entry_fill=None):
         config = executor.config
         controller = self.controllers.get(config.controller_id)
         scope = (getattr(config, 'mm_session_id', None), getattr(config, 'mm_generation', None))
@@ -935,6 +937,16 @@ class StrategyV2Base(StrategyPyBase):
             return  # Synchronous backtests retain their ordinary clock publication.
         if config.controller_id not in self._managed_report_pending and len(self._managed_report_pending) >= 64:
             return  # Bounded notifications; the regular clock remains the fallback.
+        # Start wallet verification alongside the report, including when a
+        # peer already queued publication. A notification cannot release a level.
+        if entry_fill is not None and config.connector_name == 'okx' and self.controller_reports_error is None:
+            prefetch = getattr(controller, 'prefetch_spot_fill', None)
+            if callable(prefetch):
+                try:
+                    prefetch(executor, entry_fill)
+                except Exception:
+                    # A scheduling hint must never suppress the terminal report.
+                    self.logger().warning("Spot fill wallet prefetch failed. The controller will verify the fill.")
         self._managed_report_pending[config.controller_id] = scope
         if self._managed_report_handle is not None:
             if not immediate or self._managed_report_immediate:

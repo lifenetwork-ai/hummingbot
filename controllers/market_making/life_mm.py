@@ -298,6 +298,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._wallet_confirmations = ()
         self._requote: Optional[SpotRequotePacing] = None
         self._spot_depth_limit: Optional[int] = None
+        self._spot_fill_priority = {}
         self._spot_entries = None
         self._spot_retention_entries = None
         self._quote_retention_deadline_ns = None
@@ -618,8 +619,19 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return self._session_admitted
 
     def revoke_session(self, reason=None):
+        self._spot_fill_priority.clear()
         self._session_admitted = False
         self._session_admission_reason = reason
+
+    def prefetch_spot_fill(self, executor, fill):
+        """Request a signed read only if this completed entry still needs one."""
+        cfg = self.config
+        if (self._session_admitted and not self._control_error and not cfg.manual_kill_switch
+                and cfg.connector_name == 'okx' and cfg.trading_pair == executor.config.trading_pair
+                and fill.valid_time() and fill.received_ns > 0):
+            connector = self.market_data_provider.get_connector_with_fallback('okx')
+            fill.prefetch_spot(connector, cfg.trading_pair, executor.config.side, self.market_data_provider.time(),
+                               cfg.max_data_age_seconds, getattr(self.market_data_provider, 'connectors', None))
 
     def notify_spot_outflow_ready(self, trading_pair):
         if (self._executor_progress is not None and self._session_admitted
@@ -1105,14 +1117,27 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if revision is not None and event.revision != revision:
             event.set()
         if executor_actions and self.config.connector_name == 'okx':
-            sides = {action.executor_config.side for action in executor_actions if isinstance(action, CreateExecutorAction)}
-            if sides:
-                if self._requote is not None and self._requote.rebuilding(now := time.monotonic_ns()):
-                    for action in executor_actions:
-                        if isinstance(action, CreateExecutorAction):
-                            entry = action.executor_config
-                            self._requote.queued(entry.side, now, level_id=entry.level_id)
+            entries = [a.executor_config for a in executor_actions if isinstance(a, CreateExecutorAction)]
+            if entries:
+                now = time.monotonic_ns()
+                for entry in entries:
+                    self._spot_fill_priority.pop((entry.side, entry.level_id), None)
+                    if self._requote is not None and self._requote.rebuilding(now):
+                        self._requote.queued(entry.side, now, level_id=entry.level_id)
                 self._prefetch_spot_wallet(create_queued=True)
+
+    def _remember_spot_fill(self, config):
+        # Ordering hint only. Never skips a wallet wait, cooldown or risk check.
+        if (self._session_admitted and self.config.connector_name == 'okx' and self.config.mm_session_id
+                and getattr(config, 'connector_name', None) == 'okx'
+                and getattr(config, 'mm_session_id', None) == self.config.mm_session_id
+                and getattr(config, 'mm_generation', None) == self.config.mm_generation
+                and getattr(config, 'controller_id', None) == self.config.id
+                and getattr(config, 'trading_pair', None) == self.config.trading_pair
+                and isinstance(getattr(config, 'side', None), TradeType)
+                and isinstance(getattr(config, 'level_id', None), str)):
+            expiry = time.monotonic_ns() + SpotRequotePacing.REPEAT_WINDOW_NS
+            self._spot_fill_priority[config.side, config.level_id] = expiry
 
     def _prune_quote_stops(self, executors, extra=()):
         # A shutting-down executor is no longer actionable, but its native
@@ -1234,6 +1259,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 self._spot_depth_limit = MAX_READY_SENDS
             now = time.monotonic_ns()
             for row in executors:
+                if row.id in handoffs:
+                    self._remember_spot_fill(row.config)
                 if row.id in stopped and (retention is None or retention.withdrawals.get(row.id) in (
                         'pending_create', 'quote_balance_unverified', 'base_balance_unverified')):
                     if self._requote is None:
@@ -1334,6 +1361,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 continue
             observe_spot_quote_entry_stage(executor, 'account_ready_at_ns')
             observe_spot_quote_entry_stage(executor, 'handoff_requested_at_ns')
+            self._remember_spot_fill(executor.config)
             self._stops_requested.add(executor.id)
             actions.append(StopExecutorAction(controller_id=self.config.id, executor_id=executor.id, keep_position=True))
             self.logger().debug('Completed entry handed off for fresh quotes: executor_id=%s level=%s',
@@ -2167,6 +2195,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return actions
         self._spot_depth_limit = limit
         self._balance_spot_depth(actions, pending)
+        # Order only admitted candidates within each side's existing slots.
+        # Preserve nearest-price cap allocation, minimum inventory and BUY/SELL fairness.
+        if room and self._spot_fill_priority and self._inventory_floor is None:
+            now = time.monotonic_ns()
+            self._spot_fill_priority = {key: expiry for key, expiry in self._spot_fill_priority.items() if expiry > now}
+            for side in {key[0] for key in self._spot_fill_priority}:
+                slots = [i for i, action in enumerate(actions) if action.executor_config.side == side]
+                ranked = sorted((actions[i] for i in slots),
+                                key=lambda a: (side, a.executor_config.level_id) not in self._spot_fill_priority)
+                for index, action in zip(slots, ranked):
+                    actions[index] = action
         for action in actions[room:]:
             entry = action.executor_config
             self._quote_reason('proposal_pending_confirmation', entry.side, level_id=entry.level_id)

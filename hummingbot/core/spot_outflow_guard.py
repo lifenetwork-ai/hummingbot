@@ -704,7 +704,8 @@ class SpotOutflowGuard:
         finally:
             self._terminal_arrival = None
 
-    async def reconcile_terminal(self, *, all_orders=False, deferred=(), retry_deadline=None, can_join=None):
+    async def reconcile_terminal(self, *, all_orders=False, deferred=(), retry_deadline=None, can_join=None,
+                                 batch_limit=TERMINAL_BATCH_SIZE):
         """Reconcile a bounded batch and report when it drains terminal work."""
         from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS, run_recovery_workers
 
@@ -712,7 +713,7 @@ class SpotOutflowGuard:
             if order.is_done or all_orders:
                 self.mark_terminal_pending(client_id)
         candidates = tuple(islice((identity for identity in self.terminal_pending if identity not in deferred),
-                                  MAX_FILLS if all_orders else TERMINAL_BATCH_SIZE))
+                                  MAX_FILLS if all_orders else min(TERMINAL_BATCH_SIZE, batch_limit)))
         confirm = self._confirm if retry_deadline is None else partial(self._confirm, retry_deadline=retry_deadline)
 
         async def verify(client_id):

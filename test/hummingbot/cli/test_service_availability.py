@@ -631,12 +631,16 @@ async def test_terminal_notification_keeps_one_worker_and_respects_failure_backo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case', ['arriving', 'burst', 'backlog', 'continuous', 'stopping', 'replaced', 'denied', 'failure'])
+@pytest.mark.parametrize('case', ['arriving', 'burst', 'backlog', 'continuous', 'saturated', 'stopping', 'replaced', 'denied', 'failure'])
 async def test_live_outflow_drains_a_ladder_without_waiting_for_poll(case):
     from test.hummingbot.core.test_spot_outflow_fairness import guard_with_pending
 
+    from hummingbot.client.config.mm_profiles import MAX_MM_QUOTE_LEVELS_PER_SIDE
+    from hummingbot.core.spot_outflow_guard import TERMINAL_BATCH_SIZE
+
     item = host()
-    guard = guard_with_pending(10 if case == 'backlog' else 1)
+    initial = {'backlog': 10, 'saturated': TERMINAL_BATCH_SIZE}.get(case, 1)
+    guard = guard_with_pending(initial)
     guard._on_terminal_pending = item.poll_outflow
     guard.projection = SimpleNamespace(reason=lambda: None)
     guard.reason_code = None
@@ -650,7 +654,7 @@ async def test_live_outflow_drains_a_ladder_without_waiting_for_poll(case):
 
     async def confirm(identity):
         attempts.append(identity)
-        if case != 'backlog' and (case == 'continuous' or len(attempts) == 1):
+        if case != 'backlog' and (case in ('continuous', 'saturated') or len(attempts) == 1):
             for index in range(9 if case == 'burst' else 1):
                 added = f'arriving-{len(attempts)}-{index}'
                 guard.orders[added] = (None, SimpleNamespace(is_done=True))
@@ -668,7 +672,13 @@ async def test_live_outflow_drains_a_ladder_without_waiting_for_poll(case):
     guard._confirm = confirm
     item.poll_outflow()
     await item.outflow_task
-    expected = {'arriving': 2, 'continuous': 2, 'burst': 10, 'backlog': 10}.get(case, 1)
+    # Bound sparse arrivals by turns and a saturated stream by identities.
+    if case in ('continuous', 'saturated'):
+        turns = (MAX_MM_QUOTE_LEVELS_PER_SIDE + TERMINAL_BATCH_SIZE - 1) // TERMINAL_BATCH_SIZE
+        expected = initial + (turns if case == 'continuous' else MAX_MM_QUOTE_LEVELS_PER_SIDE)
+        assert len(guard.terminal_pending) == initial
+    else:
+        expected = {'arriving': 2, 'burst': 10, 'backlog': 10}.get(case, 1)
     assert len(set(attempts)) == len(attempts) == expected
     if case in ('arriving', 'burst', 'backlog'):
         assert not guard.terminal_pending
@@ -774,3 +784,48 @@ async def test_terminal_commit_during_local_retry_preserves_other_proofs(sibling
         else:
             assert item._outflow_retry_at == 0
             assert item.next_outflow_poll < until
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['success', 'stopping', 'failure', 'replaced'])
+async def test_late_outflow_arrival_during_last_batch_resumes_without_periodic_poll(case):
+    from test.hummingbot.core.test_spot_outflow_fairness import guard_with_pending
+
+    item = host()
+    guard = guard_with_pending(5)
+    guard.projection = SimpleNamespace(reason=lambda: None)
+    guard.reason_code = None
+    guard._on_terminal_pending = item.poll_outflow
+    guard._confirm_committed_fill = AsyncMock(return_value=False)
+    item.owner = SimpleNamespace(spot_outflow=guard, allow_new_orders=True)
+    item.running = True
+    controller = MagicMock()
+    item._mm_controllers = lambda: [controller]
+    attempts = []
+
+    async def confirm(identity):
+        attempts.append(identity)
+        if identity == 'order-4':
+            guard.orders['late'] = guard.orders[identity]
+            guard.mark_terminal_pending('late')
+            if case == 'failure':
+                raise OSError('order read failed')
+            if case == 'stopping':
+                item.stop.set()
+            if case == 'replaced':
+                item.owner.spot_outflow = None
+        return True
+
+    guard._confirm = confirm
+    item.poll_outflow()
+    await item.outflow_task
+    if case == 'success':
+        assert len(attempts) == 6 and attempts[-1] == 'late'
+        assert set(attempts[:-1]) == {f'order-{i}' for i in range(5)}
+        assert not guard.terminal_pending
+        controller.notify_spot_outflow_ready.assert_called_once()
+    else:
+        assert 'late' in guard.terminal_pending and 'late' not in attempts
+        controller.notify_spot_outflow_ready.assert_not_called()
+        if case == 'failure':
+            assert item._outflow_retry_at > time.monotonic()

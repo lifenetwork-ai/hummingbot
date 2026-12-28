@@ -261,3 +261,54 @@ async def test_one_ack_only_opens_one_slot_even_for_a_short_tail(monkeypatch, co
         entries[0].order.exchange_order_id = 'venue-confirmed'
     tail = await state.run()
     assert len(tail) == int(confirmed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_fill_priority_survives_checkpoint_and_yields_to_new_risk_checks(monkeypatch, side):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+
+    state = await ladder(monkeypatch, buys=10 if side == TradeType.BUY else 0)
+    controller = state.controller
+    completed = state.levels[-1]
+    order = completed.order
+    assert fill(order, '821', order.amount)
+    order.current_state = OrderState.FILLED
+    controller.executors_info = [entry.executor.executor_info for entry in state.levels]
+    monkeypatch.setattr(controller, '_entry_account_covers_fill', lambda *args: True)
+    actions = controller._completed_entry_actions()
+    assert [a.executor_id for a in actions] == [completed.executor.config.id]
+    # Publish retirement only after checkpoint. Other missing levels are closer to mid.
+    state.levels.clear()
+    state.connector.in_flight_orders.clear()
+    wave = await state.run()
+    assert len(wave) == MAX_READY_SENDS
+    effective = [a for a in wave if a.executor_config.side == side]
+    assert effective[0].executor_config.level_id == completed.executor.config.level_id
+    for action in wave:
+        pending(monkeypatch, state, action)
+    assert not await state.run()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reset', ['expiry', 'revocation'])
+async def test_fill_priority_does_not_survive_expiry_or_session_revocation(monkeypatch, reset):
+    import time
+
+    from hummingbot.strategy_v2.utils.mm_admission import SpotRequotePacing
+
+    state = await ladder(monkeypatch, buys=10)
+    controller = state.controller
+    controller._remember_spot_fill(state.levels[-1].executor.config)
+    assert controller._spot_fill_priority
+    state.levels.clear()
+    state.connector.in_flight_orders.clear()
+    if reset == 'revocation':
+        controller.revoke_session()
+        controller.admit_session(controller.config.mm_session_id, controller.config.mm_generation)
+    else:
+        now = time.monotonic_ns() + SpotRequotePacing.REPEAT_WINDOW_NS
+        monkeypatch.setattr(time, 'monotonic_ns', lambda: now)
+    first = await state.run()
+    assert first[0].executor_config.level_id == 'buy_0'
+    assert not controller._spot_fill_priority

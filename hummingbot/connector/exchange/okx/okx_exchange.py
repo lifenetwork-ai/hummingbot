@@ -337,6 +337,10 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
                 self._cancel_fill_retry()
                 self._fill_confirmation_pending = False
 
+    def fill_confirmation_scheduled(self, key):
+        """A scheduling hint only. An in-flight read is not balance evidence."""
+        return key in self._pending_fill_checks or key in self._reading_fill_checks
+
     def request_fill_confirmation(self, fill_received_ns, *, scope=None):
         # A fill can reach us before the signed wallet covers both currencies.
         # Share one bounded retry sequence across levels and the serial reader.

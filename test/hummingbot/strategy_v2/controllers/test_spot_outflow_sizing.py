@@ -219,3 +219,12 @@ def test_invalid_pending_terms_never_increase_buy_room_or_block_sells(monkeypatc
     connector.in_flight_orders = {'creating': peer}
     assert not proposals(controller)
     assert guard.projection.available_quote() == Decimal('30')
+
+
+def test_completed_level_never_displaces_the_nearest_buy_when_outflow_is_tight(monkeypatch):
+    controller, _, _ = ladder(monkeypatch, '2.06')
+    completed = controller.get_executor_config('buy_1', Decimal('99'), Decimal('0.1'))
+    completed.controller_id = controller.config.id
+    controller._remember_spot_fill(completed)
+    assert (TradeType.BUY, 'buy_1') in controller._spot_fill_priority
+    assert [bid.level_id for bid in proposals(controller)] == ['buy_0']

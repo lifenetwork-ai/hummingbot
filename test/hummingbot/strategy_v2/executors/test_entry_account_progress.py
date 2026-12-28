@@ -37,6 +37,8 @@ async def entry_account(monkeypatch):
         market_data_provider=provider, executors_update_event=asyncio.Event(),
         stop=MagicMock(), wait_closed=AsyncMock(), _session_admitted=True, _control_error=None)
     controller._entry_account_covers_fill = MethodType(LifeMMController._entry_account_covers_fill, controller)
+    controller._spot_fill_priority = {}
+    controller._remember_spot_fill = MethodType(LifeMMController._remember_spot_fill, controller)
     controller._prune_quote_stops = MethodType(LifeMMController._prune_quote_stops, controller)
 
     def initialize(strategy):
@@ -372,3 +374,25 @@ async def test_failed_report_keeps_normal_clock_retry_despite_account_burst(entr
         await asyncio.sleep(.01)
     state.strategy.update_executors_info.assert_not_called()
     assert state.executor.is_active and not state.executor._held_position_orders
+
+
+@pytest.mark.asyncio
+async def test_prefetch_coalesces_same_wallet_read_but_newer_fill_needs_fresh_evidence(monkeypatch):
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_wait, retain_entry_fill
+
+    connector = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    monkeypatch.setattr(BalanceVerifier, 'spot_fill_wait', lambda *args, **kwargs: 'account')
+    args = connector, 'BTC-USDT', TradeType.BUY
+    first = EntryFillEvidence(1001, 101, 1)
+    later = EntryFillEvidence(1001, 102, 2)
+    retain_entry_fill(*args, first)
+    assert entry_fill_wait(connector, 'okx', *args[1:], 1002, 10, {})
+    connector._reading_fill_checks = frozenset(connector._pending_fill_checks)
+    connector._pending_fill_checks.clear()
+    connector._fill_confirmation_pending = False
+    first.prefetch_spot(*args, 1002, 10, {})
+    assert not connector._pending_fill_checks
+    retain_entry_fill(*args, later)
+    later.prefetch_spot(*args, 1002, 10, {})
+    assert connector._pending_fill_checks == {later.confirmation_key(*args[1:])}
+    assert connector._mm_entry_fills[args[1:]].evidence == later

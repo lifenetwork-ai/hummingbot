@@ -1754,13 +1754,16 @@ class ServiceHost:
                     return not guard.terminal_reason_code() and can_recheck()
 
                 drained = not local_only and await guard.reconcile_terminal(can_join=can_join)
-                # Only the first batch may take arrivals into idle slots.
-                # Snapshot the remaining backlog once; later batches stay fixed.
-                backlog = 0 if local_only else min(len(guard.terminal_pending), MAX_MM_QUOTE_LEVELS_PER_SIDE)
-                for _ in range(0, backlog, TERMINAL_BATCH_SIZE):
+                # New terminal orders can arrive while the last fixed batch
+                # awaits its proof. Spend only the remaining ladder budget,
+                # bounded in both turns and identities even under continuous fills.
+                remaining = 0 if local_only else MAX_MM_QUOTE_LEVELS_PER_SIDE
+                for _ in range(0, remaining, TERMINAL_BATCH_SIZE):
                     if not guard.terminal_pending or not can_join():
                         break
-                    drained = await guard.reconcile_terminal()
+                    batch = min(remaining, len(guard.terminal_pending), TERMINAL_BATCH_SIZE)
+                    drained = await guard.reconcile_terminal(batch_limit=batch)
+                    remaining -= batch
                 # A terminal commit can arrive while REST is running or after
                 # its retry timer was armed. Both paths use the same worker.
                 if guard.has_local_retry():

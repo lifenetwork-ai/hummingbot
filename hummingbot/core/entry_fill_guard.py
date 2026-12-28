@@ -73,6 +73,17 @@ class EntryFillEvidence(NamedTuple):
                     _release(pending, pair, opposite)
         return reason
 
+    def prefetch_spot(self, connector, pair, side, now, max_age, connectors):
+        # Use the normal high-water mark for simultaneous fills. Leave both
+        # reservation release and retry ownership to the existing waiters.
+        current = _pending(connector).get((pair, side))
+        evidence = self.merge(current.evidence) if current else self
+        scheduled = getattr(connector, 'fill_confirmation_scheduled', None)
+        if callable(scheduled) and scheduled(evidence.confirmation_key(pair, side)) is True:
+            return
+        if evidence.valid_time():
+            evidence._account_wait(connector, 'okx', pair, side, now, max_age, connectors, True)
+
     def precedes(self, other):
         return self.valid_time() and other.valid_time() and _venue_ms(self.timestamp) < _venue_ms(other.timestamp)
 
