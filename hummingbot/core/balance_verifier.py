@@ -25,6 +25,7 @@ from hummingbot.connector.okx_account_observations import (
 from hummingbot.connector.okx_position_evidence import position_is_fresh
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.admission_snapshot import current_balance_samples
+from hummingbot.core.spot_wallet_policy import SpotRetentionProof
 
 
 class SpotRetentionDenied(ValueError):
@@ -35,32 +36,6 @@ class SpotRetentionDenied(ValueError):
         self.wallet_fault_cause = wallet_fault_cause
         self.wait_ms = (now_ns - fault.retention_started_ns) // 1_000_000 if fault is not None else None
         self.frame_age_ms = (now_ns - fault.received_ns) // 1_000_000 if fault is not None else None
-
-
-class SpotRetentionProof(NamedTuple):
-    deadline_ns: int
-    can_wait_before_send: bool
-    exact_cash_holds: bool
-    independent_sell_cover: bool
-    transport_buy_cover: bool
-    transport_sell_cover: bool
-    quote_disputed: bool
-    committed_buys_funded: bool
-    sells_funded: bool
-
-    def withdrawal_reason(self, *, buy, before_send, pending, scoped_transport):
-        """Decide only whether to withdraw an existing reservation. Never authorize dispatch."""
-        if scoped_transport and (self.transport_buy_cover if buy else self.transport_sell_cover):
-            return None
-        if before_send:
-            return None if self.can_wait_before_send else 'pending_create'
-        if buy and self.quote_disputed and (pending or not self.committed_buys_funded):
-            return 'quote_balance_unverified'
-        if not buy and not self.sells_funded:
-            return 'base_balance_unverified'
-        if pending and not self.exact_cash_holds and (buy or not self.independent_sell_cover):
-            return 'pending_create'
-        return None
 
 
 def _amount(value):

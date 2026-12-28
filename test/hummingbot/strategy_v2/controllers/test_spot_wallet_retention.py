@@ -4171,3 +4171,17 @@ async def test_rolling_wallet_refresh_waits_for_same_side_replacement_only(monke
     assert len(selected & {x.executor.config.id for x in state.levels[5:]}) == {
         'proposed': 0, 'pending': 0, 'ack': 1, 'deadline': 4, 'invalid_price': 1
     }[case]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('skew', [False, True])
+async def test_wallet_depth_reports_base_and_quote_independently_without_sending(monkeypatch, skew):
+    state = await ladder(monkeypatch, skew=skew)
+    await state.dispute(frame_offset=200)
+    c = state.controller
+    assert not await state.run()
+    c._reset_quote_diagnostics()
+    assert c._entry_budget(state.connector, exposure=(Decimal(0), Decimal(0))) is None
+    assert c.quote_diagnostics['wallet_missing'] == {'BUY': ['base'], 'SELL': ['base']}
+    assert c.prepare_entry_order(state.levels[0].executor.config) is None
+    assert not c._stops_requested

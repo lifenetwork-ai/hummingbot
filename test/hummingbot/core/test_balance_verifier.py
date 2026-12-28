@@ -449,3 +449,34 @@ def test_missing_unverified_native_peer_is_never_spendable_or_a_reported_zero(sn
 ])
 def test_business_rules_cannot_reconstruct_a_local_spending_limit(source):
     assert list(wallet_reads(ast.parse(source)))
+
+
+@pytest.mark.parametrize('buy', [False, True])
+@pytest.mark.parametrize('quote,base', [(None, None), (Decimal(0), None), (None, Decimal(2)), (Decimal(1), Decimal(0))])
+def test_wallet_action_evidence_does_not_turn_sizing_or_retention_into_send_authority(buy, quote, base):
+    from hummingbot.core.spot_wallet_policy import SpotFunds, WalletAction, decide_wallet
+
+    funds = SpotFunds(quote, base, (100, 101))
+    sized = decide_wallet(WalletAction.SIZE, buy=buy, funds=funds, independent_sell=True)
+    shared = decide_wallet(WalletAction.SIZE, buy=buy, funds=funds)
+    send = decide_wallet(WalletAction.SEND, buy=buy, funds=funds, independent_sell=True)
+    assert sized.allowed == (base is not None and (not buy or quote is not None))
+    assert shared.allowed == send.allowed == (quote is not None and base is not None)
+    assert send.versions == (100, 101)
+    assert send.missing == tuple(key for key, value in [('quote', quote), ('base', base)] if value is None)
+    assert not decide_wallet(WalletAction.KEEP, buy=buy, funds=funds).allowed
+
+
+def test_disputed_quote_preserves_base_evidence_without_authorizing_a_new_sell():
+    from hummingbot.strategy_v2.utils.mm_admission import WalletUnavailable, entry_funds, spot_funds
+
+    spot = wallet()
+    spot.account_balance_observations['BTC'] = spot.account_balance_observations['USDT'].copy()
+    spot.balance_faults = {'USDT': object()}
+    with admission_snapshot():
+        funds = spot_funds(spot, 'BTC-USDT')
+        assert funds.base == 60 and funds.quote is None
+        with pytest.raises(WalletUnavailable) as rejected:
+            entry_funds(spot, 'BTC-USDT', spot=True)
+        assert rejected.value.missing == {'BUY': ('quote',), 'SELL': ('quote',)}
+        assert spot.get_available_balance.call_count == 2

@@ -5,6 +5,7 @@ from typing import Optional
 
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.order_submission_guard import admission_balance
+from hummingbot.core.spot_wallet_policy import SpotFunds, WalletAction, decide_wallet
 
 ZERO = Decimal(0)
 
@@ -83,10 +84,38 @@ def available_quote(connector, *, spot=None, connectors=None):
     return admission_balance(connector, 'USDT', connectors=connectors).spendable(spot=spot)
 
 
-def entry_funds(connector, pair, *, spot, connectors=None):
-    quote = available_quote(connector, spot=spot, connectors=connectors)
-    base = admission_balance(connector, pair.split('-')[0], connectors=connectors).spendable(spot=True) if spot else ZERO
-    return quote, base
+class WalletUnavailable(ValueError):
+    def __init__(self, decisions):
+        super().__init__('account_balance_unavailable')
+        self.missing = {'BUY' if d.buy else 'SELL': d.missing for d in decisions}
+
+
+def spot_funds(connector, pair, *, connectors=None):
+    """Read both dependencies in the same admission turn, including on a partial failure."""
+    def sample(asset):
+        version = None
+        try:
+            evidence = admission_balance(connector, asset, connectors=connectors)
+            version = evidence.evidence_ms
+            return evidence.spendable(spot=True), version
+        except ValueError:
+            return None, version
+
+    quote, quote_version = sample('USDT')
+    base, base_version = sample(pair.split('-')[0])
+    return SpotFunds(quote, base, (quote_version, base_version))
+
+
+def entry_funds(connector, pair, *, spot, connectors=None, side=None):
+    if not spot:
+        return available_quote(connector, spot=False, connectors=connectors), ZERO
+    funds = spot_funds(connector, pair, connectors=connectors)
+    action = WalletAction.SIZE if side is None else WalletAction.SEND
+    decisions = tuple(decide_wallet(action, buy=buy, funds=funds)
+                      for buy in ((True, False) if side is None else (side == TradeType.BUY,)))
+    if not all(d.allowed for d in decisions):
+        raise WalletUnavailable(decisions)
+    return funds.quote, funds.base
 
 
 def quote_collateral(notional, leverage, *, closing_fee=None):

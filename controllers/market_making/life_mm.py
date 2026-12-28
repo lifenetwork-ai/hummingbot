@@ -50,7 +50,7 @@ from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
 from hummingbot.strategy_v2.utils.inventory_skew import InventorySkewConfig, inventory_skew_ratios
 from hummingbot.strategy_v2.utils.listing_bootstrap import ListingBootstrap
-from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, SpotRequotePacing, entry_funds
+from hummingbot.strategy_v2.utils.mm_admission import QuoteBudget, SpotRequotePacing, WalletUnavailable, entry_funds
 from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyConfig, prepare_natr
 from hummingbot.strategy_v2.utils.perpetual_reduction import InventoryReductionConfig, PerpetualExposureBudget
 from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import PerpetualReductionMixin, quote_effect, quote_price
@@ -1910,7 +1910,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
 
         return unreserved_spot_buy_quote(connector, earlier_entries())
 
-    def _entry_budget(self, connector, *, exclude_id=None, exposure=None, reject=None):
+    def _entry_budget(self, connector, *, exclude_id=None, exposure=None, reject=None, side=None):
         reject = reject or self._quote_reason
         # A queued entry may already be in the executor report. Replace only its
         # reservation, never that of a peer still awaiting cancellation.
@@ -1927,9 +1927,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         spot = self.config.connector_name == 'okx'
         try:
             quote, base = entry_funds(connector, self.config.trading_pair, spot=spot,
-                                      connectors=self.market_data_provider.connectors)
-        except ValueError:
+                                      connectors=self.market_data_provider.connectors, side=side)
+        except ValueError as error:
             if exclude_id is None:
+                if isinstance(error, WalletUnavailable) and self._quote_diagnostics is not None:
+                    self._quote_diagnostics['wallet_missing'] = {key: list(value) for key, value in error.missing.items()}
                 self._watch_wallet(connector)
             reject('account_balance_unavailable')
             return None
@@ -2080,7 +2082,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     or scope.get('trading_pair') != order.trading_pair or scope.get('side') != order.trade_type.value
                     or Decimal(scope['entry_price']) != order.price or Decimal(scope['amount']) < order.amount):
                 return 'entry_scope_mismatch'
-            budget = self._entry_budget(connector, exclude_id=scope['id'], reject=reject)
+            budget = self._entry_budget(connector, exclude_id=scope['id'], reject=reject, side=order.trade_type)
             amount = self._admit_entry(connector, budget, order.trade_type, level_id, order.price, order.amount, reject=reject)
             if amount is None:
                 return denial or 'entry_unavailable'
@@ -2818,7 +2820,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         queued = original.model_copy(update={'entry_price': fresh.entry_price, 'amount': fresh.amount})
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         try:
-            budget = self._entry_budget(connector, exclude_id=original.id)
+            budget = self._entry_budget(connector, exclude_id=original.id, side=original.side)
             if budget is not None and budget.fit_outflow and original.side == TradeType.BUY:
                 budget.planned_buy = self._planned_spot_buys(connector, preparing=original.id)
             return self._admit_candidate(connector, budget, queued)
