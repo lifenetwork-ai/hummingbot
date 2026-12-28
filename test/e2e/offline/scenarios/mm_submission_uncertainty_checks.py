@@ -155,36 +155,70 @@ def positive_scenario(harness):
     _, port = harness.start('automatic-recovery')
     harness.mm_command(port, 'start', wait=False, market_mode='spot', selection='fixed',
                        profile_id='follow_market', duration_seconds=600)
-    poll(lambda: any(r.get('injected_accepted_response_lost') for r in harness.ledger()['requests']),
-         description='one real order POST is accepted without its ACK or private event')
+
+    def accepted_without_ack():
+        ledger = harness.ledger()
+        lost = [r['order'] for r in ledger['requests'] if r.get('injected_accepted_response_lost')]
+        if not lost:
+            return None
+        assert len(lost) == 1, 'Expected exactly one lost ACK'
+        accepted = [o for o in ledger['accepted'] if o['clOrdId'] == lost[0]['clOrdId']]
+        assert len(accepted) == 1 and accepted[0]['ordId'], 'Lost ACK must identify one accepted venue order'
+        return accepted[0]
+
+    target = poll(accepted_without_ack, description='one real order POST is accepted without its ACK or private event')
     started = time.monotonic()
     first = harness.state()
     identity = first['owner_uuid'], first['owner_generation']
+    client_id = target['clOrdId']
+    progress = {}
 
     def resumed():
-        state = harness.state()
+        # Both sides can be live at the venue while the database still shows
+        # the pre-fault idle state. Sample the owner and durable order proof
+        # together; a fast recovery need not expose an intermediate pause.
+        state = json.loads(harness.sql("""
+            SELECT row_to_json(snapshot) FROM (
+                SELECT owner_uuid, owner_generation, status, recovery_state,
+                    (SELECT json_object_agg(a.order_id, json_build_object(
+                        'state', a.state, 'creation_pending', o.creation_pending,
+                        'exchange_order_id', o.exchange_order_id))
+                     FROM submission_attempts a LEFT JOIN orders o ON o.id = a.order_id) AS attempts
+                FROM bot_state
+            ) snapshot"""))
+        assert (state['owner_uuid'], state['owner_generation']) == identity, 'Owner changed during recovery'
+        attempts = state.pop('attempts') or {}
+        attempt = attempts.get(client_id, {})
+        uncertain = sum(row['state'] == 'uncertain' for row in attempts.values())
         ledger = harness.ledger()
-        return state if (state['status'].get('running') and not state['recovery_state'].get('halt')
+        verified = any(r['method'] == 'GET' and r['path'] == '/api/v5/trade/order'
+                       and r['params'].get('clOrdId') == client_id and r['params'].get('instId') == target['instId']
+                       for r in ledger['requests'])
+        progress.update(attempt=attempt, uncertain=uncertain, matching_get=verified)
+        return state if (verified and attempt.get('state') in ('acknowledged', 'terminal')
+                         and attempt.get('creation_pending') is False
+                         and attempt.get('exchange_order_id') == target['ordId'] and not uncertain
+                         and state['status'].get('running') and not state['recovery_state'].get('halt')
                          and state['recovery_state'].get('automatic_recovery', {}).get('phase') == 'idle'
                          and all(any(o['side'] == side and o['state'] == 'live' for o in ledger['orders'])
                                  for side in ('buy', 'sell'))) else None
 
     try:
         state = poll(resumed, timeout=30, description='verified order restores both quote sides without restarting the owner')
-    except AssertionError:
+    except AssertionError as error:
         _, status = harness.admin(port, '/status')
         harness.report.joinpath('recovery-wait-status.json').write_text(json.dumps(status, indent=2))
-        raise
+        raise AssertionError(f'{error}. Last recovery evidence: {progress}') from error
     assert state['recovery_state']['automatic_recovery']['cold_recovery_supported']
     assert harness.sql('SELECT count(*) FROM runtime_checkpoints') == '1'
-    assert (state['owner_uuid'], state['owner_generation']) == identity
     ledger = harness.ledger()
     injected = [r for r in ledger['requests'] if r.get('injected_accepted_response_lost')]
     assert len(injected) == 1
+    assert sum(r['method'] == 'POST' and r['path'] == '/api/v5/trade/order'
+               and r['order']['clOrdId'] == client_id for r in ledger['requests']) == 1, 'Lost ACK was resubmitted'
     assert len({o['clOrdId'] for o in ledger['accepted']}) == len(ledger['accepted'])
     assert not ledger['unknown']
     assert harness.sql("SELECT count(*) FROM runtime_journal WHERE kind='intent'") != '0'
-    assert harness.sql("SELECT count(*) FROM submission_attempts WHERE state='uncertain'") == '0'
     elapsed = time.monotonic() - started
     harness.mm_command(port, 'stop')
     assert not any(o['state'] in ('live', 'partially_filled') for o in harness.ledger()['orders'])

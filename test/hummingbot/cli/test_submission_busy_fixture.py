@@ -126,3 +126,73 @@ def test_busy_scenario_waits_for_worker_get_after_reconciling_publication(monkey
         with pytest.raises(AssertionError, match='worker GET not observed'):
             checks.scenario(harness)
         assert state['desired_state'] == 'running'
+
+
+@pytest.mark.parametrize('case', ['delayed', 'fast', 'stuck', 'wrong_get', 'wrong_ack', 'pending', 'missing',
+                                  'peer_uncertain', 'reposted', 'owner_changed'])
+def test_accepted_post_requires_same_order_recovery_before_stop(monkeypatch, tmp_path, case):
+    from test.e2e.offline.scenarios import mm_submission_uncertainty_checks as checks
+
+    from scripts import test_e2e_offline as runner
+
+    state = dict(owner_uuid='original', owner_generation=1, status=dict(running=True),
+                 recovery_state=dict(automatic_recovery=dict(phase='idle', cold_recovery_supported=True)))
+    order = dict(instId='BTC-USDT', clOrdId='lost', ordId='42', side='buy', state='live')
+    peer = dict(order, clOrdId='peer', ordId='43', side='sell')
+    post = dict(method='POST', path='/api/v5/trade/order', order=order, injected_accepted_response_lost=True)
+    reads = []
+    stopped = []
+
+    def ledger():
+        requests = [post]
+        if case != 'delayed' or len(reads) >= 2:
+            requests.append(dict(method='GET', path=post['path'], params=dict(
+                instId=order['instId'], clOrdId='peer' if case == 'wrong_get' else 'lost')))
+        if case == 'reposted':
+            requests.append(dict(method='POST', path=post['path'], order=order))
+        return dict(accepted=[order, peer], requests=requests, orders=[] if stopped else [order, peer], unknown=[])
+
+    def sql(statement):
+        if 'submission_attempts' not in statement:
+            return '1'
+        reads.append(None)
+        # The exchange sees both sides before the owner has even persisted the pause.
+        attempt_state = 'uncertain' if case == 'stuck' else 'acknowledged'
+        if case == 'delayed':
+            attempt_state = {1: 'possibly_sent', 2: 'uncertain'}.get(len(reads), 'acknowledged')
+        assert 'bot_state' in statement and 'orders' in statement
+        target = dict(state=attempt_state, exchange_order_id='43' if case == 'wrong_ack' else '42',
+                      creation_pending=case == 'pending')
+        attempts = {} if case == 'missing' else {'lost': target}
+        if case == 'peer_uncertain':
+            attempts['peer'] = dict(state='uncertain')
+        snapshot = dict(state, attempts=attempts)
+        if case == 'owner_changed':
+            snapshot['owner_generation'] = 2
+        return json.dumps(snapshot)
+
+    def poll(check, *, description, timeout=90):
+        if 'restores both' in description:
+            assert timeout == 30
+        for _ in range(4):
+            if result := check():
+                return result
+        raise AssertionError('recovery did not settle')
+
+    def command(port, action, **kwargs):
+        if action == 'stop':
+            stopped.append(len(reads))
+
+    harness = SimpleNamespace(control=Mock(), env={}, start=lambda name: ('bot', 1), mm_command=command,
+                              ledger=ledger, state=lambda: state, sql=sql, metrics={}, report=tmp_path,
+                              admin=lambda *args: (200, {}))
+    monkeypatch.setattr(runner, 'poll', poll)
+    if case in ('delayed', 'fast'):
+        checks.positive_scenario(harness)
+        assert stopped == [3 if case == 'delayed' else 1]
+        assert harness.metrics['automatic_recovery']['quotes_restored']
+    else:
+        expected = {'reposted': 'Lost ACK was resubmitted', 'owner_changed': 'Owner changed during recovery'}
+        with pytest.raises(AssertionError, match=expected.get(case, 'recovery did not settle')):
+            checks.positive_scenario(harness)
+        assert not stopped
