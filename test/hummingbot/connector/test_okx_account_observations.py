@@ -4066,3 +4066,140 @@ async def test_inflight_signed_read_confirms_cash_capped_equity_only_with_matchi
         assert available_quote(connector) == 80
     assert connector.account_balance_observations['USDT']['available_equity'] == Decimal(update['availEq'])
     assert not BalanceVerifier.capture(connector, 'USDT').covers(1.2, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['hold_negative', 'hold_changed'])
+@pytest.mark.parametrize('case', [
+    'stable', 'margin', 'pnl', 'invalid_pnl', 'missing_pnl', 'missing_margin', 'signed_missing', 'uncovered',
+    'borrowed', 'frozen_short', 'debit', 'credit', 'equity_limit', 'low_equity', 'cancel', 'sell_cancel', 'partial',
+    'terminal', 'missing_order', 'new_order', 'roundtrip', 'pending_create', 'ack_missing', 'reservation_missing', 'wrong_ack',
+    'fill_read', 'fill_pending', 'expired', 'perpetual', 'quarantined', 'recovery', 'lost_owner', 'tied',
+])
+async def test_spot_mark_requires_independent_margin_pnl_and_live_order_evidence(monkeypatch, caplog, reason, case):
+    from test.hummingbot.connector.okx_lifecycle_replay import managed_spot_book, mark_rows
+
+    from hummingbot.core.data_type.in_flight_order import OrderState
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    original, changed = mark_rows(1000, reason)
+    with managed_spot_book() as (market, owner):
+        buy = market.in_flight_orders['buy']
+        if case == 'signed_missing':
+            original.pop('ordFrozen')
+        elif case == 'new_order':
+            market.in_flight_orders.pop('buy')
+        await read_wallet(market, 1100, original)
+        snapshot = market.balance_snapshot
+        saved = market.account_balance_observations['USDT']
+        if case == 'roundtrip':
+            other = SimpleNamespace(client_order_id='temporary')
+            market._order_tracker.start_tracking_order(other)
+            market._order_tracker.stop_tracking_order(other.client_order_id)
+        elif case == 'new_order':
+            market.in_flight_orders['buy'] = buy
+        elif case == 'cancel':
+            buy.current_state = OrderState.PENDING_CANCEL
+        elif case == 'sell_cancel':
+            market.in_flight_orders['sell'].current_state = OrderState.PENDING_CANCEL
+        elif case == 'partial':
+            buy.executed_amount_base = Decimal('.01')
+        elif case == 'terminal':
+            owner.spot_outflow.mark_terminal_pending('buy')
+        elif case == 'missing_order':
+            market._order_tracker._order_not_found_records['buy'] = 1
+        elif case == 'pending_create':
+            buy.current_state = OrderState.PENDING_CREATE
+        elif case == 'ack_missing':
+            owner.spot_outflow._recorded_creations.clear()
+        elif case == 'reservation_missing':
+            owner.spot_outflow.projection.reservations.clear()
+        elif case == 'wrong_ack':
+            buy.exchange_order_id = 'changed'
+        elif case == 'fill_read':
+            market._reading_fill_checks = frozenset({(1, None)})
+        elif case == 'fill_pending':
+            market.request_fill_confirmation(1)
+        elif case == 'expired':
+            monkeypatch.setattr(okx_account_observations, 'monotonic_ns',
+                                lambda: snapshot.read_started_ns + okx_account_observations.MAX_RETENTION_READ_AGE_NS)
+        elif case == 'perpetual':
+            peer = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+            peer.account_uid, peer.trading_environment = market.account_uid, market.trading_environment
+            owner.connectors[peer.name] = peer
+        elif case == 'quarantined':
+            owner.automatic_recovery.quarantined.add('buy')
+        elif case == 'recovery':
+            owner.automatic_recovery.active = True
+        elif case == 'lost_owner':
+            owner.lost = True
+        elif case == 'missing_pnl':
+            changed.pop('upl')
+        elif case == 'missing_margin':
+            changed.pop('ordFrozen')
+        changed.update({
+            'margin': dict(ordFrozen='6'), 'pnl': dict(upl='-10.01'), 'invalid_pnl': dict(upl='NaN'),
+            'uncovered': dict(frozenBal='21'), 'borrowed': dict(eq='101', upl='1'),
+            'frozen_short': dict(frozenBal='4'), 'debit': dict(availBal='78'), 'credit': dict(availBal='81'),
+            'equity_limit': dict(availEq='78'), 'low_equity': dict(eq='78', upl='-22')
+        }.get(case, {}))
+        frame = dict(uTime='1100' if case == 'tied' else '1200', details=[changed])
+        await private_account_update(market, frame)
+        assert market.balance_snapshot is snapshot and market.account_balance_observations['USDT'] is saved
+        assert market.frozen_quote_observation is None
+        assert bool(market.balance_faults) == (case != 'stable')
+        if case != 'stable':
+            assert_quote_blocked(market)
+            assert market._poll_notifier.is_set()
+            return
+
+        assert available_quote(market) == 79 and not market._poll_notifier.is_set()
+        assert not admission_balance(market, 'USDT').covers(1.2, 1)
+        assert market._wallet_frame_ms['USDT'] == 1200
+        assert market._wallet_read_metrics.cash_preserving_marks == 1
+        await read_wallet(market, 1150, dict(original, availBal='75'))
+        assert_quote_blocked(market)
+        record = next(r for r in caplog.records if getattr(r, 'event', '') == 'okx_wallet_recheck')
+        logged = json.loads(ServiceFormatter('json', {}).format(record))
+        assert logged['wallet_order_backed_marks_total'] == 1
+        assert 'venue-buy' not in str(logged) and '-11.5' not in str(logged)
+        await read_wallet(market, 1300, dict(changed, availBal='75'))
+        assert available_quote(market) == 75
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['exact_fee', 'below_fee', 'untracked_buy', 'changed_margin_fixed_hold',
+                                  'unconfirmed_send', 'sell_terminal', 'lost_order', 'negative_margin'])
+async def test_spot_mark_never_counts_locked_funds_or_bypasses_order_uncertainty(case):
+    from test.hummingbot.connector.okx_lifecycle_replay import managed_spot_book, mark_rows
+
+    original, changed = mark_rows(1000, 'hold_negative')
+    with managed_spot_book() as (market, owner):
+        if case in ('exact_fee', 'below_fee'):
+            # Full BUY cost with the configured fee envelope is 5.05.
+            for row in (original, changed):
+                row.update(availBal='5.05' if case == 'exact_fee' else '5.0499', availEq='5.05')
+        elif case == 'negative_margin':
+            original['ordFrozen'] = changed['ordFrozen'] = '-1'
+        elif case == 'changed_margin_fixed_hold':
+            original.update(eq='89', upl='-11')
+            changed['ordFrozen'] = '6'
+        await read_wallet(market, 1100, original)
+        if case == 'untracked_buy':
+            owner.spot_outflow.orders.pop('buy')
+        elif case == 'unconfirmed_send':
+            owner.sent_intents.add('sell')
+        elif case == 'sell_terminal':
+            market.in_flight_orders['sell']._terminal_proof_pending = True
+        elif case == 'lost_order':
+            market._order_tracker._lost_orders['lost'] = market.in_flight_orders['buy']
+        await private_account_update(market, dict(uTime='1200', details=[changed]))
+        if case == 'exact_fee':
+            assert not market.balance_faults
+            assert market._wallet_read_metrics.order_backed_marks == 1
+            assert available_quote(market) == Decimal('5.05')
+        else:
+            assert_quote_blocked(market)
+            assert market._poll_notifier.is_set()
+        assert market.frozen_quote_observation is None
+        assert owner.spot_outflow.projection.reserved() == Decimal('5.05')

@@ -1846,3 +1846,39 @@ whether that particular retry qualified. For the next matched window,
 compare `wallet_retry_matches_total` deltas, deadline withdrawals and
 `wallet_handoff_levels` with linked replacement proposals and durable
 OPENs. Measure the full window again before attributing a coverage change.
+
+## Spot wallet rechecks on 00610-9lc
+
+In the 30 minutes ending at 03:39:19 UTC on 2026-12-28, Demo logged
+651 signed wallet conflicts. Of these, 415 changed available cash and
+65 changed available equity without changing available cash. The other
+171 changed only equity and frozen balance. Three already had a disputed
+wallet and one had an expired read. The remaining 167 had a negative
+or changing residual from `eq - availEq - frozenBal`.
+
+The [OKX balance fields](https://www.okx.com/docs-v5/en/#trading-account-rest-api-get-balance)
+distinguish frozen balance from open-order margin. For a fresh Spot-only
+USDT observation, the additional check requires unchanged cash and both
+spending limits, unchanged `ordFrozen`, and an equity delta fully explained
+by `upl`. It also requires a stable book of acknowledged maker orders and
+full coverage of the committed BUY reservations including fees. It retains
+the signed read's original expiry and discards the prior frozen quote.
+
+Run `python -m test.hummingbot.connector.okx_lifecycle_replay --spot-marks "$export"`
+with the Cloud Logging JSON export. Each row supplies the currency and
+account clocks, frame time, read age (109–675 ms here) and conflict class.
+Amounts and order states are synthetic. The table counts recheck decisions.
+
+| Scenario | Baseline `ecf47576f` | Local change |
+| --- | ---: | ---: |
+| Stable acknowledged book and corroborated valuation | 167 | 0 |
+| Open-order margin changed | 167 | 167 |
+| BUY pending cancellation | 167 | 167 |
+
+The logs cannot establish how many of these rows had sufficient evidence
+or how many HTTP requests they triggered. After deployment compare deltas
+within a single owner for `wallet_order_backed_marks_total` (included in
+`wallet_cash_preserving_marks_total`), `wallet_fault_reads_total` and
+`wallet_fault_ms_total`. Group outstanding rechecks by
+`wallet_mark_recheck_reason` and compare two-sided coverage over matched
+windows before claiming a live improvement.

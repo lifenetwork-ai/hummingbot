@@ -398,6 +398,30 @@ class OKXAccountPolling:
         elapsed = self._spot_sweep_age(notifier)
         return elapsed is not None and elapsed < self.SHORT_POLL_INTERVAL and self._wallet_stream_fresh(time())
 
+    def _order_needs_wallet_poll(self, order, *, for_mark=False):
+        from hummingbot.core.order_submission_guard import managed_order_needs_wallet_poll
+
+        return (order.current_state != OrderState.OPEN or not order.exchange_order_id
+                or order.executed_amount_base != 0 or order.executed_amount_quote != 0 or order.order_fills
+                or getattr(order, '_restored_fill_receipts_pending', False)
+                or self._order_tracker.order_needs_short_status_poll(order)
+                or managed_order_needs_wallet_poll(self, order, for_mark=for_mark))
+
+    def spot_wallet_book(self):
+        """Only acknowledged, unfilled maker orders can corroborate a Spot valuation."""
+        tracker = self._order_tracker
+        if (not tracker.active_orders or tracker.lost_orders or self._poll_notifier.pending_cancels
+                or self._fill_confirmation_pending or getattr(self, '_reading_fill_checks', None)):
+            return None
+        terms = []
+        for key, order in tracker.active_orders.items():
+            if (order.order_type != OrderType.LIMIT_MAKER or key != order.client_order_id
+                    or not getattr(order, '_managed_recovery_order', False)
+                    or self._order_needs_wallet_poll(order, for_mark=True)):
+                return None
+            terms.append((key, order.exchange_order_id, order.trading_pair, order.trade_type, order.amount, order.price))
+        return tracker.tracking_generation, tuple(terms)
+
     async def _update_order_status(self, *, urgent_only=False):
         tracker = self._order_tracker
         active = tracker.active_orders.copy()
@@ -409,14 +433,7 @@ class OKXAccountPolling:
         # cancel. Keep late fills and all unresolved orders on the same path.
         selected = active
         if urgent_only:
-            from hummingbot.core.order_submission_guard import managed_order_needs_wallet_poll
-
-            selected = {key: order for key, order in active.items()
-                        if order.current_state != OrderState.OPEN or not order.exchange_order_id
-                        or order.executed_amount_base != 0
-                        or getattr(order, '_restored_fill_receipts_pending', False)
-                        or tracker.order_needs_short_status_poll(order)
-                        or managed_order_needs_wallet_poll(self, order)}
+            selected = {key: order for key, order in active.items() if self._order_needs_wallet_poll(order)}
             self._wallet_read_metrics.urgent_polls += 1
             self._wallet_read_metrics.open_peers_skipped += len(active) - len(selected)
         canceling = {key: order for key, order in selected.items()

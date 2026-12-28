@@ -53,7 +53,7 @@ class _StagedOrderAcknowledgement(NamedTuple):
     event: Union[BuyOrderCreatedEvent, SellOrderCreatedEvent, OrderCancelledEvent]
     tracking_state: dict
     apply: Callable
-    publish: Callable
+    publish: Callable[[bool], None]
 
 
 class ClientOrderTracker:
@@ -82,6 +82,7 @@ class ClientOrderTracker:
         self._connector: ConnectorBase = connector
         self._lost_order_count_limit = lost_order_count_limit
         self._in_flight_orders: Dict[str, InFlightOrder] = {}
+        self._tracking_generation = 0
         self._cached_orders: TTLCache = TTLCache(maxsize=self.MAX_CACHE_SIZE, ttl=self.CACHED_ORDER_TTL)
         self._lost_orders: Dict[str, InFlightOrder] = {}
         # Only in-flight event tasks retain the per-order locks.
@@ -179,11 +180,19 @@ class ClientOrderTracker:
     def lost_order_count_limit(self, value: int):
         self._lost_order_count_limit = value
 
+    @property
+    def tracking_generation(self) -> int:
+        """Fence changes to the active set, including a create and removal between two reads."""
+        return self._tracking_generation
+
     def start_tracking_order(self, order: InFlightOrder):
+        self._tracking_generation += 1
         if getattr(self._connector, 'name', None) in OKX_CONNECTORS:
             # A cancel by client ID can race the first native ACK. The
             # recorder must bind that ID without reviving the quote.
             order.preserve_pending_cancel = True
+            if getattr(order, '_spot_wallet_ack', None) is not None:
+                order._spot_wallet_ack = None
             # OKX allows reuse after settlement. A cached terminal order would
             # otherwise shadow the new ACK in both exact and snapshot lookups.
             self._cached_orders.pop(order.client_order_id, None)
@@ -193,6 +202,7 @@ class ClientOrderTracker:
         if client_order_id in self._in_flight_orders:
             self._cached_orders[client_order_id] = self._in_flight_orders[client_order_id]
             del self._in_flight_orders[client_order_id]
+            self._tracking_generation += 1
             if client_order_id in self._order_not_found_records:
                 del self._order_not_found_records[client_order_id]
 
@@ -755,9 +765,14 @@ class ClientOrderTracker:
                             return None
                         tag, event = self._cancellation_event(staged) if cancel_ack else self._creation_event(staged)
 
-                        def publish():
+                        def publish(advanced):
                             if not cancel_ack:
                                 self._finish_tracker_creation(recorder, order, event, acknowledged=ack)
+                                if (advanced and self._connector.name == 'okx' and order.current_state == OrderState.OPEN
+                                        and getattr(order, '_managed_recovery_order', False)):
+                                    from hummingbot.core.order_submission_guard import spot_wallet_ack_key
+
+                                    order._spot_wallet_ack = spot_wallet_ack_key(owner, order)
                             recorder.publish_recorded_order_event(self._connector, tag, event)
                             if cancel_ack:
                                 self._finish_tracker_terminal(order, update, tag)

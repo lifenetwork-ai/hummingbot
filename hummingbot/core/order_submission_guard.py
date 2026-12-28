@@ -220,13 +220,17 @@ def no_ack_or_fill(order):
             and order.executed_amount_base == 0 and order.executed_amount_quote == 0)
 
 
-def _spot_retention_owner(connector, session_id, generation):
+def _spot_wallet_owner(connector):
     owner = _guard
     if (owner is None or not postgres_requested() or connector.name != 'okx'
             or owner.connectors.get('okx') is not connector or owner.lost or not owner.allow_new_orders
-            or owner.automatic_recovery.active or not session_id or generation is None):
+            or owner.automatic_recovery.active):
         return None
     return owner
+
+
+def _spot_retention_owner(connector, session_id, generation):
+    return _spot_wallet_owner(connector) if session_id and generation is not None else None
 
 
 def retained_spot_buy_cost(connector, orders, session_id, generation, buy_notional, *, local_entries=None,
@@ -239,6 +243,17 @@ def retained_spot_buy_cost(connector, orders, session_id, generation, buy_notion
         return owner.spot_outflow.retained_buy_cost(connector, orders, (session_id, generation), buy_notional,
                                                     local_entries=local_entries, retired_buys=retired_buys,
                                                     inventory_headroom=inventory_headroom)
+    except (ValueError, ArithmeticError, TypeError, LookupError, AttributeError):
+        return None
+
+
+def open_spot_buy_reservation(connector):
+    """Additional negative evidence for a wallet mark, never authority to send or release a hold."""
+    owner = _spot_wallet_owner(connector)
+    if owner is None or getattr(owner, 'spot_outflow', None) is None:
+        return None
+    try:
+        return owner.spot_outflow.open_buy_reservation(connector)
     except (ValueError, ArithmeticError, TypeError, LookupError, AttributeError):
         return None
 
@@ -330,13 +345,28 @@ def acknowledged_managed_order(order):
             and not order.is_pending_create and not unresolved_submission(order.client_order_id))
 
 
-def managed_order_needs_wallet_poll(connector, order):
+def spot_wallet_ack_key(owner, order):
+    """In-memory proof only, bound to the committed attempt and the order object."""
+    scope = owner.intent_scopes.get(order.client_order_id)
+    if not scope or not scope[0] or scope[1] is None:
+        return None
+    return (owner.owner_uuid, owner.generation, scope, id(order), order.client_order_id, order.exchange_order_id, order.trading_pair, order.trade_type,
+            order.order_type, order.amount, order.price, order.creation_timestamp)
+
+
+def managed_order_needs_wallet_poll(connector, order, *, for_mark=False):
     """Recovery eligibility persists after ACK. Only skip a peer under its current owner."""
     if not getattr(order, '_managed_recovery_order', False):
         return False
-    if (not acknowledged_managed_order(order) or _guard.lost
-            or _guard.connectors.get(connector.name) is not connector):
+    if not managed_terminal_order(order) or _guard.lost or _guard.connectors.get(connector.name) is not connector:
         return True
+    if not acknowledged_managed_order(order):
+        # sent_intents can outlive the ACK until the next authority read.
+        # Never prune it here or change status polling or recovery eligibility.
+        ack = getattr(order, '_spot_wallet_ack', None)
+        if (not for_mark or connector.name != 'okx' or not ack or order.current_state != OrderState.OPEN
+                or ack != spot_wallet_ack_key(_guard, order)):
+            return True
     if order.client_order_id in _guard.automatic_recovery.quarantined:
         return True
     # The tracker may still say OPEN while a signed update awaits persistence.

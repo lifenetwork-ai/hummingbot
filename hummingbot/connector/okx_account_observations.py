@@ -33,6 +33,7 @@ class WalletReadMetrics:
     capped_equity_matches: int = 0
     cash_preserving_marks: int = 0
     fixed_hold_marks: int = 0
+    order_backed_marks: int = 0
     urgent_polls: int = 0
     open_peers_skipped: int = 0
     refresh_deferrals: int = 0
@@ -53,6 +54,7 @@ class WalletReadMetrics:
                     wallet_capped_equity_matches_total=self.capped_equity_matches,
                     wallet_cash_preserving_marks_total=self.cash_preserving_marks,
                     wallet_fixed_hold_marks_total=self.fixed_hold_marks,
+                    wallet_order_backed_marks_total=self.order_backed_marks,
                     wallet_urgent_polls_total=self.urgent_polls,
                     wallet_open_peers_skipped_total=self.open_peers_skipped,
                     wallet_refresh_deferrals_total=self.refresh_deferrals,
@@ -77,6 +79,41 @@ class _CurrencyGuard(NamedTuple):
     through_ms: int
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _SpotMark:
+    """Optional independent evidence from the confirmed USDT detail, never collateral."""
+    order_margin: Decimal | None
+    unrealized: Decimal | None
+    book: tuple | None
+
+    def failure(self, connector, details, signed, current, locked, frozen_floor):
+        from hummingbot.core.order_submission_guard import open_spot_buy_reservation
+
+        margin = optional_decimal(details.get('ordFrozen'))
+        upl = optional_decimal(details.get('upl'))
+        if None in (self.order_margin, margin, self.unrealized, upl):
+            return 'mark_fields_missing'
+        if margin != self.order_margin or not 0 <= margin <= frozen_floor:
+            return 'order_margin_conflict'
+        # eq, availEq and frozenBal need not have the same basis. Do not
+        # infer a debit from their residual or credit any unrealized gains.
+        if signed['equity'] - self.unrealized != current['equity'] - upl:
+            return 'mark_pnl_conflict'
+        if any(not 0 <= row['equity'] - row['available_equity'] <= locked for row in (signed, current)):
+            return 'mark_equity_bounds'
+        if self.book is None or connector.spot_wallet_book() != self.book:
+            return 'mark_book_unsettled'
+        reservation = open_spot_buy_reservation(connector)
+        if reservation is None:
+            return 'mark_reservation_unverified'
+        principal, cost = reservation
+        # Both views must cover the open principal. Independently require
+        # enough free cash to fund the whole book again, even with fees.
+        if principal > frozen_floor or cost > min(locked, _free_cash(signed), _free_cash(current)):
+            return 'mark_reservation_short'
+        return None
+
+
 @dataclass(frozen=True)
 class BalanceSnapshot:
     venue_ms: int = 0
@@ -89,6 +126,7 @@ class BalanceSnapshot:
     # Cash minus available and frozen. Only a sub-lot base excess can be
     # retained as a negative gap. Never a spendable balance.
     spot_cash_gaps: Mapping[str, Decimal] = field(default_factory=dict, repr=False)
+    spot_mark: _SpotMark | None = field(default=None, repr=False)
 
     def __post_init__(self):
         object.__setattr__(self, 'currencies', frozenset(self.currencies))
@@ -112,7 +150,7 @@ class BalanceSnapshot:
             return guard.through_ms
         return None
 
-    def after_read(self, snapshot_ms, present, started_ns, confirmed, *, spot_cash_gaps=None):
+    def after_read(self, snapshot_ms, present, started_ns, confirmed, *, spot_cash_gaps=None, spot_mark=None):
         """A new full read confirms, retains or removes each currency's evidence.
 
         Never extend a retained interval to a later account time. Only its
@@ -125,7 +163,7 @@ class BalanceSnapshot:
             if guard is not None:
                 retained[asset] = guard
         return BalanceSnapshot(snapshot_ms or self.venue_ms, time.time() if snapshot_ms is not None else None,
-                               present, started_ns, confirmed, retained, spot_cash_gaps or {})
+                               present, started_ns, confirmed, retained, spot_cash_gaps or {}, spot_mark)
 
 
 class _PrivateConflict(NamedTuple):
@@ -633,7 +671,7 @@ def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_m
     snapshot = connector.balance_snapshot
     if connector.balance_faults:
         return 'wallet_disputed'
-    if connector._fill_confirmation_pending:
+    if _spot_fill_checks(connector) != frozenset():
         return 'fill_pending'
     if not native_ms or snapshot.confirmed_times.get('USDT') != native_ms:
         return 'currency_time'
@@ -664,11 +702,17 @@ def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_m
                 return 'cash_exceeded'
             signed_hold = signed['equity'] - signed['available_equity'] - signed_frozen
             current_hold = observation['equity'] - observation['available_equity'] - frozen
-            if min(signed_hold, current_hold) < 0:
-                return 'hold_negative'
-            if signed_hold != current_hold:
-                return 'hold_changed'
-            if signed_hold > min(gap, locked - frozen):
+            mark = snapshot.spot_mark
+            if mark and mark.order_margin is not None and optional_decimal(details.get('ordFrozen')) != mark.order_margin:
+                return 'order_margin_conflict'
+            order_backed = min(signed_hold, current_hold) < 0 or signed_hold != current_hold
+            if order_backed:
+                if not mark or mark.unrealized is None:
+                    return 'hold_negative' if min(signed_hold, current_hold) < 0 else 'hold_changed'
+                failure = mark.failure(connector, details, signed, observation, locked, min(signed_frozen, frozen))
+                if failure:
+                    return failure
+            elif signed_hold > min(gap, locked - frozen):
                 return 'cash_exceeded'
     except ArithmeticError:
         return 'inexact'
@@ -676,7 +720,9 @@ def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_m
     connector.frozen_quote_observation = None
     _remember_wallet_frame(connector, details, native_ms, event_ms)
     connector._wallet_read_metrics.cash_preserving_marks += 1
-    if signed_hold:
+    if order_backed:
+        connector._wallet_read_metrics.order_backed_marks += 1
+    elif signed_hold:
         connector._wallet_read_metrics.fixed_hold_marks += 1
     _notify_balance_update(connector)
     return None
@@ -1267,6 +1313,7 @@ async def refresh_account_balances(connector, request):
               | connector._account_available_balances.keys()}
     equity_version = connector._account_equity_version
     evidence = connector.wallet_evidence
+    book = connector.spot_wallet_book() if connector.name == 'okx' and _spot_only_wallet(connector) else None
     started_ns, duration_ns, response = await evidence.read(connector._poll_notifier, request)
     if isinstance(response, dict) and 'code' in response and response['code'] != '0':
         raise IOError(response.get('msg', 'OKX account balance request failed'))
@@ -1282,7 +1329,7 @@ async def refresh_account_balances(connector, request):
         raise ValueError('Invalid OKX wallet timestamp')
     if snapshot_ms is None or snapshot_ms >= connector.balance_snapshot.venue_ms:
         try:
-            _merge_balance_snapshot(connector, account['details'], before, snapshot_ms, started_ns)
+            _merge_balance_snapshot(connector, account['details'], before, snapshot_ms, started_ns, book)
         except (KeyError, TypeError, ValueError, ArithmeticError):
             # The entire response was discarded, including otherwise valid changes.
             _invalidate(connector, account_ms=snapshot_ms)
@@ -1317,7 +1364,7 @@ class _WalletUpdate:
     balance_observation_times: dict
 
 
-def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
+def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns, book):
     # Each accepted currency replaces its whole observation. Shallow copies
     # preserve the identity checks for private updates during the REST read.
     connector = _WalletUpdate(
@@ -1342,6 +1389,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         raise ValueError('Invalid currencies in OKX account balance snapshot')
     confirmed = {}
     spot_cash_gaps = {}
+    spot_mark = None
     matching_freezes = {}
     hold_checks = {}
     conflicts = {}
@@ -1385,6 +1433,9 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
                         observations[asset], frozenBal=_wallet_amount(detail.get('frozenBal'))))
                     if gap is not None:
                         spot_cash_gaps[asset] = gap
+                        if asset == 'USDT':
+                            spot_mark = _SpotMark(optional_decimal(detail.get('ordFrozen')),
+                                                  optional_decimal(detail.get('upl')), book)
                 if fault and before.get(asset) is live.account_balance_observations.get(asset):
                     if _confirms_inflight_freeze(live, detail, snapshot_ms, native_ms, started_ns):
                         matching_freezes[asset] = fault
@@ -1421,7 +1472,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns):
         if asset == 'USDT':
             connector.frozen_quote_observation = None
     connector.balance_snapshot = connector.balance_snapshot.after_read(
-        snapshot_ms, present, started_ns, confirmed, spot_cash_gaps=spot_cash_gaps)
+        snapshot_ms, present, started_ns, confirmed, spot_cash_gaps=spot_cash_gaps, spot_mark=spot_mark)
     # No await or notification until every balance and confirmation is ready.
     # Controllers can hold references to these maps across refreshes.
     for current, updated in ((live._account_balances, connector._account_balances),

@@ -531,6 +531,29 @@ class SpotOutflowGuard:
                 and terms == (order.exchange_order_id, order.trading_pair, order.order_type,
                               order.amount, order.price, order.creation_timestamp))
 
+    def open_buy_reservation(self, connector):
+        """Corroborate the whole open BUY book from the existing committed holds, without reserving again."""
+        if self.terminal_pending or not self.orders or self.projection is None:
+            return None
+        orders = []
+        venue_ids = set()
+        for order in connector.in_flight_orders.values():
+            if (order.trading_pair != self.policy['trading_pair'] or order.current_state != OrderState.OPEN
+                    or not order.exchange_order_id or order.exchange_order_id in venue_ids):
+                return None
+            venue_ids.add(order.exchange_order_id)
+            if order.trade_type == TradeType.BUY:
+                orders.append(order)
+        keys = {order.client_order_id for order in orders}
+        if keys != self.orders.keys() or keys != self.projection.reservations.keys():
+            return None
+        scope = self._recorded_creations.get(orders[0].client_order_id, (None, None, None))[2]
+        if not scope or not scope[0] or scope[1] is None:
+            return None
+        principal = sum((order.amount * order.price for order in orders), ZERO)
+        cost = self.retained_buy_cost(connector, orders, scope, principal)
+        return (principal, cost) if cost is not None and ZERO < principal <= cost else None
+
     def _reserved_cancellations(self, connector, retired_buys, inventory_headroom):
         """Include detached BUYs in both caps while REST confirms their zero-fill cancellations."""
         if inventory_headroom is None or not inventory_headroom.is_finite():

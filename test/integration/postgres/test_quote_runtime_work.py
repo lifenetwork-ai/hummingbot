@@ -450,3 +450,55 @@ def test_wallet_burst_during_blocked_intent_preserves_heartbeat_and_stop(native)
             stalls=sum(e['event'] == 'engine_loop_stall' for e in events)))
 
     native.loop.run_until_complete(exercise())
+
+
+@pytest.mark.parametrize('change', ['valuation', 'freeze', 'cancelling', 'ack_missing', 'scope_changed', 'other_owner'])
+def test_signed_spot_mark_checks_actual_acknowledged_ladder_without_mutating_reservations(native, monkeypatch, change):
+    market, owner = native.market, native.owner
+    quote = dict(ccy='USDT', uTime='1000', cashBal='1000', eq='940', availBal='800', availEq='850',
+                 frozenBal='110', upl='-60', ordFrozen='100')
+    base = dict(ccy='LIFE', uTime='1000', cashBal='100', eq='100', availBal='95', availEq='95', frozenBal='5')
+    reads = []
+
+    async def wallet(**kwargs):
+        reads.append(True)
+        return dict(code='0', data=[dict(uTime='1100', details=[base, quote])])
+
+    async def exercise():
+        for identity, side in [('first', TradeType.BUY), ('second', TradeType.BUY), ('sell', TradeType.SELL)]:
+            executor = dict(id=identity, controller_id='spot', level_id=identity, connector_name='okx',
+                            trading_pair='LIFE-USDT', side=side.name, type='position_executor',
+                            mm_session_id=native.session.id, mm_generation=native.session.generation)
+            with session_order_scope(native.session.id, native.session.generation, level_id=identity, executor=executor):
+                await market._create_order(side, identity, 'LIFE-USDT', Decimal(5), OrderType.LIMIT_MAKER, Decimal(10))
+        # The intent cache is pruned at the next authority read, after the recorder commits.
+        assert owner.sent_intents == {'sell'}
+        sell = market.in_flight_orders['sell']
+        assert market._order_needs_wallet_poll(sell)  # Keep the normal status poll.
+        assert len(market.in_flight_orders) == 3
+        assert all(order.current_state == OrderState.OPEN for order in market.in_flight_orders.values())
+        assert owner.spot_outflow.projection.reserved() == Decimal(101)
+        await market._update_balances()
+        marked = dict(quote, eq='945', frozenBal='114', upl='-55')
+        if change == 'freeze':
+            marked['availBal'] = '798'
+        elif change == 'cancelling':
+            market.in_flight_orders['first'].current_state = OrderState.PENDING_CANCEL
+        elif change == 'ack_missing':
+            del sell._spot_wallet_ack
+        elif change == 'scope_changed':
+            monkeypatch.setitem(owner.intent_scopes, 'sell', (native.session.id, native.session.generation + 1))
+        elif change == 'other_owner':
+            monkeypatch.setattr(owner, 'generation', owner.generation + 1)
+        apply_private_account_update(market, dict(uTime='1200', details=[marked]))
+        assert bool(market.balance_faults) == (change != 'valuation')
+        assert market._wallet_read_metrics.order_backed_marks == int(change == 'valuation')
+        assert market.frozen_quote_observation is None
+        assert owner.spot_outflow.projection.reserved() == Decimal(101)
+        assert owner.sent_intents == {'sell'}
+        assert len(reads) == 1 and native.transport.call.await_count == 3
+
+    monkeypatch.setattr(market, '_api_get', wallet)
+    native.loop.run_until_complete(exercise())
+    with native.manager.get_new_session() as db:
+        assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == 3

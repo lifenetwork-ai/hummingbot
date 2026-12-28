@@ -1,4 +1,5 @@
 """Regression checks at the boundaries between order tracking, REST and restart."""
+import json
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -125,7 +126,6 @@ async def test_generated_order_and_wallet_sequences(caplog):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('spot', [True, False])
 async def test_cloud_log_projection_skips_unusable_clocks_and_private_context(tmp_path, spot):
-    import json
     from test.hummingbot.connector.okx_lifecycle_replay import replay_conflicts, wallet_case
 
     payload = dict(event='okx_wallet_recheck', reason_code='wallet_signed_conflict', currency_ms=1000,
@@ -142,3 +142,16 @@ async def test_cloud_log_projection_skips_unusable_clocks_and_private_context(tm
         projection, dict(projection, asset='USDT'), dict(projection, wallet_frame_ms=1100),
         dict(payload, wallet_row_ms=None), dict(payload, wallet_changed_fields='unknown'), {})]))
     assert await replay_conflicts(path, spot) == (6, 6)
+
+
+@pytest.mark.asyncio
+async def test_spot_mark_replay_uses_logged_read_age_but_synthetic_amounts(tmp_path):
+    from test.hummingbot.connector.okx_lifecycle_replay import replay_spot_marks
+
+    row = dict(event='okx_wallet_recheck', reason_code='wallet_signed_conflict', asset='USDT',
+               currency_ms=1000, account_ms=1100, wallet_frame_ms=1200, wallet_row_ms=1000,
+               wallet_changed_fields='equity,frozen', wallet_mark_recheck_reason='hold_negative')
+    path = tmp_path / 'marks.json'
+    path.write_text(json.dumps([dict(jsonPayload=dict(row, wallet_read_age_ms=age, ordFrozen='bogus'))
+                                for age in (120, 1000, None, -1)]))
+    assert await replay_spot_marks(path) == dict(cases=2, stable=1, changed_margin=2, canceling=2)

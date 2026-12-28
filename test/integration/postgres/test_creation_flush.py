@@ -131,6 +131,13 @@ def test_ready_native_open_acks_share_a_commit_before_publishing(native, monkeyp
                 queued.set()
         return await acquire(**kwargs)
 
+    async def admit(order):
+        executor = dict(id=order.client_order_id, type='position_executor', connector_name='okx', side='BUY',
+                        mm_session_id=native.session.id, mm_generation=native.session.generation)
+        with session_order_scope(native.session.id, native.session.generation, executor=executor):
+            await native.owner.admit_order(native.market, order)
+        assert order._managed_recovery_order
+
     async def exercise():
         nonlocal track_waiters
         created_at = time.time()
@@ -138,8 +145,7 @@ def test_ready_native_open_acks_share_a_commit_before_publishing(native, monkeyp
                                 Decimal('5'), created_at, Decimal('10')) for identity in sorted(identities)]
         for order in orders:
             tracker.start_tracking_order(order)
-        with session_order_scope(native.session.id, native.session.generation):
-            await asyncio.gather(*(native.owner.admit_order(native.market, order) for order in orders))
+        await asyncio.gather(*(admit(order) for order in orders))
         for order in orders:
             identity = order.client_order_id
             seed_sent_attempt(native, identity)
@@ -184,6 +190,10 @@ def test_ready_native_open_acks_share_a_commit_before_publishing(native, monkeyp
     else:
         assert len(ack_fences) == 2 and 'FOR SHARE NOWAIT' not in ack_fences[1]
     rolled_back = reject_commit or owner_lost or outcome == 'history_rejected'
+    if rolled_back or reply_lost:
+        assert not any(getattr(order, '_spot_wallet_ack', None) for order in orders)
+    else:
+        assert all(order._spot_wallet_ack for order in orders)
     with native.manager.get_new_session() as db:
         history = db.scalars(select(OrderStatus.order_id).where(OrderStatus.status == 'BuyOrderCreated')).all()
         assert sorted(history) == sorted(existing_history if rolled_back else identities)
@@ -227,8 +237,10 @@ def test_replaying_open_batch_preserves_protected_attempts_and_reconstructs_miss
         event = replace(create(), order_id=identity, exchange_order_id='venue-' + identity)
         plan = SimpleNamespace(tag=MarketEvent.BuyOrderCreated, event=event, tracking_state={'id': identity})
         plans.append((index, copy_context(), plan))
-    for _ in range(2):
-        owned.loop.run_until_complete(owned.recorder._persist_order_acknowledgements(owned.market, plans))
+    for expected in ({'possibly_sent'}, set()):
+        advanced, cancelled = owned.loop.run_until_complete(
+            owned.recorder._persist_order_acknowledgements(owned.market, plans))
+        assert advanced == expected and cancelled is None
     with owned.manager.get_new_session() as db:
         attempts = {row.order_id: (row.state, row.receipt) for row in db.query(SubmissionAttempt)}
         assert attempts == {state: ('acknowledged' if state == 'possibly_sent' else state, {'order': state})

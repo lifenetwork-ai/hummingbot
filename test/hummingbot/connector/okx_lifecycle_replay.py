@@ -3,9 +3,13 @@ import argparse
 import asyncio
 import json
 import logging
+from collections import Counter
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from random import Random
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
@@ -62,6 +66,83 @@ def wallet_case(payload):
     elif not set(fields) <= FIELDS.keys() | {'frozen'}:
         return None
     return asset, row, read, frame, change, fields
+
+
+@contextmanager
+def managed_spot_book():
+    """Two independent maker orders and a committed BUY reservation, with no network calls."""
+    from hummingbot.core import order_submission_guard
+    from hummingbot.core.spot_outflow import SpotOutflowProjection
+    from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
+
+    market = exchange(True)
+    market.account_uid, market.trading_environment = 'fixture', 'demo'
+    owner = SimpleNamespace(connectors={'okx': market}, lost=False, allow_new_orders=True,
+                            automatic_recovery=SimpleNamespace(active=False, quarantined=set()),
+                            intent_scopes={'buy': ('session', 1)}, sent_intents=set())
+    guard = owner.spot_outflow = SpotOutflowGuard(owner, dict(
+        trading_pair=PAIR, window_seconds=60, max_net_outflow_quote='500', fee_allowance_rate='.01'))
+    guard.binding = guard.identity()
+    guard.reason_code = None
+    guard.projection = SpotOutflowProjection(guard.config, PAIR, coverage_start_ms=0)
+    guard.projection.advance(1000000)
+    for side in (TradeType.BUY, TradeType.SELL):
+        key = side.name.lower()
+        order = InFlightOrder(key, PAIR, OrderType.LIMIT_MAKER, side, Decimal('.05'), 1, Decimal(100),
+                              exchange_order_id='venue-' + key, initial_state=OrderState.OPEN)
+        order._managed_recovery_order = True
+        market._order_tracker.start_tracking_order(order)
+        if side == TradeType.BUY:
+            guard.orders[key] = (market, order)
+            assert guard.projection.reserve(order)
+            guard.creation_committed(market, SimpleNamespace(
+                order_id=key, exchange_order_id=order.exchange_order_id, trading_pair=PAIR, type=order.order_type,
+                amount=order.amount, price=order.price, creation_timestamp=order.creation_timestamp))
+    with (patch.object(order_submission_guard, '_guard', owner),
+          patch.object(order_submission_guard, 'postgres_requested', return_value=True),
+          patch.object(market, 'get_fee', return_value=AddedToCostTradeFee(percent=Decimal('.001')))):
+        yield market, owner
+
+
+def mark_rows(stamp, reason):
+    """Synthetic amounts for two different residuals at identical Spot spending limits."""
+    original = dict(cash('USDT', stamp), cashBal='100', availBal='80', availEq='79',
+                    eq='88.5', frozenBal='10', ordFrozen='5', upl='-11.5')
+    if reason == 'hold_changed':
+        original.update(eq='89.5', upl='-10.5')
+    return original, dict(original, eq='90', frozenBal='11', upl='-10')
+
+
+async def replay_spot_marks(path):
+    """Count recheck decisions, not HTTP requests. Model both stable and changing collateral."""
+    counts = Counter()
+    for entry in json.loads(path.read_text()):
+        payload = entry.get('jsonPayload', {})
+        case = wallet_case(payload)
+        reason = payload.get('wallet_mark_recheck_reason')
+        if not case or case[0] != 'USDT' or case[-1] != ['equity', 'frozen'] or reason not in ('hold_changed', 'hold_negative'):
+            continue
+        age = payload.get('wallet_read_age_ms')
+        if type(age) is not int or age < 0:
+            continue
+        _, stamp, read, frame, change, _ = case
+        for scenario in ('stable', 'changed_margin', 'canceling'):
+            original, changed = mark_rows(stamp, reason)
+            with managed_spot_book() as (market, _owner):
+                await signed(market, read, original)
+                if scenario == 'changed_margin':
+                    changed['ordFrozen'] = '6'
+                elif scenario == 'canceling':
+                    market.in_flight_orders['buy'].current_state = OrderState.PENDING_CANCEL
+                received_ns = market.balance_snapshot.read_started_ns + age * 1_000_000
+                with patch('hummingbot.connector.okx_account_observations.monotonic_ns', return_value=received_ns):
+                    apply_private_account_update(market, dict(uTime=str(frame), details=[dict(changed, uTime=str(change))]))
+                counts[scenario] += int(bool(market.balance_faults))
+                assert market.balance_faults or scenario == 'stable'
+        counts['cases'] += 1
+    if not counts:
+        raise ValueError('No supported Spot mark conflicts in Cloud Logging export')
+    return dict(counts)
 
 
 async def replay_conflicts(path, spot):
@@ -267,11 +348,17 @@ def main():
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--cases', type=int, default=2048)
     parser.add_argument('--seconds', type=int, default=0)
-    parser.add_argument('--cloud-log', type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--cloud-log', type=Path)
+    source.add_argument('--spot-marks', type=Path)
     parser.add_argument('--perpetual', action='store_true')
     args = parser.parse_args()
     logging.disable(logging.WARNING)
-    if args.cloud_log:
+    if args.spot_marks:
+        if args.perpetual:
+            parser.error('Spot marks require the Spot adapter')
+        print('Synthetic Spot rechecks', asyncio.run(replay_spot_marks(args.spot_marks)))
+    elif args.cloud_log:
         count, skipped = asyncio.run(replay_conflicts(args.cloud_log, not args.perpetual))
         print(f'{count} wallet timing cases passed, {skipped} unsupported conflicts skipped')
     else:

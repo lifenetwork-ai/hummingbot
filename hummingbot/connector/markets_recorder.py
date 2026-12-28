@@ -342,7 +342,7 @@ class MarketsRecorder:
                     if plan is not None:
                         prepared.append((index, item.context, plan))
             if prepared:
-                write_cancelled = await self._persist_order_acknowledgements(work.market, prepared)
+                advanced, write_cancelled = await self._persist_order_acknowledgements(work.market, prepared)
                 cancelled = write_cancelled or cancelled
                 for index, context, plan in prepared:
                     try:
@@ -353,7 +353,7 @@ class MarketsRecorder:
                     if results[index] is not None:
                         continue
                     try:
-                        context.run(plan.publish)
+                        context.run(plan.publish, plan.event.order_id in advanced)
                     except Exception as error:
                         results[index] = error
             if cancelled is not None and results[0] is None:
@@ -405,13 +405,12 @@ class MarketsRecorder:
             # An OPEN can reconstruct a missing Order. Its row must exist
             # before the history insert checks the foreign key.
             session.flush()
-            self._write_acknowledgement_observations(session, acknowledgements, cancellation=cancellation,
-                                                     checkpoint=checkpoint)
+            return self._write_acknowledgement_observations(session, acknowledgements, cancellation=cancellation,
+                                                            checkpoint=checkpoint)
 
         # A received terminal holds its FIFO position through confirmed
         # prewrite contention. Only OPENs release and retry on their own queue.
-        _, cancelled = await self._run_native_write(stage, defer_contention=None if cancellation else OrderAcknowledgementBusy)
-        return cancelled
+        return await self._run_native_write(stage, defer_contention=None if cancellation else OrderAcknowledgementBusy)
 
     async def _run_native_write(self, stage, *args, defer_contention=None):
         from hummingbot.core.bot_ownership import OwnershipLost
@@ -1804,7 +1803,7 @@ class MarketsRecorder:
         observed = attempts.update().where(
             attempts.c.order_id == received.c.order_id,
             attempts.c.state.not_in(protected),
-        ).values(state=state).cte('observed_attempts')
+        ).values(state=state)
         history = OrderStatus.__table__
         recorded = select(history.c.id).where(
             history.c.order_id == received.c.order_id, history.c.timestamp == received.c.timestamp,
@@ -1812,11 +1811,18 @@ class MarketsRecorder:
         append = history.insert().from_select(
             ['order_id', 'timestamp', 'status'], select(*received.c).where(~recorded)
         )
+        if not cancellation and checkpoint is None:
+            # Only a committed attempt transition proves this ACK. The history
+            # insert alone can also succeed for a protected or missing attempt.
+            advanced = observed.returning(attempts.c.order_id).cte('observed_attempts')
+            return frozenset(session.scalars(select(advanced.c.order_id).add_cte(append.cte('ack_history'))))
+        observed = observed.cte('observed_attempts')
         if checkpoint is None:
             session.execute(append.add_cte(observed))
         else:
             # Require the same single-row update as an ORM checkpoint flush.
             session.execute(checkpoint.add_cte(observed, append.cte('ack_history'))).scalar_one()
+        return frozenset()
 
     def finish_recorded_order_creation(self, market, evt):
         if evt.exchange_order_id and self._uses_reconstruction_history(market):
