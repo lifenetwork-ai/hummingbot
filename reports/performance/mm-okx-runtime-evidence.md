@@ -1921,3 +1921,37 @@ These measurements exclude venue ACKs. They cannot predict live savings
 from the 99 historical conflicts. Compare per-owner changes in
 `wallet_cash_capped_marks_total`, `wallet_fault_reads_total` and
 `wallet_fault_ms_total` alongside fill-to-OPEN and two-sided coverage.
+
+## Spot USDT valuation rechecks on 00613-dr8
+
+From 10:41:38 to 11:11:38 UTC on 2026-12-28, Demo logged 800 wallet
+rechecks for one owner. Available cash changed in 510 events. In 205
+others, only equity and frozen balance changed, UPL moved and the two
+values of `eq - upl` differed by less than 0.00000001 USDT. The old
+comparison classified 105 as `lower_basis` and 100 as `signed_basis`.
+It could not distinguish a shrinking surplus from a shortfall. The logs
+lack the two distances from cash and proof of the remaining order checks.
+
+Run `python -m test.hummingbot.connector.okx_lifecycle_replay --spot-marks "$export"`
+with a Cloud Logging JSON export. The replay uses each recorded time
+sequence independently for each scenario, with synthetic balances and
+orders. Each cell counts recheck decisions across 205 sequences.
+
+| Signed and private evidence | Baseline `13f051ccf` | Local change |
+| --- | ---: | ---: |
+| Surplus rises from 2 to 3 trillionths of a USDT | 205 | 0 |
+| Surplus falls from 2 to 1 trillionth of a USDT | 205 | 0 |
+| Signed basis exactly at cash, WS slightly above | 0 | 0 |
+| Either basis below cash, per scenario | 205 | 205 |
+| Private residual reaches the limit despite a small move | 205 | 205 |
+| Equity limits spending, changed margin, pending cancellation or changed availability, per scenario | 205 | 205 |
+
+Driving each triggered poll against a mock balance endpoint gave the
+same counts for rising and falling surplus and a private shortfall.
+Twenty of the original 205 events occurred during a signed read.
+Live polls can coalesce. These results do not estimate HTTP requests
+saved on Demo. After rollout compare per-owner deltas in
+`wallet_signed_surplus_marks_total`, `wallet_fault_reads_total` and
+`wallet_fault_ms_total` over matched windows, together with actual
+fill-to-OPEN times and two-sided coverage. Count changes to spending
+limits separately.

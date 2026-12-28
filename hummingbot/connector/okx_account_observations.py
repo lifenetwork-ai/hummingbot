@@ -36,6 +36,7 @@ class WalletReadMetrics:
     fixed_hold_marks: int = 0
     order_backed_marks: int = 0
     cash_capped_marks: int = 0
+    signed_surplus_marks: int = 0
     urgent_polls: int = 0
     open_peers_skipped: int = 0
     refresh_deferrals: int = 0
@@ -58,6 +59,7 @@ class WalletReadMetrics:
                     wallet_fixed_hold_marks_total=self.fixed_hold_marks,
                     wallet_order_backed_marks_total=self.order_backed_marks,
                     wallet_cash_capped_marks_total=self.cash_capped_marks,
+                    wallet_signed_surplus_marks_total=self.signed_surplus_marks,
                     wallet_urgent_polls_total=self.urgent_polls,
                     wallet_open_peers_skipped_total=self.open_peers_skipped,
                     wallet_refresh_deferrals_total=self.refresh_deferrals,
@@ -88,6 +90,31 @@ class _MarkPnlConflict(NamedTuple):
     blocker: str
 
 
+def _mark_pnl_conflict(signed, signed_basis, current_basis, upl_changed):
+    """Check both valuations against signed cash whether the basis rose or fell."""
+    # The caller has compared cashBal, availBal and availEq exactly. A small
+    # move between marks alone proves nothing about their distance from cash.
+    cash = signed['cash_balance']
+    if current_basis < cash:
+        blocker = 'lower_basis'
+    elif signed_basis < cash:
+        blocker = 'signed_basis'
+    elif signed_basis - cash >= _MARK_SURPLUS_LIMIT:
+        blocker = 'signed_gap_limit'
+    elif current_basis - cash >= _MARK_SURPLUS_LIMIT:
+        blocker = 'gap_limit'
+    elif not upl_changed:
+        blocker = 'unchanged_upl'
+    elif not 0 < signed['available_cash'] <= signed['available_equity']:
+        blocker = 'equity_limit'
+    else:
+        return None
+    gap = abs(current_basis - signed_basis)
+    band = ('below_1e-8' if gap < _MARK_SURPLUS_LIMIT else 'below_1e-4' if gap < Decimal('1e-4')
+            else 'below_cent' if gap < Decimal('.01') else 'cent_or_more')
+    return _MarkPnlConflict(band, upl_changed, blocker)
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _SpotMark:
     """Optional independent evidence from the confirmed USDT detail, never collateral."""
@@ -108,27 +135,11 @@ class _SpotMark:
         # infer a debit from their residual or credit any unrealized gains.
         signed_basis = signed['equity'] - self.unrealized
         current_basis = current['equity'] - upl
-        # Only discard a surplus over an exact, signed cash basis. There is
-        # no tolerance for a debit or for a change in either spending limit.
-        # The caller has already compared cashBal, availBal and availEq exactly.
-        surplus = current_basis - signed_basis
-        if surplus:
-            gap = abs(surplus)
-            band = ('below_1e-8' if gap < _MARK_SURPLUS_LIMIT else 'below_1e-4' if gap < Decimal('1e-4')
-                    else 'below_cent' if gap < Decimal('.01') else 'cent_or_more')
-            blocker = None
-            if surplus < 0:
-                blocker = 'lower_basis'
-            elif gap >= _MARK_SURPLUS_LIMIT:
-                blocker = 'gap_limit'
-            elif upl == self.unrealized:
-                blocker = 'unchanged_upl'
-            elif signed_basis != signed['cash_balance']:
-                blocker = 'signed_basis'
-            elif not 0 < signed['available_cash'] <= signed['available_equity']:
-                blocker = 'equity_limit'
-            if blocker:
-                return _MarkPnlConflict(band, upl != self.unrealized, blocker)
+        basis_changed = current_basis != signed_basis
+        if basis_changed:
+            conflict = _mark_pnl_conflict(signed, signed_basis, current_basis, upl != self.unrealized)
+            if conflict:
+                return conflict
         if any(not 0 <= row['equity'] - row['available_equity'] <= locked for row in (signed, current)):
             return 'mark_equity_bounds'
         if self.book is None or connector.spot_wallet_book() != self.book:
@@ -141,10 +152,12 @@ class _SpotMark:
         # enough free cash to fund the whole book again, even with fees.
         if principal > frozen_floor or cost > min(locked, _free_cash(signed), _free_cash(current)):
             return 'mark_reservation_short'
-        if surplus:
+        if basis_changed:
             if not 0 < principal <= margin:
                 return 'mark_reservation_short'
             connector._wallet_read_metrics.cash_capped_marks += 1
+            if signed_basis != signed['cash_balance']:
+                connector._wallet_read_metrics.signed_surplus_marks += 1
         return None
 
 

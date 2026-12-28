@@ -130,7 +130,8 @@ async def replay_spot_marks(path):
         if type(age) is not int or age < 0:
             continue
         _, stamp, read, frame, change, _ = case
-        scenarios = (('cash_cap', 'equity_cap', 'debit', 'changed_margin', 'canceling', 'availability_change')
+        scenarios = (('cash_cap', 'rising_basis', 'falling_basis', 'signed_short', 'over_limit',
+                      'equity_cap', 'debit', 'changed_margin', 'canceling', 'availability_change')
                      if pnl else ('stable', 'changed_margin', 'canceling'))
         for scenario in scenarios:
             original, changed = mark_rows(stamp, reason)
@@ -139,6 +140,14 @@ async def replay_spot_marks(path):
                 if scenario != 'equity_cap':
                     original['availEq'] = changed['availEq'] = '80'
                 changed['upl'] = '-9.999999999999' if scenario == 'debit' else '-10.000000000001'
+                if scenario in ('rising_basis', 'falling_basis'):
+                    original['upl'] = '-11.500000000002'
+                    if scenario == 'rising_basis':
+                        changed['upl'] = '-10.000000000003'
+                elif scenario == 'signed_short':
+                    original['upl'] = '-11.499999999999'
+                elif scenario == 'over_limit':
+                    original['upl'], changed['upl'] = '-11.500000009999', '-10.00000001'
             with managed_spot_book() as (market, _owner):
                 await signed(market, read, original)
                 if scenario == 'changed_margin':
@@ -151,7 +160,7 @@ async def replay_spot_marks(path):
                 with patch('hummingbot.connector.okx_account_observations.monotonic_ns', return_value=received_ns):
                     apply_private_account_update(market, dict(uTime=str(frame), details=[dict(changed, uTime=str(change))]))
                 counts['pnl_' + scenario if pnl else scenario] += int(bool(market.balance_faults))
-                assert market.balance_faults or scenario in ('stable', 'cash_cap')
+                assert market.balance_faults or scenario in ('stable', 'cash_cap', 'rising_basis', 'falling_basis')
         counts['pnl_cases' if pnl else 'cases'] += 1
     if not counts:
         raise ValueError('No supported Spot mark conflicts in Cloud Logging export')

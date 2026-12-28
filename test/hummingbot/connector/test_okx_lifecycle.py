@@ -170,4 +170,5 @@ async def test_spot_mark_replay_never_infers_the_residual_or_cash_cap_from_the_l
         row, dict(row, wallet_read_age_ms=1000), dict(row, wallet_mark_gap_band='below_cent'),
         dict(row, wallet_mark_upl_changed=False))]))
     assert await replay_spot_marks(path) == dict(
-        pnl_cases=2, pnl_cash_cap=1, pnl_equity_cap=2, pnl_debit=2, pnl_changed_margin=2, pnl_canceling=2, pnl_availability_change=2)
+        pnl_cases=2, pnl_cash_cap=1, pnl_rising_basis=1, pnl_falling_basis=1, pnl_signed_short=2, pnl_over_limit=2,
+        pnl_equity_cap=2, pnl_debit=2, pnl_changed_margin=2, pnl_canceling=2, pnl_availability_change=2)

@@ -689,16 +689,25 @@ schedule while it fetches the signed balance. This requires a healthy
 private stream and no urgent order or fill check. A scheduled full sweep
 still runs. Wallet-only reads never postpone the next sweep.
 
-On a Spot-only wallet, `wallet_cash_capped_marks_total` counts a subset
-of `wallet_order_backed_marks_total`. The signed `eq - upl` must equal
-`cashBal`. With changed `upl`, the private value can exceed this basis by
-less than 0.00000001 USDT if positive available cash limits spending.
-Cash, both spending limits and order margin must be unchanged. The
-acknowledged order book and reservations including fees must still be
-verified. This retains the signed cash with its original expiry, gives no
-credit for the surplus and cannot confirm a fill. A lower basis of any
-size still requires a signed read. On `mark_pnl_conflict`, inspect
-`wallet_mark_blocker` alongside `wallet_mark_gap_band` for the failed check.
+On a Spot-only USDT wallet, `wallet_cash_capped_marks_total` counts
+order-backed updates where the REST and WS values of `eq - upl` differ.
+Both values must independently lie in the range
+`0 <= (eq - upl) - cashBal < 0.00000001` USDT. The anchor stays at the
+signed cash balance across successive WS frames. The subset counted by
+`wallet_signed_surplus_marks_total` starts with a positive REST residual.
+A WS mark can move in either direction within this range.
+
+This requires changed `upl`, unchanged cash, available cash, available
+equity and order margin, with positive available cash limiting spending.
+The acknowledged orders and committed BUY reservations including fees
+must still be verified. The connector retains the signed expiry, discards
+the old frozen balance and gives no credit for a surplus or a fill.
+
+For differing values, `wallet_mark_blocker` identifies a shortfall on REST
+(`signed_basis`) or WS (`lower_basis`), or a residual at or above the
+limit on REST (`signed_gap_limit`) or WS (`gap_limit`). Any of these
+requires a signed read. `wallet_mark_gap_band` measures the distance
+between the two values, which may be small even when both are far from cash.
 
 With an open maker order or a queued create batch, a managed Spot-only
 controller can request one early signed refresh per snapshot. The initial

@@ -4301,3 +4301,126 @@ async def test_spot_mark_surplus_cannot_fund_a_quote_or_mask_a_debit(case, caplo
         assert market._wallet_read_metrics.cash_capped_marks == 1
         await read_wallet(market, 1150, dict(original, availBal='75'))
         assert_quote_blocked(market)
+
+
+_MARK_OFFSETS = ('-1e-12', '0', '1e-12', '2e-12', '9.999e-9', '1e-8', '1.0001e-8')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rest,ws', [(a, b) for a, b in product(_MARK_OFFSETS, repeat=2) if a != b])
+async def test_spot_mark_checks_each_basis_against_cash_in_both_directions(rest, ws, caplog):
+    from test.hummingbot.connector.okx_lifecycle_replay import managed_spot_book, mark_rows
+
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    original, changed = mark_rows(1000, 'hold_negative')
+    original.update(availEq='80', upl=str(Decimal(original['upl']) - Decimal(rest)))
+    changed.update(availEq='80', upl=str(Decimal(changed['upl']) - Decimal(ws)))
+    safe = {'0', '1e-12', '2e-12', '9.999e-9'}
+    retain = rest in safe and ws in safe
+    with managed_spot_book() as (market, owner):
+        await read_wallet(market, 1100, original)
+        snapshot = market.balance_snapshot
+        await private_account_update(market, dict(uTime='1200', details=[changed]))
+        assert market.balance_snapshot is snapshot
+        assert owner.spot_outflow.projection.reserved() == Decimal('5.05')
+        assert market.frozen_quote_observation is None
+        assert market._poll_notifier.is_set() is not retain
+        if retain:
+            assert not market.balance_faults
+            assert available_quote(market) == 80
+            assert market.get_balance('USDT') == Decimal('88.5')
+            assert not admission_balance(market, 'USDT').covers(1.2, 1)
+        else:
+            assert_quote_blocked(market)
+            record = next(r for r in caplog.records if getattr(r, 'event', '') == 'okx_wallet_recheck')
+            logged = json.loads(ServiceFormatter('json', {}).format(record))
+            assert logged['wallet_mark_recheck_reason'] == 'mark_pnl_conflict'
+            if ws == '-1e-12':
+                assert logged['wallet_mark_blocker'] == 'lower_basis'
+            elif rest == '-1e-12':
+                assert logged['wallet_mark_blocker'] == 'signed_basis'
+            elif rest not in safe:
+                assert logged['wallet_mark_blocker'] == 'signed_gap_limit'
+            else:
+                assert logged['wallet_mark_blocker'] == 'gap_limit'
+        metrics = market._wallet_read_metrics.fields(time.monotonic_ns())
+        assert metrics['wallet_cash_capped_marks_total'] == int(retain)
+        assert metrics['wallet_signed_surplus_marks_total'] == int(retain and rest != '0')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('conflict', ['drift', 'cash', 'availBal', 'availEq', 'margin', 'cancel', 'fill', 'late_read'])
+async def test_spot_mark_reversals_never_move_the_cash_anchor_or_hide_a_conflict(conflict, caplog):
+    from test.hummingbot.connector.okx_lifecycle_replay import managed_spot_book, mark_rows
+
+    from hummingbot.core.data_type.in_flight_order import OrderState
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    original, changed = mark_rows(1000, 'hold_negative')
+    original.update(availEq='80', upl='-11.500000000005')
+    changed.update(availEq='80', upl='-10.000000000001')
+    with managed_spot_book() as (market, owner):
+        await read_wallet(market, 1100, original)
+        snapshot = market.balance_snapshot
+        await private_account_update(market, dict(uTime='1200', details=[changed]))
+        await private_account_update(market, dict(uTime='1250', details=[dict(changed, upl='-10.000000009')]))
+        assert not market.balance_faults and not market._poll_notifier.is_set()
+        assert market.balance_snapshot is snapshot and available_quote(market) == 80
+        if conflict == 'late_read':
+            await read_wallet(market, 1225, dict(original, availBal='75'))
+        else:
+            if conflict == 'cancel':
+                market.in_flight_orders['buy'].current_state = OrderState.PENDING_CANCEL
+            elif conflict == 'fill':
+                market.request_fill_confirmation(1)
+            changed.update({
+                'drift': dict(upl='-10.000000011'), 'cash': dict(cashBal='99.999999999999'),
+                'availBal': dict(availBal='79.999999999999'), 'availEq': dict(availEq='79.999999999999'),
+                'margin': dict(ordFrozen='5.000000000001'),
+            }.get(conflict, {}))
+            await private_account_update(market, dict(uTime='1300', details=[changed]))
+        assert_quote_blocked(market)
+        assert owner.spot_outflow.projection.reserved() == Decimal('5.05')
+        assert market._wallet_read_metrics.cash_capped_marks == 2
+        if conflict == 'drift':
+            record = next(r for r in caplog.records if getattr(r, 'event', '') == 'okx_wallet_recheck')
+            logged = json.loads(ServiceFormatter('json', {}).format(record))
+            assert logged['wallet_signed_surplus_marks_total'] == 2
+            assert logged['wallet_mark_blocker'] == 'gap_limit'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('response_ms', [1150, 1200, 1300])
+@pytest.mark.parametrize('basis', ['-10.000000000001', '-10.000000000003'])
+async def test_spot_mark_during_signed_read_still_fences_old_or_tied_cash(response_ms, basis):
+    from test.hummingbot.connector.okx_lifecycle_replay import managed_spot_book, mark_rows
+
+    original, changed = mark_rows(1000, 'hold_changed')
+    original.update(availEq='80', upl='-10.500000000002')
+    changed.update(availEq='80', upl=basis)
+    with managed_spot_book() as (market, _):
+        await read_wallet(market, 1100, original)
+        poll = market._active_poll_notifier = market._poll_notifier
+        reads = []
+
+        async def request(**kwargs):
+            reads.append(1)
+            assert len(reads) <= 2
+            if len(reads) == 1:
+                await private_account_update(market, dict(uTime='1200', details=[changed]))
+                assert available_quote(market) == 80
+                assert market._wallet_frame_ms['USDT'] == 1200
+                assert market.balance_snapshot.venue_ms == 1100
+                return dict(code='0', data=[dict(uTime=str(response_ms), details=[dict(changed, availBal='75')])])
+            assert_quote_blocked(market)
+            return dict(code='0', data=[dict(uTime='1400', details=[dict(changed, availBal='74')])])
+
+        market._api_get = request
+        try:
+            await poll.read(market._update_balances)
+        finally:
+            market._active_poll_notifier = None
+        assert len(reads) == (1 if response_ms > 1200 else 2)
+        assert available_quote(market) == (75 if response_ms > 1200 else 74)
+        assert not market.balance_faults
