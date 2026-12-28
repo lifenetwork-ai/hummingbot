@@ -1981,3 +1981,64 @@ def test_403_transport_receipt_never_discards_ambiguous_order_data(owned, body, 
         assert attempt.state == 'possibly_sent'
         assert (receipt_kind(identity, 'PendingSell', attempt.receipt) == 'transport') is reviewable
         assert 'Forbidden' not in str(attempt.receipt)
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('outcome', ['disputed', 'settled', 'stopping'])
+def test_wallet_change_during_marker_reports_exact_gate_and_retires_only_unsent(native, monkeypatch, side, outcome):
+    from test.hummingbot.connector.test_okx_account_observations import cash, private_account_update, read_wallet
+
+    from hummingbot.connector.okx_account_observations import pending_wallet_rechecks
+    from hummingbot.core import engine_diagnostics
+
+    tracer = engine_diagnostics.EngineDiagnostics()
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', tracer)
+    owner, market = native.owner, native.market
+    commit = owner._record_send_attempt
+    identity = 'wallet-during-marker'
+    failures = EventLogger()
+    market.add_listener(MarketEvent.OrderFailure, failures)
+    stamp = int(time.time() * 1000) - 500
+    base = cash('LIFE', 500, stamp - 60000)
+    quote = cash('USDT', 10000, stamp - 60000)
+    changed = dict(quote, availBal='9998', availEq='9998', frozenBal='2')
+
+    async def change(*args):
+        await commit(*args)
+        await private_account_update(market, dict(uTime=str(stamp + 300), details=[changed]))
+        assert pending_wallet_rechecks(market, 'LIFE-USDT')
+        if outcome == 'settled':
+            with patch.object(market, '_api_request'), patch.object(market, '_api_get'):
+                await read_wallet(market, stamp + 400, base, changed)
+
+    def ready(connector, order):
+        if pending_wallet_rechecks(connector, order.trading_pair):
+            owner.mm_order_readiness_reason = 'entry_admission_changed'
+            owner.mm_entry_denial = 'executor_stopping' if outcome == 'stopping' else 'account_balance_unavailable'
+            return False
+        return True
+
+    async def exercise():
+        with patch.object(market, '_api_request'), patch.object(market, '_api_get'):
+            await read_wallet(market, stamp, base, quote)
+        with session_order_scope(native.session.id, native.session.generation):
+            await market._create_order(side, identity, 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10'))
+
+    monkeypatch.setattr(owner, '_record_send_attempt', change)
+    monkeypatch.setattr(owner, 'mm_order_ready_check', ready)
+    native.loop.run_until_complete(exercise())
+    submit, = [row for row in tracer.snapshot()['submission_recent'] if row['operation'] == 'order.submit']
+    if outcome == 'settled':
+        native.transport.call.assert_awaited_once()
+        assert submit['dispatch_state'] == 'dispatched' and 'blocked_gate' not in submit
+        return
+    native.transport.call.assert_not_awaited()
+    assert_unsent_terminal(native, identity)
+    failure, = failures.event_log
+    assert failure.error_type == ('MarketDataOrderWait' if outcome == 'disputed' else 'SessionSubmissionBlocked')
+    if outcome == 'disputed':
+        assert failure.error_message == 'account_balance_unavailable'
+    assert submit['dispatch_state'] == 'blocked' and submit['blocked_gate'] == 'dispatch'
+    assert submit['blocked_reason'] == ('executor_stopping' if outcome == 'stopping' else 'account_balance_unavailable')
+    assert submit['wallet_pending'] == 1
+    assert identity not in json.dumps(submit)

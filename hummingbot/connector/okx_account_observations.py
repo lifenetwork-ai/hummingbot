@@ -17,6 +17,7 @@ from hummingbot.connector.okx_scope import OKX_CONNECTORS
 
 OMITTED_BALANCE = (Decimal(0),) * 4
 WALLET_CLOCK_TOLERANCE_MS = 1000
+_MARK_SURPLUS_LIMIT = Decimal('1e-8')
 WALLET_RECHECK_WAIT_SECONDS = .3
 MAX_RETENTION_READ_AGE_NS = 1_000_000_000
 WALLET_RECHECK_WAIT_NS = int(WALLET_RECHECK_WAIT_SECONDS * 1e9)
@@ -34,6 +35,7 @@ class WalletReadMetrics:
     cash_preserving_marks: int = 0
     fixed_hold_marks: int = 0
     order_backed_marks: int = 0
+    cash_capped_marks: int = 0
     urgent_polls: int = 0
     open_peers_skipped: int = 0
     refresh_deferrals: int = 0
@@ -55,6 +57,7 @@ class WalletReadMetrics:
                     wallet_cash_preserving_marks_total=self.cash_preserving_marks,
                     wallet_fixed_hold_marks_total=self.fixed_hold_marks,
                     wallet_order_backed_marks_total=self.order_backed_marks,
+                    wallet_cash_capped_marks_total=self.cash_capped_marks,
                     wallet_urgent_polls_total=self.urgent_polls,
                     wallet_open_peers_skipped_total=self.open_peers_skipped,
                     wallet_refresh_deferrals_total=self.refresh_deferrals,
@@ -82,6 +85,7 @@ class _CurrencyGuard(NamedTuple):
 class _MarkPnlConflict(NamedTuple):
     gap_band: str
     upl_changed: bool
+    blocker: str
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -104,13 +108,27 @@ class _SpotMark:
         # infer a debit from their residual or credit any unrealized gains.
         signed_basis = signed['equity'] - self.unrealized
         current_basis = current['equity'] - upl
-        if signed_basis != current_basis:
-            # The band is diagnostic only. Even a sub-tick conflict requires a
-            # signed recheck. Never export either balance or the exact delta.
-            gap = abs(signed_basis - current_basis)
-            band = ('below_1e-8' if gap < Decimal('1e-8') else 'below_1e-4' if gap < Decimal('1e-4')
+        # Only discard a surplus over an exact, signed cash basis. There is
+        # no tolerance for a debit or for a change in either spending limit.
+        # The caller has already compared cashBal, availBal and availEq exactly.
+        surplus = current_basis - signed_basis
+        if surplus:
+            gap = abs(surplus)
+            band = ('below_1e-8' if gap < _MARK_SURPLUS_LIMIT else 'below_1e-4' if gap < Decimal('1e-4')
                     else 'below_cent' if gap < Decimal('.01') else 'cent_or_more')
-            return _MarkPnlConflict(band, upl != self.unrealized)
+            blocker = None
+            if surplus < 0:
+                blocker = 'lower_basis'
+            elif gap >= _MARK_SURPLUS_LIMIT:
+                blocker = 'gap_limit'
+            elif upl == self.unrealized:
+                blocker = 'unchanged_upl'
+            elif signed_basis != signed['cash_balance']:
+                blocker = 'signed_basis'
+            elif not 0 < signed['available_cash'] <= signed['available_equity']:
+                blocker = 'equity_limit'
+            if blocker:
+                return _MarkPnlConflict(band, upl != self.unrealized, blocker)
         if any(not 0 <= row['equity'] - row['available_equity'] <= locked for row in (signed, current)):
             return 'mark_equity_bounds'
         if self.book is None or connector.spot_wallet_book() != self.book:
@@ -123,6 +141,10 @@ class _SpotMark:
         # enough free cash to fund the whole book again, even with fees.
         if principal > frozen_floor or cost > min(locked, _free_cash(signed), _free_cash(current)):
             return 'mark_reservation_short'
+        if surplus:
+            if not 0 < principal <= margin:
+                return 'mark_reservation_short'
+            connector._wallet_read_metrics.cash_capped_marks += 1
         return None
 
 
@@ -934,7 +956,7 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                  wallet_signed_cash_split=signed_split, wallet_cash_gap_match=gap_match)
     if isinstance(mark_recheck_reason, _MarkPnlConflict):
         extra.update(wallet_mark_recheck_reason='mark_pnl_conflict', wallet_mark_gap_band=mark_recheck_reason.gap_band,
-                     wallet_mark_upl_changed=mark_recheck_reason.upl_changed)
+                     wallet_mark_upl_changed=mark_recheck_reason.upl_changed, wallet_mark_blocker=mark_recheck_reason.blocker)
     if reason == 'wallet_signed_dispute' and asset == 'USDT' and connector.name == 'okx':
         extra['wallet_overlap_retention'] = overlap is not None
         if review:

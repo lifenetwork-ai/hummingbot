@@ -958,7 +958,11 @@ class PositionExecutor(ExecutorBase):
             outflow_wait = (event.error_type in ("SpotOutflowBlocked", "SpotOutflowPending") and managed
                             and self.config.connector_name == 'okx' and self.config.side == TradeType.BUY
                             and self.config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER)
-            if (reprice and self._is_managed_maker_entry
+            # A proved empty entry can publish immediately. The controller
+            # rechecks the wallet and all other gates before proposing again.
+            wallet_wait = (event.error_type == 'MarketDataOrderWait' and event.error_message == 'account_balance_unavailable'
+                           and self.config.connector_name == 'okx' and self.status == RunnableStatus.RUNNING)
+            if ((reprice or wallet_wait) and self._is_managed_maker_entry
                     and self._close_order is None and self._take_profit_limit_order is None
                     and self._restored_pending_entry is None and not self._held_position_orders
                     and all(proved_zero_fill_rejection(tracked.order) for tracked in self._failed_orders)):

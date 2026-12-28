@@ -4226,3 +4226,78 @@ async def test_mark_conflict_reports_only_magnitude_band_and_keeps_the_signed_ga
         assert logged['wallet_mark_gap_band'] == band
         assert logged['wallet_mark_upl_changed'] == (upl != original['upl'])
         assert upl not in str(logged) and original['upl'] not in str(logged)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'cash_cap', 'above_cap', 'debit', 'equity_cap', 'changed_cap', 'unchanged_upl', 'larger_gap',
+    'signed_short', 'frozen_short', 'margin_short', 'fee_short', 'pending_cancel', 'lost_ack', 'reading_fill', 'shared',
+])
+async def test_spot_mark_surplus_cannot_fund_a_quote_or_mask_a_debit(case, caplog):
+    from test.hummingbot.connector.okx_lifecycle_replay import managed_spot_book, mark_rows
+
+    from hummingbot.core.data_type.in_flight_order import OrderState
+
+    original, changed = mark_rows(1000, 'hold_negative')
+    # USDT cash is the binding limit, with a small *positive* residual
+    # over cash in the private valuation. It must never be credited.
+    original['availEq'] = changed['availEq'] = '81' if case == 'above_cap' else '80'
+    changed['upl'] = '-10.000000000001'
+    if case == 'debit':
+        changed['upl'] = '-9.999999999999'
+    elif case == 'equity_cap':
+        original['availEq'] = changed['availEq'] = '79'
+    elif case == 'changed_cap':
+        changed['availBal'] = '79'
+    elif case == 'unchanged_upl':
+        changed.update(eq='88.500000000001', upl=original['upl'])
+    elif case == 'larger_gap':
+        changed['upl'] = '-10.00000001'
+    elif case == 'signed_short':
+        original['upl'] = '-11.499999999999'
+    elif case == 'frozen_short':
+        changed['frozenBal'] = '4'
+    elif case == 'margin_short':
+        original['ordFrozen'] = changed['ordFrozen'] = '4'
+    elif case == 'fee_short':
+        original['availBal'] = changed['availBal'] = '5.0499'
+        original['availEq'] = changed['availEq'] = '5.05'
+    with managed_spot_book() as (market, owner):
+        await read_wallet(market, 1100, original)
+        snapshot = market.balance_snapshot
+        if case == 'pending_cancel':
+            market.in_flight_orders['buy'].current_state = OrderState.PENDING_CANCEL
+        elif case == 'lost_ack':
+            owner.spot_outflow._recorded_creations.clear()
+        elif case == 'reading_fill':
+            market._reading_fill_checks = frozenset({(1, None)})
+        elif case == 'shared':
+            peer = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+            peer.account_uid, peer.trading_environment = market.account_uid, market.trading_environment
+            owner.connectors[peer.name] = peer
+        await private_account_update(market, dict(uTime='1200', details=[changed]))
+        assert market.balance_snapshot is snapshot
+        assert market.frozen_quote_observation is None
+        assert owner.spot_outflow.projection.reserved() == Decimal('5.05')
+        if case not in ('cash_cap', 'above_cap'):
+            assert 'USDT' in market.balance_faults
+            assert market._wallet_read_metrics.cash_capped_marks == 0
+            blocker = {'debit': 'lower_basis', 'signed_short': 'signed_basis', 'equity_cap': 'equity_limit',
+                       'larger_gap': 'gap_limit', 'unchanged_upl': 'unchanged_upl'}.get(case)
+            if blocker:
+                from hummingbot.logger.service_logging import ServiceFormatter
+
+                record = next(r for r in caplog.records if getattr(r, 'event', '') == 'okx_wallet_recheck')
+                logged = json.loads(ServiceFormatter('json', {}).format(record))
+                assert logged['wallet_mark_blocker'] == blocker
+                assert changed['upl'] not in str(logged)
+            assert_quote_blocked(market)
+            assert market._poll_notifier.is_set()
+            return
+        assert not market.balance_faults and not market._poll_notifier.is_set()
+        assert available_quote(market) == 80
+        assert market.get_balance('USDT') == Decimal('88.5')
+        assert not admission_balance(market, 'USDT').covers(1.2, 1)
+        assert market._wallet_read_metrics.cash_capped_marks == 1
+        await read_wallet(market, 1150, dict(original, availBal='75'))
+        assert_quote_blocked(market)

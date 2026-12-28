@@ -689,6 +689,17 @@ schedule while it fetches the signed balance. This requires a healthy
 private stream and no urgent order or fill check. A scheduled full sweep
 still runs. Wallet-only reads never postpone the next sweep.
 
+On a Spot-only wallet, `wallet_cash_capped_marks_total` counts a subset
+of `wallet_order_backed_marks_total`. The signed `eq - upl` must equal
+`cashBal`. With changed `upl`, the private value can exceed this basis by
+less than 0.00000001 USDT if positive available cash limits spending.
+Cash, both spending limits and order margin must be unchanged. The
+acknowledged order book and reservations including fees must still be
+verified. This retains the signed cash with its original expiry, gives no
+credit for the surplus and cannot confirm a fill. A lower basis of any
+size still requires a signed read. On `mark_pnl_conflict`, inspect
+`wallet_mark_blocker` alongside `wallet_mark_gap_band` for the failed check.
+
 With an open maker order or a queued create batch, a managed Spot-only
 controller can request one early signed refresh per snapshot. The initial
 threshold is 700 ms from the start of the last signed read. After four
@@ -932,6 +943,20 @@ dispatch. `dispatched` means the request reached the transport boundary.
 Only exchange evidence can confirm acceptance. If neither is established,
 the field is absent. Compare `blocked_resolution_ms` or `failure_resolution_ms`
 with `failure_publication_ms` to separate resolution from tracker publication.
+
+For a local refusal, `blocked_gate` distinguishes initial admission
+(`intent`), final authorization (`final`) and the recheck after the durable
+send marker (`dispatch`). Check `blocked_reason` first. A positive
+`wallet_pending` only counts outstanding currency checks. For example,
+`executor_stopping` can coincide with an unresolved balance. A Spot maker
+entry blocked by the wallet after the marker can return to the controller
+once its unsent rejection is durable and zero execution is proven. The
+controller must verify current balances and session authority for a fresh
+proposal. The marked identity is never resent.
+
+During the first second of `own_depth_recovering`, a newer Spot book
+wakes the controller with a 125 ms polling fallback. Two distinct newer
+books must still qualify. A notification alone cannot restore quoting.
 
 For OKX order submissions, `throttle_wait_ms` measures the wait for API
 capacity separately from final authorization. A local refusal at that gate

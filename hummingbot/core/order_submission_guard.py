@@ -70,7 +70,11 @@ def current_executor_scope():
 
 
 class SubmissionBlocked(RuntimeError):
-    pass
+    # Record the decision on this attempt. Owner readiness fields are shared
+    # and another order can overwrite them while rejection is being committed.
+    blocked_gate: str | None = None
+    blocked_reason: str | None = None
+    wallet_pending: int | None = None
 
 
 class CancelNotDispatched(SubmissionBlocked):

@@ -533,3 +533,39 @@ async def test_full_fill_starts_wallet_check_before_report_without_releasing_lev
                 state.order.last_fill_received_ns, scope=(state.order.trading_pair, side, 1001))
         else:
             connector.request_fill_confirmation.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('stop', [False, True])
+async def test_proven_unsent_entry_reproposes_only_after_wallet_and_session_are_ready(monkeypatch, side, stop):
+    from hummingbot.core import order_submission_guard
+    from hummingbot.core.event.events import MarketOrderFailureEvent
+
+    async with replay(monkeypatch, side) as state:
+        state.strategy.MANAGED_REPORT_COALESCE_SECONDS = 60
+        order = state.order
+        order.current_state = OrderState.FAILED
+        order.exchange_order_id = None
+        confirmed = asyncio.Event()
+        monkeypatch.setattr('hummingbot.connector.okx_account_observations.pending_wallet_rechecks',
+                            lambda market, pair: () if confirmed.is_set() else (confirmed,))
+        monkeypatch.setattr(order_submission_guard, 'proved_zero_fill_rejection', lambda item: item is order)
+        state.executor.process_order_failed_event(None, state.connector, MarketOrderFailureEvent(
+            1000, order.client_order_id, order.order_type, 'account_balance_unavailable', 'MarketDataOrderWait'))
+        await eventually(lambda: state.controller._wallet_confirmations == (confirmed,))
+        assert state.executor.is_closed and not state.creates
+        if stop:
+            state.controller.revoke_session()
+        confirmed.set()
+        if stop:
+            await eventually(lambda: not state.controller._wallet_confirmations)
+            assert not state.creates
+        else:
+            await asyncio.wait_for(state.created.wait(), 1)
+            action, = state.creates
+            assert action.executor_config.side == side
+            assert action.executor_config.id != state.executor.config.id
+        state.strategy.buy.assert_not_called()
+        state.strategy.sell.assert_not_called()
+        state.recorder.checkpoint_held_positions.assert_not_called()

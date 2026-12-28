@@ -29,7 +29,7 @@ from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTr
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.data_type.user_stream_tracker import UserStreamTracker
 from hummingbot.core.data_type.user_stream_tracker_data_source import UserStreamTrackerDataSource
-from hummingbot.core.engine_diagnostics import submission_timing, trace_runtime
+from hummingbot.core.engine_diagnostics import observe_submission_block, submission_timing, trace_runtime
 from hummingbot.core.network_iterator import NetworkStatus
 from hummingbot.core.utils.async_utils import safe_ensure_future, safe_gather
 from hummingbot.core.web_assistant.auth import AuthBase
@@ -503,12 +503,15 @@ class ExchangePyBase(ExchangeBase, ABC):
         except (Exception, asyncio.CancelledError) as ex:
             from hummingbot.connector.okx_order_status import OKXOrderRejection, OKXPriceLimitOrderRejection
             from hummingbot.core.order_submission_guard import (
+                MarketDataOrderWait,
                 QuoteRefreshRequired,
                 SessionSubmissionBlocked,
                 SubmissionBlocked,
                 confirmed_rejected_create,
                 resolve_order_failure,
             )
+            if isinstance(ex, SubmissionBlocked):
+                observe_submission_block(ex)
             cancelled = ex if isinstance(ex, asyncio.CancelledError) else None
             try:
                 with submission_timing('blocked_resolution_ms' if isinstance(ex, SubmissionBlocked) else 'failure_resolution_ms'):
@@ -530,6 +533,14 @@ class ExchangePyBase(ExchangeBase, ABC):
                            "error_type": type(ex).__name__},
                 )
                 return
+            elif (isinstance(ex, SessionSubmissionBlocked) and ex.blocked_gate == 'dispatch'
+                  and ex.blocked_reason == 'account_balance_unavailable' and ex.wallet_pending
+                  and self.name == 'okx' and order_type == OrderType.LIMIT_MAKER
+                  and confirmed_rejected_create(self, order)):
+                # Only the original create can retire this marked identity.
+                # Publish a controller wait outside the send loop, with no
+                # retry of the old price, payload or client order ID.
+                ex = MarketDataOrderWait(ex.blocked_reason)
             recorder = service_recorder_for(self)
             if (recorder is not None and order.order_type == OrderType.LIMIT_MAKER
                     and isinstance(ex, OKXPriceLimitOrderRejection)):

@@ -1882,3 +1882,42 @@ within a single owner for `wallet_order_backed_marks_total` (included in
 `wallet_fault_ms_total`. Group outstanding rechecks by
 `wallet_mark_recheck_reason` and compare two-sided coverage over matched
 windows before claiming a live improvement.
+
+## Spot submission and wallet replay on 00612-c9h
+
+From 08:04:11 to 08:24:10 UTC on 2026-12-28, Demo recorded 477 submissions.
+Of 465 that reached dispatch, 65 waited for the wallet. Median submission
+time was 339 ms with a wallet wait and 222 ms without one. Of 12 local
+blocks, seven followed a send marker. Five coincided with an availability
+change. Timing alone cannot establish the final reason for those blocks.
+Compare `blocked_gate`, `blocked_reason` and `wallet_pending` on a new revision.
+
+The table compares local medians over nine runs per case against
+`d9207bc03`. The first four cases start at a proved unsent rejection and
+end at a fresh controller proposal. The local replay uses the default
+50 ms report coalescing interval and a simulated signed balance event.
+The last case starts at an inconsistent own-depth observation, with
+fresh public books after 40 ms and every 100 ms thereafter.
+
+| Local interval | Baseline | With change |
+| --- | ---: | ---: |
+| BUY, wallet confirmed at 10 ms | 52.6 ms | 11.8 ms |
+| SELL, wallet confirmed at 10 ms | 52.6 ms | 11.5 ms |
+| BUY, wallet confirmed at 100 ms | 104.2 ms | 102.8 ms |
+| SELL, wallet confirmed at 100 ms | 102.2 ms | 104.0 ms |
+| Two new book samples qualify | 252.4 ms | 140.5 ms |
+
+Run `python -m test.hummingbot.connector.okx_lifecycle_replay --spot-marks "$export"`
+to reproduce the recheck decisions. The 99 small PnL conflicts supply
+only the timing, changed fields and residual band. Each independent replay
+uses synthetic amounts. With a positive residual of 0.000000000001 USDT,
+cash limiting spending and every reservation verified, rechecks fell from
+99 to zero. Five controls still required all 495 rechecks across a debit,
+equity limiting spending, changed margin, pending cancellation and changed
+availability. Driving each requested poll separately against a mock balance
+endpoint gave the same counts. Live polls can coalesce.
+
+These measurements exclude venue ACKs. They cannot predict live savings
+from the 99 historical conflicts. Compare per-owner changes in
+`wallet_cash_capped_marks_total`, `wallet_fault_reads_total` and
+`wallet_fault_ms_total` alongside fill-to-OPEN and two-sided coverage.

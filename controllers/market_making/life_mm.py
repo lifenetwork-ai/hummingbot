@@ -1069,6 +1069,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         guard = self._quote_guard
         if guard.recovering_own_depth and time.monotonic() < self._own_depth_recheck_until:
             delay = min(delay, self.OWN_DEPTH_RECHECK_INTERVAL)
+            if self.config.connector_name == 'okx':
+                try:
+                    book = self.market_data_provider.get_order_book('okx', self.config.trading_pair)
+                except (KeyError, ValueError):
+                    book = None
+                wake = getattr(type(book), 'wake_on_depth_after', None)
+                if wake is not None:
+                    # A wakeup earns no sample. Re-read the book, own orders and
+                    # reference together on the next controller turn.
+                    with wake(book, guard.own_depth_recovery_after, self._executor_progress):
+                        return await self._wait_for_quote_progress(delay)
         elif self._bootstrap is None and guard.blocked and guard.good_since is not None:
             remaining = guard.good_since + float(guard.config.recovery_delay_seconds) - time.monotonic()
             if remaining <= 0 and guard.valid_samples >= 2:
@@ -1076,6 +1087,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 return
             if remaining > 0:
                 delay = min(delay, remaining)
+        await self._wait_for_quote_progress(delay)
+
+    async def _wait_for_quote_progress(self, delay):
         if self._wallet_confirmations:
             if self._quote_retention_deadline_ns is not None:
                 delay = min(delay, max(0, (self._quote_retention_deadline_ns - time.monotonic_ns()) / 1e9))

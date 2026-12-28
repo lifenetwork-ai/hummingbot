@@ -67,8 +67,14 @@ async def native_publication(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('proof', ['unsent', 'venue_rejected', 'unproven', 'pending_intent', 'sent_intent', 'partial_fill'])
-async def test_managed_reprice_without_exposure_publishes_on_next_loop_turn(native_publication, monkeypatch, proof):
+@pytest.mark.parametrize('reason,kind', [('spread_policy_quote_rejected', 'QuoteRefreshRequired'),
+                                         ('account_balance_unavailable', 'MarketDataOrderWait'),
+                                         ('guard_recovering', 'MarketDataOrderWait')])
+async def test_managed_reprice_without_exposure_publishes_on_next_loop_turn(native_publication, monkeypatch, proof, reason, kind):
     strategy, orchestrator, executor, order, recorder, controller = native_publication(TradeType.SELL, entry=True)
+    if kind == 'MarketDataOrderWait':
+        executor.config = executor.config.model_copy(update={'connector_name': 'okx'})
+        strategy.connectors['okx'] = strategy.connectors['okx_perpetual']
     order.current_state = OrderState.FAILED
     order.exchange_order_id = None
     if proof == 'partial_fill':
@@ -87,10 +93,10 @@ async def test_managed_reprice_without_exposure_publishes_on_next_loop_turn(nati
     with session_order_scope('obsolete-order-scope', 1, executor=executor):
         strategy._queue_managed_executor_report(executor)
         executor.process_order_failed_event(None, None, MarketOrderFailureEvent(
-            100, order.client_order_id, OrderType.LIMIT_MAKER, 'spread_policy_quote_rejected', 'QuoteRefreshRequired'))
+            100, order.client_order_id, OrderType.LIMIT_MAKER, reason, kind))
     assert not controller.executors_update_event.is_set()
     await asyncio.sleep(0)
-    if proof in ('unsent', 'venue_rejected'):
+    if proof in ('unsent', 'venue_rejected') and reason != 'guard_recovering':
         assert controller.executors_update_event.is_set()
         assert executor.is_closed and executor.close_type == CloseType.EARLY_STOP
         assert controller.executors_info[0].is_done and not orchestrator.positions_held['maker']

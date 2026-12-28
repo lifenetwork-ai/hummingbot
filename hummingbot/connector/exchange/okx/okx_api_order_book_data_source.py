@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from hummingbot.connector.exchange.okx import okx_constants as CONSTANTS, okx_web_utils as web_utils
@@ -19,15 +20,40 @@ if TYPE_CHECKING:
 class OkxSpotOrderBook(OrderBook):
     snapshot_timestamp: Optional[float] = None
     last_applied_timestamp: Optional[float] = None
+    _depth_waiters: Optional[dict[asyncio.Event, float]] = None
+
+    @contextmanager
+    def wake_on_depth_after(self, stamp: float, progress: asyncio.Event):
+        """Coalesce public updates while a controller is waiting for a newer book."""
+        if self.last_applied_timestamp is not None and self.last_applied_timestamp > stamp:
+            # The update arrived between the observation and the wait.
+            progress.set()
+            yield
+            return
+        if self._depth_waiters is None:
+            self._depth_waiters = {}
+        self._depth_waiters[progress] = stamp
+        try:
+            yield
+        finally:
+            del self._depth_waiters[progress]
+
+    def _publish_timestamp(self, stamp):
+        self.last_applied_timestamp = stamp
+        if self._depth_waiters:
+            for progress, after in self._depth_waiters.items():
+                if stamp > after:
+                    progress.set()
 
     def apply_diff_message(self, diff: OrderBookMessage):
         self.apply_diffs(diff.bids, diff.asks, diff.update_id)
         # Keep the native millisecond clock separate from the legacy seconds UID.
-        self.last_applied_timestamp = diff.timestamp
+        self._publish_timestamp(diff.timestamp)
 
     def restore_from_snapshot_and_diffs(self, snapshot: OrderBookMessage, diffs: List[OrderBookMessage]):
         self.apply_snapshot(snapshot.bids, snapshot.asks, snapshot.update_id)
-        self.last_applied_timestamp = self.snapshot_timestamp = snapshot.timestamp
+        self.snapshot_timestamp = snapshot.timestamp
+        self._publish_timestamp(snapshot.timestamp)
         for diff in diffs:
             if diff.timestamp > snapshot.timestamp:
                 self.apply_diff_message(diff)

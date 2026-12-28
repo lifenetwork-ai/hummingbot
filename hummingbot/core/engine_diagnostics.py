@@ -150,6 +150,39 @@ def _finish(tracer, token, error):
         pass
 
 
+def observe_submission_block(error):
+    """Attach only the terminal decision to the submission, never transient wait attempts."""
+    tracer = _ACTIVE
+    if tracer is None:
+        return
+    try:
+        from hummingbot.core.mm_quote_activity import REASONS
+        from hummingbot.core.mm_readiness import MM_READINESS_REASONS
+        from hummingbot.core.order_submission_guard import SubmissionBlocked, submission_block_log_context
+
+        reason = error.blocked_reason
+        if not (isinstance(reason, str) and (
+                reason in REASONS or reason.removeprefix('session_') in MM_READINESS_REASONS or reason in {
+                    'entry_admission_changed', 'entry_unavailable', 'entry_scope_mismatch', 'entry_evidence_invalid',
+                    'executor_stopping', 'executor_scope_changed', 'executor_id_invalid', 'controller_error',
+                    'insufficient_collateral', 'position_checkpoint_pending', 'position_checkpoint_waiting'})):
+            cause = error.__cause__ if error.blocked_gate == 'dispatch' and isinstance(error.__cause__, SubmissionBlocked) else error
+            context = submission_block_log_context(type(cause).__name__, str(cause))
+            reason = context[1] if context else 'submission_blocked'
+        with tracer.lock:
+            row = tracer.active.get(_PARENT.get())
+            if row is None or row['operation'] != 'order.submit' or 'ready_to_dispatch_ms' in row:
+                return
+            gate = error.blocked_gate
+            if gate not in ('intent', 'final', 'dispatch'):
+                gate = 'final' if 'placement_ms' in row else 'intent'
+            row.update(blocked_gate=gate, blocked_reason=reason)
+            if type(error.wallet_pending) is int and 0 <= error.wallet_pending <= 2:
+                row['wallet_pending'] = error.wallet_pending
+    except Exception:
+        pass  # Observability must never interfere with durable rejection.
+
+
 @contextmanager
 def submission_timing(field, *, finish_on_exit=True):
     """Accumulate a fixed phase on its existing span without adding ring entries."""

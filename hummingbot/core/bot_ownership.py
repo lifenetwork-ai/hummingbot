@@ -2444,13 +2444,13 @@ class BotOwnership:
                 finally:
                     if local_maker:
                         del order._send_marker_task
-            if request.data != payload:
-                raise SessionSubmissionBlocked("Order payload changed while committing the send marker.")
-            if cleanup is None and (self.spot_outflow is not outflow or self.listing_bootstrap is not bootstrap):
-                raise SessionSubmissionBlocked("Order admission policy changed while committing the send marker.")
-            if request.headers != headers:
-                raise SessionSubmissionBlocked("Order headers changed while committing the send marker.")
             try:
+                if request.data != payload:
+                    raise SessionSubmissionBlocked("Order payload changed while committing the send marker.")
+                if cleanup is None and (self.spot_outflow is not outflow or self.listing_bootstrap is not bootstrap):
+                    raise SessionSubmissionBlocked("Order admission policy changed while committing the send marker.")
+                if request.headers != headers:
+                    raise SessionSubmissionBlocked("Order headers changed while committing the send marker.")
                 # Keep one database time base across all dispatch checks, including
                 # account observations refreshed while the marker was committing.
                 now = float(row['database_now']) + (time.monotonic() - observed_at)
@@ -2460,7 +2460,11 @@ class BotOwnership:
                                   data=data, dispatch_context=context, expected_identity=identity)
             except SubmissionBlocked as exc:
                 # Wait/refresh signals are only safe before the marker. Never retry a marked identity.
-                raise SessionSubmissionBlocked(str(exc)) from exc
+                blocked = SessionSubmissionBlocked(str(exc))
+                blocked.blocked_gate = 'dispatch'
+                blocked.blocked_reason = exc.blocked_reason
+                blocked.wallet_pending = exc.wallet_pending
+                raise blocked from exc
         except _SharedReadExpired:
             if (request.data != payload or request.headers != headers or active_guard() is not self
                     or self._order_recorder() is not recorder or self.intent_scopes.get(client_id) != scope
@@ -2536,19 +2540,24 @@ class BotOwnership:
                 raise PositionCheckpointOrderWait(reason)
             detail = ' reason=' + reason if isinstance(reason, str) and re.fullmatch(r'[a-z0-9_]{1,80}', reason) else ''
             message = "MM markets/data/exposure are not jointly ready." + detail
+            pending_count = None
             if gate and pending_maker and reason in ('entry_admission_changed', 'account_balance_unavailable'):
                 # A concurrent wallet dispute is evidence, not necessarily the cause.
                 pending = pending_wallet_rechecks(connector, order.trading_pair)
-                message += f' gate={gate} wallet_pending={len(pending)}'
+                pending_count = len(pending)
+                message += f' gate={gate} wallet_pending={pending_count}'
             denial = self.mm_entry_denial
             if reason == 'entry_admission_changed' and isinstance(denial, str) and re.fullmatch(r'[a-z0-9_]{1,80}', denial):
                 message += f' entry_denial={denial}'
-            if unsent_maker and isinstance(reason, str) and reason in MARKET_DATA_WAITS:
-                raise MarketDataOrderWait(message)
-            if unsent_maker and reason in ('entry_admission_changed', 'account_balance_unavailable'):
+            entry_wait = reason in ('entry_admission_changed', 'account_balance_unavailable')
+            wait = unsent_maker and (entry_wait or isinstance(reason, str) and reason in MARKET_DATA_WAITS)
+            error = MarketDataOrderWait(message) if wait else MarketReadinessBlocked(message)
+            error.blocked_gate = gate
+            error.blocked_reason = denial if reason == 'entry_admission_changed' and denial else reason
+            error.wallet_pending = pending_count
+            if unsent_maker and entry_wait:
                 # Only a concrete outstanding proof can wake this unsent
                 # identity. A stale denial string alone cannot grant a retry.
-                error = MarketDataOrderWait(message)
                 if denial in (None, 'account_balance_unavailable'):
                     error.wallet_rechecks = self._quote_wallet_rechecks(connector, order)
                 elif (reason == 'entry_admission_changed' and denial == 'entry_fill_pending'
@@ -2556,8 +2565,7 @@ class BotOwnership:
                     from hummingbot.core.entry_fill_guard import entry_fill_recheck
 
                     error.fill_recheck = entry_fill_recheck(connector, connector.name, order.trading_pair, order.trade_type)
-                raise error
-            raise MarketReadinessBlocked(message)
+            raise error
         if pending_maker and price_recently_rejected(connector, order.trading_pair, order.trade_type, order.price):
             # A sibling may have received a rejection while this quote waited
             # between preparation and the post-throttle native send gate.

@@ -155,3 +155,19 @@ async def test_spot_mark_replay_uses_logged_read_age_but_synthetic_amounts(tmp_p
     path.write_text(json.dumps([dict(jsonPayload=dict(row, wallet_read_age_ms=age, ordFrozen='bogus'))
                                 for age in (120, 1000, None, -1)]))
     assert await replay_spot_marks(path) == dict(cases=2, stable=1, changed_margin=2, canceling=2)
+
+
+@pytest.mark.asyncio
+async def test_spot_mark_replay_never_infers_the_residual_or_cash_cap_from_the_log(tmp_path):
+    from test.hummingbot.connector.okx_lifecycle_replay import replay_spot_marks
+
+    row = dict(event='okx_wallet_recheck', reason_code='wallet_signed_conflict', asset='USDT',
+               currency_ms=1000, account_ms=1100, wallet_frame_ms=1200, wallet_row_ms=1000,
+               wallet_changed_fields='equity,frozen', wallet_mark_recheck_reason='mark_pnl_conflict',
+               wallet_mark_gap_band='below_1e-8', wallet_mark_upl_changed=True, wallet_read_age_ms=120)
+    path = tmp_path / 'conflicts.json'
+    path.write_text(json.dumps([dict(jsonPayload=item) for item in (
+        row, dict(row, wallet_read_age_ms=1000), dict(row, wallet_mark_gap_band='below_cent'),
+        dict(row, wallet_mark_upl_changed=False))]))
+    assert await replay_spot_marks(path) == dict(
+        pnl_cases=2, pnl_cash_cap=1, pnl_equity_cap=2, pnl_debit=2, pnl_changed_margin=2, pnl_canceling=2, pnl_availability_change=2)

@@ -1081,3 +1081,31 @@ def test_delayed_terminal_callback_preserves_newer_fill_on_same_level():
     tracer.record_quote_marker('quote.buy_fill', 'new', lane='level')
     assert tracer.record_quote_marker('quote.buy_fill', 'old', lane='level') is None
     assert tracer.record_quote_marker('quote.buy_send', 'replacement', lane='level')['replaces'] == 'new'
+
+
+@pytest.mark.parametrize('gate,denial,expected', [
+    ('intent', 'insufficient_quote_balance', 'insufficient_quote_balance'),
+    ('final', 'session_stale_reference', 'session_stale_reference'),
+    ('final', 'private-data', 'market_not_ready'),
+    ('dispatch', None, 'spot_outflow_reconciling'),
+])
+def test_blocked_submission_records_only_known_reasons_and_preserves_dispatch_cause(monkeypatch, gate, denial, expected):
+    tracer = EngineDiagnostics()
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    error = gates.MarketDataOrderWait('private-message')
+    if gate == 'dispatch':
+        error = gates.SessionSubmissionBlocked('private-message')
+        error.blocked_gate = 'dispatch'
+        error.__cause__ = gates.SpotOutflowPending('spot_outflow_reconciling')
+    error.blocked_reason = denial
+    error.wallet_pending = 1234
+    with tracer.span('order.submit', order='private-order'):
+        if gate != 'intent':
+            with tracer.span('order.place', order='private-order'):
+                pass
+        diagnostic.observe_submission_block(error)
+        with diagnostic.submission_timing('blocked_resolution_ms'):
+            pass
+    row, = [item for item in tracer.snapshot()['submission_recent'] if item['operation'] == 'order.submit']
+    assert (row['blocked_gate'], row['blocked_reason']) == (gate, expected)
+    assert 'wallet_pending' not in row and 'private' not in json.dumps(row)

@@ -120,26 +120,39 @@ async def replay_spot_marks(path):
         payload = entry.get('jsonPayload', {})
         case = wallet_case(payload)
         reason = payload.get('wallet_mark_recheck_reason')
-        if not case or case[0] != 'USDT' or case[-1] != ['equity', 'frozen'] or reason not in ('hold_changed', 'hold_negative'):
+        if not case or case[0] != 'USDT' or case[-1] != ['equity', 'frozen']:
+            continue
+        pnl = (reason == 'mark_pnl_conflict' and payload.get('wallet_mark_gap_band') == 'below_1e-8'
+               and payload.get('wallet_mark_upl_changed') is True)
+        if not pnl and reason not in ('hold_changed', 'hold_negative'):
             continue
         age = payload.get('wallet_read_age_ms')
         if type(age) is not int or age < 0:
             continue
         _, stamp, read, frame, change, _ = case
-        for scenario in ('stable', 'changed_margin', 'canceling'):
+        scenarios = (('cash_cap', 'equity_cap', 'debit', 'changed_margin', 'canceling', 'availability_change')
+                     if pnl else ('stable', 'changed_margin', 'canceling'))
+        for scenario in scenarios:
             original, changed = mark_rows(stamp, reason)
+            if pnl:
+                # Historical timing and field names cannot establish sign or spending limits.
+                if scenario != 'equity_cap':
+                    original['availEq'] = changed['availEq'] = '80'
+                changed['upl'] = '-9.999999999999' if scenario == 'debit' else '-10.000000000001'
             with managed_spot_book() as (market, _owner):
                 await signed(market, read, original)
                 if scenario == 'changed_margin':
                     changed['ordFrozen'] = '6'
                 elif scenario == 'canceling':
                     market.in_flight_orders['buy'].current_state = OrderState.PENDING_CANCEL
+                elif scenario == 'availability_change':
+                    changed['availBal'] = '78'
                 received_ns = market.balance_snapshot.read_started_ns + age * 1_000_000
                 with patch('hummingbot.connector.okx_account_observations.monotonic_ns', return_value=received_ns):
                     apply_private_account_update(market, dict(uTime=str(frame), details=[dict(changed, uTime=str(change))]))
-                counts[scenario] += int(bool(market.balance_faults))
-                assert market.balance_faults or scenario == 'stable'
-        counts['cases'] += 1
+                counts['pnl_' + scenario if pnl else scenario] += int(bool(market.balance_faults))
+                assert market.balance_faults or scenario in ('stable', 'cash_cap')
+        counts['pnl_cases' if pnl else 'cases'] += 1
     if not counts:
         raise ValueError('No supported Spot mark conflicts in Cloud Logging export')
     return dict(counts)

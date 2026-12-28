@@ -789,3 +789,53 @@ def test_anchor_does_not_hide_failure_reading_either_side_even_if_other_side_emp
     monkeypatch.setattr(ListingBookReadProbe, 'snapshot', property(snapshot))
     with pytest.raises(OSError, match='synthetic unreadable book'):
         item._fresh_price('okx', 'LIFE-USDT', Decimal('.1'))
+
+
+@pytest.mark.asyncio
+async def test_spot_own_depth_wakes_on_new_books_without_granting_a_sample():
+    from test.hummingbot.strategy_v2.controllers.test_quote_guard import order, ready_guard
+
+    from hummingbot.connector.exchange.okx.okx_api_order_book_data_source import OkxSpotOrderBook
+    from hummingbot.core.data_type.order_book_message import OrderBookMessage, OrderBookMessageType
+    from hummingbot.strategy_v2.utils.quote_guard import observe_market
+
+    controller, _ = make_controller(configuration(runtime_config_managed=True, mm_session_id='session', mm_generation=1))
+    book = OkxSpotOrderBook()
+    connector = SimpleNamespace(name='okx', in_flight_orders={'own': order(price='100')})
+
+    def evaluate():
+        observed = observe_market(connector, book, 'LIFE-USDT', now=book.last_applied_timestamp,
+                                  max_age_seconds=1, max_levels=5, max_orders=20)
+        return controller._evaluate_guard(observed, Decimal('100'), True)
+
+    controller.market_data_provider.get_order_book.side_effect = lambda *_: book
+    controller._quote_guard = guard = ready_guard()
+    controller.update_interval = controller.OWN_DEPTH_RECHECK_INTERVAL = 60
+    controller.OWN_DEPTH_RECHECK_WINDOW = 60
+    levels = dict(trading_pair='LIFE-USDT', update_id=1003, bids=[(99, 20)], asks=[(101, 20)])
+    book.restore_from_snapshot_and_diffs(OrderBookMessage(OrderBookMessageType.SNAPSHOT, levels, 1003.1), [])
+    assert not evaluate()['ready']
+    connector.in_flight_orders.clear()
+    assert guard.recovering_own_depth
+    controller._executor_progress.clear()
+    waiting = asyncio.create_task(controller._wait_for_control_tick())
+    await asyncio.sleep(0)
+    book.apply_diff_message(OrderBookMessage(OrderBookMessageType.DIFF, levels, 1003.1))
+    assert not controller._executor_progress.is_set()
+    book.apply_diff_message(OrderBookMessage(OrderBookMessageType.DIFF, levels, 1003.2))
+    await asyncio.wait_for(waiting, 1)
+    assert guard.blocked and guard.valid_samples == 0
+    controller._executor_progress.clear()
+    assert not evaluate()['ready']
+    # A canceled controller must not be retained by the next public update.
+    waiting = asyncio.create_task(controller._wait_for_control_tick())
+    await asyncio.sleep(0)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    book.restore_from_snapshot_and_diffs(OrderBookMessage(OrderBookMessageType.SNAPSHOT, levels, 1003.3), [])
+    assert not controller._executor_progress.is_set()
+    # Book advanced between evaluation and wait. Do not miss that wakeup.
+    await asyncio.wait_for(controller._wait_for_control_tick(), 1)
+    assert guard.blocked and guard.valid_samples == 1
+    assert evaluate()['ready']
