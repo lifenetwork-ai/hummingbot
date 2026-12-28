@@ -92,27 +92,49 @@ def _attempt(row):
     return row['proposal_executor'], row['order'], row['lane'], row.get('sent_at_ns')
 
 
-def ladder_step(logs, orders):
+def ladder_step(logs, orders, *, order_sessions=None):
     """Only compare a complete set of working Spot orders on one clock."""
     if not orders or len({r['instId'] for r in orders}) != 1 or any(r['tdMode'] != 'cash' for r in orders):
         return None
     expected = {hashlib.sha256(r['clOrdId'].encode()).hexdigest()[:16]: r['side'] for r in orders}
     if len(expected) != len(orders) or set(expected.values()) != {'buy', 'sell'}:
         return None
+    # A paced ladder can span several proposal bursts. The session attached
+    # when a batch is flushed may already be the next one. Only durable
+    # attempt scopes for the exact venue IDs can join separate bursts.
+    if order_sessions is not None:
+        session = order_sessions.get(orders[0]['clOrdId'])
+        if (not isinstance(session, list) or len(session) != 2 or not isinstance(session[0], str) or not session[0]
+                or type(session[1]) is not int or session[1] < 0):
+            return None
+        for order in orders:
+            bound = order_sessions.get(order['clOrdId'])
+            if bound != session or type(bound[1]) is not int:
+                return None
     matched = {}
+    members = defaultdict(set)
     for scope, body in _events(logs):
         for row in body.get('completed', ()):
             order = row.get('order')
-            if order not in expected or row['operation'] not in ('quote.buy_open', 'quote.sell_open'):
+            if row['operation'] not in ('quote.buy_open', 'quote.sell_open'):
+                continue
+            burst = _engine(scope), row.get('burst_at_ns')
+            members[burst].add(order)
+            if order not in expected:
                 continue
             if (row['side'] != expected[order] or row['operation'] != f"quote.{row['side']}_open"
                     or not row.get('lane') or not row.get('proposal_at_ns') or not row.get('headers_sent_at_ns')
                     or not row.get('durable_open_at_ns')
                     or not row['proposal_at_ns'] <= row['headers_sent_at_ns'] <= row['durable_open_at_ns']
-                    or not row.get('burst_at_ns') or row.get('burst_size') != len(orders)
-                    or matched.setdefault(order, (_burst(scope, row), row)) != (_burst(scope, row), row)):
+                    or not row.get('burst_at_ns') or row['burst_at_ns'] > row['headers_sent_at_ns']
+                    or type(row.get('burst_size')) is not int or row['burst_size'] <= 0
+                    or matched.setdefault(order, (burst, row)) != (burst, row)):
                 return None
-    if (matched.keys() != expected.keys() or len({scope for scope, _ in matched.values()}) != 1
+    bursts = Counter(burst for burst, _ in matched.values())
+    if (matched.keys() != expected.keys() or len({engine for engine, _ in bursts}) != 1
+            or (len(bursts) > 1 and order_sessions is None)
+            or any(bursts[burst] != row['burst_size'] or len(members[burst]) != row['burst_size']
+                   for burst, row in matched.values())
             or len({row['lane'] for _, row in matched.values()}) != len(orders)):
         return None
     rows = [row for _, row in matched.values()]

@@ -45,6 +45,7 @@ def measure(harness, pause):
     bot, port = harness.start('ladder', cpus=2)
     gaps = harness.metrics['handoff_ms'] = {}
     steps = {}
+    expected_sessions = {}
     owner = poll(lambda: harness.state().get('owner_uuid'), description='ladder owner established')
 
     def working(count):
@@ -65,6 +66,8 @@ def measure(harness, pause):
         previous = {r['clOrdId'] for r in rows}
         state = harness.state()
         assert state['owner_uuid'] == owner and not state['recovery_state'].get('halt')
+        session = state['mm_session']
+        expected_sessions.update({identity: [session['id'], session['generation']] for identity in previous})
         if pause:
             time.sleep(pause)
 
@@ -73,8 +76,17 @@ def measure(harness, pause):
         harness.control(fill=dict(clOrdId=quote['clOrdId'], amount=quote['sz'], fee='0.001'), duplicate=True)
     poll(lambda: harness.sql('SELECT count(*) FROM trade_fills') == '2', description='two unique Spot fills')
     poll(lambda: working(10), description='full ladder after both fills')
+    # One read outside the timed switches and replacements. Compare the
+    # original order scopes even when a later session flushed the logs.
+    order_sessions = json.loads(harness.sql(
+        "SELECT json_object_agg(order_id, context->'session') FROM submission_attempts"))
+    assert all(order_sessions.get(key) == scope for key, scope in expected_sessions.items()), (
+        'Ladder order missing its original session or generation')
 
     observed = []
+
+    def ladder_timings(entries):
+        return {n: ladder_step(entries, orders, order_sessions=order_sessions) for n, orders in steps.items()}
 
     def trace():
         logs = docker('logs', bot)
@@ -85,7 +97,7 @@ def measure(harness, pause):
         observed[:] = [entry['message'] for entry in stream]
         summary = summarize(stream, **venue_items(harness.ledger()))
         harness.metrics['spot_quote_timing'] = summary
-        timing = {n: ladder_step(stream, orders) for n, orders in steps.items()}
+        timing = ladder_timings(stream)
         harness.metrics['ladder_ms'] = timing
         return (all(timing.values()) and not summary.get('dropped') and not summary.get('incomplete_bursts')
                 and summary.get('submission_batches') and not summary.get('missing_sequences') and not summary.get('invalid_batches')
@@ -111,7 +123,7 @@ def measure(harness, pause):
         exported = exported[:len(observed)]
         assert [entry['message'] for entry in exported] == observed
         assert summarize(exported, **venue_items(harness.ledger())) == harness.metrics['spot_quote_timing']
-        assert {n: ladder_step(exported, orders) for n, orders in steps.items()} == harness.metrics['ladder_ms']
+        assert ladder_timings(exported) == harness.metrics['ladder_ms']
         harness.metrics['admin_submission_batches'] = len(exported)
     harness.mm_command(port, 'stop')
     ledger = harness.ledger()

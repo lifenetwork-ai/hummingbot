@@ -223,3 +223,27 @@ def test_same_timestamp_sequence_chunks_deduplicate_after_reordering():
     report = summarize([chunks[1], replay, chunks[0], dict(chunks[0], revision='next')])
     assert report['missing_sequences'] == 0
     assert report['dropped'] == 3
+
+
+def test_paced_ladder_requires_complete_bursts_and_durable_session_for_each_order():
+    from test.e2e.offline.quote_timing import ladder_step
+
+    orders = [dict(clOrdId=str(i), instId='BTC-USDT', tdMode='cash', side=('buy', 'sell')[i % 2]) for i in range(6)]
+    sessions = {row['clOrdId']: ['session', 1] for row in orders}
+    rows = [opened(str(i), lane=f'level-{i}', side=row['side'], operation=f"quote.{row['side']}_open",
+                   burst_size=4 if i < 4 else 2, burst_at_ns=1 if i < 4 else 30_000_000,
+                   proposal_at_ns=5_000_000 if i < 4 else 30_000_000,
+                   headers_sent_at_ns=10_000_000 if i < 4 else 40_000_000,
+                   durable_open_at_ns=20_000_000 if i < 4 else 55_000_000)
+            for i, row in enumerate(orders)]
+    first, second = event(*rows[:4]), dict(event(*rows[4:]), session_id='flushed-later')
+    logs = [second, first, second]
+    assert ladder_step(logs, orders) is None
+    assert ladder_step(logs, orders, order_sessions=sessions) == dict(buy=5., sell=5., full_dispatch=35., full_open=50.)
+    for wrong in (None, ['', 1], ['session', True], ['session', 2], ['other', 1]):
+        assert ladder_step(logs, orders, order_sessions={**sessions, '5': wrong}) is None
+    assert ladder_step([first, event(*rows[4:], process=7)], orders, order_sessions=sessions) is None
+    for extra in (dict(rows[-1], burst_size=3), dict(rows[-1], lane='level-0'), dict(rows[-1], burst_at_ns=1)):
+        assert ladder_step([first, event(rows[4], extra)], orders, order_sessions=sessions) is None
+    assert ladder_step([first, event(rows[4])], orders, order_sessions=sessions) is None
+    assert ladder_step([*logs, event(opened('outside', burst_size=4))], orders, order_sessions=sessions) is None
