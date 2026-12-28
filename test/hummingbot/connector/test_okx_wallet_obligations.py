@@ -79,3 +79,58 @@ async def test_zero_requires_complete_current_evidence(change):
             guard.projection.reservations['orphan'] = object()
         proof = market.spot_wallet_obligations(anchor)
         assert proof.state.name == 'UNKNOWN' and proof.cost is None and proof.principal is None
+
+
+@pytest.mark.asyncio
+async def test_wallet_comparison_cannot_clear_a_hold_or_extend_freshness(monkeypatch):
+    from hummingbot.core.spot_wallet_policy import WalletAction
+    from hummingbot.logger.service_logging import ServiceFormatter
+    from hummingbot.strategy_v2.utils.mm_admission import entry_funds
+
+    with managed_spot_book() as (market, owner):
+        original, frame = wallet_valuation_rows('availability')
+        await signed(market, 1100, original, cash('BTC', 1000))
+        apply_private_account_update(market, dict(uTime='1200', details=[frame]))
+        evidence = market.wallet_evidence
+        snapshot = evidence.snapshot
+        saved = owner.spot_outflow.projection.reserved()
+        market._api_get = AsyncMock(side_effect=AssertionError('shadow I/O'))
+        shadow = evidence.comparison
+        assert not shadow.differences
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            entry_funds(market, 'BTC-USDT', spot=True)
+        assert shadow.compared == 2 and not shadow.differences
+        from hummingbot.core import spot_wallet_policy
+
+        candidate = spot_wallet_policy.decide_wallet
+
+        def unsafe(*args, **kwargs):
+            from dataclasses import replace
+            return replace(candidate(*args, **kwargs), blocker=None)
+
+        monkeypatch.setattr(spot_wallet_policy, 'decide_wallet', unsafe)
+        for _ in range(12):
+            with pytest.raises(ValueError, match='account_balance_unavailable'):
+                entry_funds(market, 'BTC-USDT', spot=True, side=TradeType.SELL)
+        assert shadow.differences == shadow.unsupported == 12
+        assert shadow.last.action is WalletAction.SEND and not shadow.last.buy
+        assert shadow.last.missing == ('quote',)
+        import json
+        import logging
+        log = logging.getLogger().makeRecord('wallet', logging.INFO, '', 0, 'sample', (), None,
+                                             extra=evidence.diagnostics(snapshot.read_started_ns))
+        payload = json.loads(ServiceFormatter('json', {}).format(log))
+        assert payload['wallet_shadow_unsupported_total'] == 12
+        assert payload['wallet_shadow_last'] == 'send:sell:account_balance_unavailable:allowed:quote'
+        assert 'fixture' not in str(payload) and 'venue-' not in str(payload)
+
+        def broken(*args, **kwargs):
+            raise ValueError('shadow failure')
+
+        monkeypatch.setattr(spot_wallet_policy, 'decide_wallet', broken)
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            entry_funds(market, 'BTC-USDT', spot=True, side=TradeType.BUY)
+        assert shadow.dropped == 1
+        assert market.balance_faults and evidence.snapshot is snapshot
+        market._api_get.assert_not_called()
+        assert owner.spot_outflow.projection.reserved() == saved

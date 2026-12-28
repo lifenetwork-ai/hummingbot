@@ -56,9 +56,12 @@ class SpotRetentionProof(NamedTuple):
     committed_buys_funded: bool
     sells_funded: bool
 
-    def withdrawal_reason(self, *, buy, before_send, pending, scoped_transport):
-        return decide_wallet(WalletAction.KEEP, buy=buy, retention=self, before_send=before_send,
-                             pending=pending, scoped_transport=scoped_transport).blocker
+    def withdrawal_reason(self, *, buy, before_send, pending, scoped_transport, comparison=None, versions=(None, None)):
+        reference = self.blocker(buy=buy, before_send=before_send, pending=pending, scoped_transport=scoped_transport)
+        if isinstance(comparison, WalletComparison):
+            comparison.observe(reference, WalletAction.KEEP, buy=buy, retention=self, before_send=before_send,
+                               pending=pending, scoped_transport=scoped_transport, versions=versions)
+        return reference
 
     def blocker(self, *, buy, before_send, pending, scoped_transport):
         if scoped_transport and (self.transport_buy_cover if buy else self.transport_sell_cover):
@@ -101,7 +104,7 @@ class WalletDecision:
         return self.blocker is None
 
 
-def decide_wallet(action, *, buy, funds=None, retention=None, independent_sell=False,
+def decide_wallet(action, *, buy, funds=None, retention=None, versions=(None, None), independent_sell=False,
                   before_send=False, pending=False, scoped_transport=False):
     """Decide the wallet dependency only. No result grants transport or frees a hold."""
     if action is WalletAction.KEEP:
@@ -109,7 +112,7 @@ def decide_wallet(action, *, buy, funds=None, retention=None, independent_sell=F
             return WalletDecision(action, buy, 'unverified_executor', ('reservation',), (None, None))
         blocker = retention.blocker(buy=buy, before_send=before_send, pending=pending, scoped_transport=scoped_transport)
         dependency = {'quote_balance_unverified': 'quote', 'base_balance_unverified': 'base'}.get(blocker, 'reservation')
-        return WalletDecision(action, buy, blocker, (dependency,) if blocker else (), (None, None), retention.deadline_ns)
+        return WalletDecision(action, buy, blocker, (dependency,) if blocker else (), versions, retention.deadline_ns)
     if action not in (WalletAction.SIZE, WalletAction.SEND) or funds is None:
         return WalletDecision(action, buy, 'account_balance_unavailable', ('quote', 'base'), (None, None))
     # A local sizing experiment may use proved base alone. Never propagate
@@ -117,3 +120,39 @@ def decide_wallet(action, *, buy, funds=None, retention=None, independent_sell=F
     need_quote = action is WalletAction.SEND or buy or not independent_sell
     missing = (('quote',) if need_quote and funds.quote is None else ()) + (('base',) if funds.base is None else ())
     return WalletDecision(action, buy, 'account_balance_unavailable' if missing else None, missing, funds.versions)
+
+
+@dataclass(slots=True)
+class WalletComparison:
+    """Lifetime counts and one bounded mismatch per connector, with no balances or identities."""
+    enabled: bool = True
+    compared: int = 0
+    differences: int = 0
+    unsupported: int = 0
+    dropped: int = 0
+    last: WalletDecision | None = None
+    previous: str | None = None
+
+    def observe(self, reference, action, *, buy, **inputs):
+        if not self.enabled:
+            return
+        try:
+            decision = decide_wallet(action, buy=buy, **inputs)
+            if decision.blocker != reference:
+                self.differences += 1
+                self.unsupported += int(decision.allowed)
+                self.last, self.previous = decision, reference
+            self.compared += 1
+        except Exception:
+            # Neither the outcome nor the lifetime of a live order depends on a comparison.
+            self.dropped += 1
+
+    def fields(self):
+        fields = dict(wallet_shadow_total=self.compared, wallet_shadow_differences_total=self.differences,
+                      wallet_shadow_unsupported_total=self.unsupported, wallet_shadow_dropped_total=self.dropped)
+        if self.last is not None:
+            row = self.last
+            fields.update(wallet_shadow_last=':'.join((row.action.name.lower(), 'buy' if row.buy else 'sell',
+                                                      self.previous or 'allowed', row.blocker or 'allowed', ','.join(row.missing))),
+                          wallet_shadow_quote_ms=row.versions[0], wallet_shadow_base_ms=row.versions[1])
+        return fields

@@ -5,7 +5,7 @@ from typing import Optional
 
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.order_submission_guard import admission_balance
-from hummingbot.core.spot_wallet_policy import SpotFunds, WalletAction, decide_wallet
+from hummingbot.core.spot_wallet_policy import SpotFunds, WalletAction, WalletComparison
 
 ZERO = Decimal(0)
 
@@ -85,9 +85,10 @@ def available_quote(connector, *, spot=None, connectors=None):
 
 
 class WalletUnavailable(ValueError):
-    def __init__(self, decisions):
+    def __init__(self, funds, side):
         super().__init__('account_balance_unavailable')
-        self.missing = {'BUY' if d.buy else 'SELL': d.missing for d in decisions}
+        missing = tuple(key for key, value in (('quote', funds.quote), ('base', funds.base)) if value is None)
+        self.missing = dict.fromkeys(('BUY', 'SELL') if side is None else (side.name,), missing)
 
 
 def spot_funds(connector, pair, *, connectors=None):
@@ -111,10 +112,13 @@ def entry_funds(connector, pair, *, spot, connectors=None, side=None):
         return available_quote(connector, spot=False, connectors=connectors), ZERO
     funds = spot_funds(connector, pair, connectors=connectors)
     action = WalletAction.SIZE if side is None else WalletAction.SEND
-    decisions = tuple(decide_wallet(action, buy=buy, funds=funds)
-                      for buy in ((True, False) if side is None else (side == TradeType.BUY,)))
-    if not all(d.allowed for d in decisions):
-        raise WalletUnavailable(decisions)
+    unavailable = funds.quote is None or funds.base is None
+    comparison = getattr(getattr(connector, 'wallet_evidence', None), 'comparison', None)
+    if isinstance(comparison, WalletComparison):
+        for buy in ((True, False) if side is None else (side == TradeType.BUY,)):
+            comparison.observe('account_balance_unavailable' if unavailable else None, action, buy=buy, funds=funds)
+    if unavailable:
+        raise WalletUnavailable(funds, side)
     return funds.quote, funds.base
 
 

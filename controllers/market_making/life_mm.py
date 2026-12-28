@@ -1813,6 +1813,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 settled_buys=settled_ladder and len(matched) + len(retired_buys) == len(resident),
                 settled_sells=settled_ladder and len(matched) == len(resident),
                 inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
+            comparison = getattr(getattr(connector, 'wallet_evidence', None), 'comparison', None)
+            versions = quote.evidence_ms, base.evidence_ms
             for identity, side in resident.items():
                 stage = stages.get(identity)
                 # Marker writes and unscoped requests still need exact holds.
@@ -1822,7 +1824,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     continue
                 reason = proof.withdrawal_reason(
                     buy=side == TradeType.BUY, before_send=stage == 'before_send', pending=pending,
-                    scoped_transport=identity in scoped_transports and not filled_sides)
+                    scoped_transport=identity in scoped_transports and not filled_sides, comparison=comparison, versions=versions)
                 if reason:
                     withdrawals.setdefault(identity, reason)
             keep = resident.keys() - withdrawals.keys()

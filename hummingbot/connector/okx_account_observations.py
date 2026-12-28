@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import Mapping, NamedTuple
 
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
-from hummingbot.core.spot_wallet_policy import SpotBook, Valuation
+from hummingbot.core.spot_wallet_policy import SpotBook, Valuation, WalletComparison
 
 OMITTED_BALANCE = (Decimal(0),) * 4
 WALLET_CLOCK_TOLERANCE_MS = 1000
@@ -1138,6 +1138,7 @@ class WalletEvidence:
     frames: dict[str, int] = field(default_factory=dict)
     resolved_replays: dict = field(default_factory=dict)
     metrics: WalletReadMetrics = field(default_factory=WalletReadMetrics)
+    comparison: WalletComparison = field(default_factory=WalletComparison)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     in_flight_ns: int | None = None
     prefetched_read_ns: int | None = None
@@ -1203,7 +1204,8 @@ class WalletEvidence:
         return started, finished - started, response
 
     def diagnostics(self, now_ns):
-        return dict(**self.metrics.fields(now_ns), **self.wait_fields(now_ns), wallet_read_p90_ms=self.p90_ns // 1_000_000,
+        return dict(**self.metrics.fields(now_ns), **self.wait_fields(now_ns), **self.comparison.fields(),
+                    wallet_read_p90_ms=self.p90_ns // 1_000_000,
                     wallet_prefetch_after_ms=self.prefetch_interval_ns // 1_000_000,
                     wallet_read_age_ms=max(0, now_ns - self.snapshot.read_started_ns) // 1_000_000
                     if self.snapshot.read_started_ns else None)
