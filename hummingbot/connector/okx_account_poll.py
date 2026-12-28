@@ -409,8 +409,12 @@ class OKXAccountPolling:
 
     def spot_wallet_book(self):
         """Only acknowledged, unfilled maker orders can corroborate a Spot valuation."""
+        from hummingbot.core.order_submission_guard import spot_wallet_scope
+        from hummingbot.core.spot_wallet_policy import SpotBook
+
         tracker = self._order_tracker
-        if (not tracker.active_orders or tracker.lost_orders or self._poll_notifier.pending_cancels
+        scope = spot_wallet_scope(self)
+        if (scope is None or tracker.lost_orders or self._poll_notifier.pending_cancels
                 or self._fill_confirmation_pending or getattr(self, '_reading_fill_checks', None)):
             return None
         terms = []
@@ -420,7 +424,15 @@ class OKXAccountPolling:
                     or self._order_needs_wallet_poll(order, for_mark=True)):
                 return None
             terms.append((key, order.exchange_order_id, order.trading_pair, order.trade_type, order.amount, order.price))
-        return tracker.tracking_generation, tuple(terms)
+        return SpotBook(scope, tracker.tracking_generation, tuple(terms))
+
+    def spot_wallet_obligations(self, anchor):
+        from hummingbot.core.order_submission_guard import spot_buy_obligations
+        from hummingbot.core.spot_wallet_policy import BuyObligations
+
+        if anchor is None or self.spot_wallet_book() != anchor:
+            return BuyObligations(blocker='mark_book_unsettled')
+        return spot_buy_obligations(self, anchor)
 
     async def _update_order_status(self, *, urgent_only=False):
         tracker = self._order_tracker

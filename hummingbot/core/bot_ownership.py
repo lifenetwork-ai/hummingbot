@@ -326,6 +326,7 @@ class BotOwnership:
         self._queued_cancel_proof = None
         self._queued_cancel_waiters = 0
         self.account_token = None
+        self.mm_wallet_scope = None
         self.mm_ready_check = None
         self.mm_order_ready_check = None
         self.mm_order_readiness_reason = None

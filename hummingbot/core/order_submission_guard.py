@@ -21,6 +21,7 @@ from hummingbot.core.admission_snapshot import (  # noqa: F401
 from hummingbot.core.balance_verifier import BalanceVerifier
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import trace_runtime
+from hummingbot.core.spot_wallet_policy import BuyObligations
 
 _guard = None
 SUPPORTED_CONNECTORS = OKX_CONNECTORS
@@ -251,15 +252,23 @@ def retained_spot_buy_cost(connector, orders, session_id, generation, buy_notion
         return None
 
 
-def open_spot_buy_reservation(connector):
-    """Additional negative evidence for a wallet mark, never authority to send or release a hold."""
+def spot_wallet_scope(connector):
     owner = _spot_wallet_owner(connector)
-    if owner is None or getattr(owner, 'spot_outflow', None) is None:
+    if owner is None:
         return None
+    return (id(owner), getattr(owner, 'generation', None), getattr(owner, 'mm_wallet_scope', None),
+            getattr(connector, 'account_uid', None), getattr(connector, 'trading_environment', None))
+
+
+def spot_buy_obligations(connector, book):
+    """Read the current owner's existing ledger. Never synthesize an empty projection."""
+    owner = _spot_wallet_owner(connector)
+    if owner is None or getattr(owner, 'spot_outflow', None) is None or spot_wallet_scope(connector) != book.scope:
+        return BuyObligations()
     try:
-        return owner.spot_outflow.open_buy_reservation(connector)
+        return owner.spot_outflow.buy_obligations(connector, book)
     except (ValueError, ArithmeticError, TypeError, LookupError, AttributeError):
-        return None
+        return BuyObligations()
 
 
 def _spot_create_task(owner, connector, order):
@@ -349,9 +358,9 @@ def acknowledged_managed_order(order):
             and not order.is_pending_create and not unresolved_submission(order.client_order_id))
 
 
-def spot_wallet_ack_key(owner, order):
+def spot_wallet_ack_key(owner, order, *, settled_scope=None):
     """In-memory proof only, bound to the committed attempt and the order object."""
-    scope = owner.intent_scopes.get(order.client_order_id)
+    scope = owner.intent_scopes.get(order.client_order_id, settled_scope)
     if not scope or not scope[0] or scope[1] is None:
         return None
     return (owner.owner_uuid, owner.generation, scope, id(order), order.client_order_id, order.exchange_order_id, order.trading_pair, order.trade_type,

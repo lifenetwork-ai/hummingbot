@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import Mapping, NamedTuple
 
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
+from hummingbot.core.spot_wallet_policy import SpotBook, Valuation
 
 OMITTED_BALANCE = (Decimal(0),) * 4
 WALLET_CLOCK_TOLERANCE_MS = 1000
@@ -120,11 +121,8 @@ class _SpotMark:
     """Optional independent evidence from the confirmed USDT detail, never collateral."""
     order_margin: Decimal | None
     unrealized: Decimal | None
-    book: tuple | None
 
-    def failure(self, connector, details, signed, current, locked, frozen_floor):
-        from hummingbot.core.order_submission_guard import open_spot_buy_reservation
-
+    def valuation(self, details, signed, current, locked, frozen_floor):
         margin = optional_decimal(details.get('ordFrozen'))
         upl = optional_decimal(details.get('upl'))
         if None in (self.order_margin, margin, self.unrealized, upl):
@@ -142,23 +140,8 @@ class _SpotMark:
                 return conflict
         if any(not 0 <= row['equity'] - row['available_equity'] <= locked for row in (signed, current)):
             return 'mark_equity_bounds'
-        if self.book is None or connector.spot_wallet_book() != self.book:
-            return 'mark_book_unsettled'
-        reservation = open_spot_buy_reservation(connector)
-        if reservation is None:
-            return 'mark_reservation_unverified'
-        principal, cost = reservation
-        # Both views must cover the open principal. Independently require
-        # enough free cash to fund the whole book again, even with fees.
-        if principal > frozen_floor or cost > min(locked, _free_cash(signed), _free_cash(current)):
-            return 'mark_reservation_short'
-        if basis_changed:
-            if not 0 < principal <= margin:
-                return 'mark_reservation_short'
-            connector._wallet_read_metrics.cash_capped_marks += 1
-            if signed_basis != signed['cash_balance']:
-                connector._wallet_read_metrics.signed_surplus_marks += 1
-        return None
+        return Valuation(margin, frozen_floor, min(locked, _free_cash(signed), _free_cash(current)),
+                         basis_changed, signed_basis != signed['cash_balance'])
 
 
 @dataclass(frozen=True)
@@ -174,6 +157,7 @@ class BalanceSnapshot:
     # retained as a negative gap. Never a spendable balance.
     spot_cash_gaps: Mapping[str, Decimal] = field(default_factory=dict, repr=False)
     spot_mark: _SpotMark | None = field(default=None, repr=False)
+    spot_book: SpotBook | None = field(default=None, repr=False)
 
     def __post_init__(self):
         object.__setattr__(self, 'currencies', frozenset(self.currencies))
@@ -197,7 +181,7 @@ class BalanceSnapshot:
             return guard.through_ms
         return None
 
-    def after_read(self, snapshot_ms, present, started_ns, confirmed, *, spot_cash_gaps=None, spot_mark=None):
+    def after_read(self, snapshot_ms, present, started_ns, confirmed, *, spot_cash_gaps=None, spot_mark=None, spot_book=None):
         """A new full read confirms, retains or removes each currency's evidence.
 
         Never extend a retained interval to a later account time. Only its
@@ -210,7 +194,7 @@ class BalanceSnapshot:
             if guard is not None:
                 retained[asset] = guard
         return BalanceSnapshot(snapshot_ms or self.venue_ms, time.time() if snapshot_ms is not None else None,
-                               present, started_ns, confirmed, retained, spot_cash_gaps or {}, spot_mark)
+                               present, started_ns, confirmed, retained, spot_cash_gaps or {}, spot_mark, spot_book)
 
 
 class _PrivateConflict(NamedTuple):
@@ -756,9 +740,16 @@ def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_m
             if order_backed:
                 if not mark or mark.unrealized is None:
                     return 'hold_negative' if min(signed_hold, current_hold) < 0 else 'hold_changed'
-                failure = mark.failure(connector, details, signed, observation, locked, min(signed_frozen, frozen))
-                if failure:
+                valuation = mark.valuation(details, signed, observation, locked, min(signed_frozen, frozen))
+                if not isinstance(valuation, Valuation):
+                    return valuation
+                holds = connector.spot_wallet_obligations(snapshot.spot_book)
+                if failure := valuation.blocker(holds):
                     return failure
+                if valuation.basis_changed:
+                    connector._wallet_read_metrics.cash_capped_marks += 1
+                    if valuation.signed_surplus:
+                        connector._wallet_read_metrics.signed_surplus_marks += 1
             elif signed_hold > min(gap, locked - frozen):
                 return 'cash_exceeded'
     except ArithmeticError:
@@ -1486,7 +1477,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns, book
                         spot_cash_gaps[asset] = gap
                         if asset == 'USDT':
                             spot_mark = _SpotMark(optional_decimal(detail.get('ordFrozen')),
-                                                  optional_decimal(detail.get('upl')), book)
+                                                  optional_decimal(detail.get('upl')))
                 if fault and before.get(asset) is live.account_balance_observations.get(asset):
                     if _confirms_inflight_freeze(live, detail, snapshot_ms, native_ms, started_ns):
                         matching_freezes[asset] = fault
@@ -1523,7 +1514,7 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns, book
         if asset == 'USDT':
             connector.frozen_quote_observation = None
     connector.balance_snapshot = connector.balance_snapshot.after_read(
-        snapshot_ms, present, started_ns, confirmed, spot_cash_gaps=spot_cash_gaps, spot_mark=spot_mark)
+        snapshot_ms, present, started_ns, confirmed, spot_cash_gaps=spot_cash_gaps, spot_mark=spot_mark, spot_book=book if spot_mark else None)
     # No await or notification until every balance and confirmation is ready.
     # Controllers can hold references to these maps across refreshes.
     for current, updated in ((live._account_balances, connector._account_balances),

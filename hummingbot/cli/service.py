@@ -1467,6 +1467,7 @@ class ServiceHost:
         else:
             self.mm_session = None
         mm_identity = (self.mm_session.id, self.mm_session.generation) if self.mm_session else None
+        self.owner.mm_wallet_scope = mm_identity
         self.owner.mm_ready_check = self.mm_runtime_ready if self.mm_session else None
         self.owner.mm_order_ready_check = self.mm_runtime_order_ready if self.mm_session else None
         self.owner.mm_quote_check = (self.mm_quote_valid if self.mm_session and any(

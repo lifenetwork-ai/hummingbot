@@ -30,6 +30,7 @@ from hummingbot.core.order_submission_guard import (
     matches_quote_scope,
     spot_create_awaiting_ack,
     spot_create_stage,
+    spot_wallet_ack_key,
 )
 from hummingbot.core.spot_outflow import (
     ADVANCE_BATCH,
@@ -41,6 +42,7 @@ from hummingbot.core.spot_outflow import (
     SpotOutflowProjection,
 )
 from hummingbot.core.spot_terminal_proof import committed_fill_receipt, committed_full_fill
+from hummingbot.core.spot_wallet_policy import BuyObligations, ObligationState
 from hummingbot.core.utils.read_retry import shutdown_order_read, transient_read
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
@@ -532,28 +534,53 @@ class SpotOutflowGuard:
                 and terms == (order.exchange_order_id, order.trading_pair, order.order_type,
                               order.amount, order.price, order.creation_timestamp))
 
-    def open_buy_reservation(self, connector):
-        """Corroborate the whole open BUY book from the existing committed holds, without reserving again."""
-        if self.terminal_pending or not self.orders or self.projection is None:
-            return None
+    def buy_obligations(self, connector, book):
+        """Join the frozen tracker terms to committed holds once, without reserving again."""
+        projection = self.projection
+        if self.terminal_pending or projection is None:
+            return BuyObligations()
         orders = []
         venue_ids = set()
-        for order in connector.in_flight_orders.values():
-            if (order.trading_pair != self.policy['trading_pair'] or order.current_state != OrderState.OPEN
-                    or not order.exchange_order_id or order.exchange_order_id in venue_ids):
-                return None
-            venue_ids.add(order.exchange_order_id)
-            if order.trade_type == TradeType.BUY:
-                orders.append(order)
+        for key, venue_id, pair, side, _, _ in book.terms:
+            if pair != self.policy['trading_pair'] or not venue_id or venue_id in venue_ids:
+                return BuyObligations()
+            venue_ids.add(venue_id)
+            if side == TradeType.BUY:
+                orders.append(connector.in_flight_orders[key])
+            elif side != TradeType.SELL:
+                return BuyObligations()
         keys = {order.client_order_id for order in orders}
-        if keys != self.orders.keys() or keys != self.projection.reservations.keys():
-            return None
+        if keys != self.orders.keys() or keys != projection.reservations.keys():
+            return BuyObligations()
+        if not orders:
+            return self._zero_buy_obligations(connector)
         scope = self._recorded_creations.get(orders[0].client_order_id, (None, None, None))[2]
-        if not scope or not scope[0] or scope[1] is None:
-            return None
+        if not scope or not scope[0] or scope[1] is None or book.scope[2] not in (None, scope):
+            return BuyObligations()
         principal = sum((order.amount * order.price for order in orders), ZERO)
         cost = self.retained_buy_cost(connector, orders, scope, principal)
-        return (principal, cost) if cost is not None and ZERO < principal <= cost else None
+        if cost is None or not ZERO < principal <= cost:
+            return BuyObligations()
+        return BuyObligations(ObligationState.VERIFIED, principal, cost, None)
+
+    def _zero_buy_obligations(self, connector):
+        owner = self.owner
+        scope = owner.mm_wallet_scope
+        if (not scope or not scope[0] or scope[1] is None or owner.generation is None or not owner.owner_uuid
+                or owner.spot_outflow is not self or owner.shutdown_requested or owner.automatic_recovery.quarantined
+                or owner.active_intents or owner.sent_intents or owner._unresolved_intent_batch or owner.cleanup_intents
+                or owner.submission_tasks or owner.transport_tasks or owner.terminal_tasks or owner._order_receipts
+                or self._recorded_creations or self.terminal_failures or self._late_fill_commits
+                or self.reason_code or self.initializing or self.pending or self.pending_overflow or self._clock_unverified
+                or self.projection.reason() or self.projection.future_costs or self.binding is None or self.identity() != self.binding):
+            return BuyObligations()
+        for order in connector.in_flight_orders.values():
+            ack = getattr(order, '_spot_wallet_ack', None)
+            if not ack or ack[2] != scope or ack != spot_wallet_ack_key(owner, order, settled_scope=scope):
+                return BuyObligations()
+        if any(not connector._settled_cache_entry(order) for order in connector._order_tracker.cached_orders.values()):
+            return BuyObligations()
+        return BuyObligations(ObligationState.PROVED_ZERO, ZERO, ZERO, None)
 
     def _reserved_cancellations(self, connector, retired_buys, inventory_headroom):
         """Include detached BUYs in both caps while REST confirms their zero-fill cancellations."""

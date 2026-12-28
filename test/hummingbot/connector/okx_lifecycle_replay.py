@@ -69,7 +69,7 @@ def wallet_case(payload):
 
 
 @contextmanager
-def managed_spot_book():
+def managed_spot_book(sides=(TradeType.BUY, TradeType.SELL)):
     """Two independent maker orders and a committed BUY reservation, with no network calls."""
     from hummingbot.core import order_submission_guard
     from hummingbot.core.spot_outflow import SpotOutflowProjection
@@ -79,19 +79,25 @@ def managed_spot_book():
     market.account_uid, market.trading_environment = 'fixture', 'demo'
     owner = SimpleNamespace(connectors={'okx': market}, lost=False, allow_new_orders=True,
                             automatic_recovery=SimpleNamespace(active=False, quarantined=set()),
-                            intent_scopes={'buy': ('session', 1)}, sent_intents=set())
+                            owner_uuid='owner', generation=1, mm_wallet_scope=('session', 1),
+                            active_intents=set(), sent_intents=set(), terminal_tasks=set(), submission_tasks=set(),
+                            _unresolved_intent_batch=set(), cleanup_intents={}, transport_tasks={}, _order_receipts=[],
+                            shutdown_requested=False, intent_scopes={side.name.lower(): ('session', 1) for side in sides})
     guard = owner.spot_outflow = SpotOutflowGuard(owner, dict(
         trading_pair=PAIR, window_seconds=60, max_net_outflow_quote='500', fee_allowance_rate='.01'))
     guard.binding = guard.identity()
     guard.reason_code = None
     guard.projection = SpotOutflowProjection(guard.config, PAIR, coverage_start_ms=0)
     guard.projection.advance(1000000)
-    for side in (TradeType.BUY, TradeType.SELL):
+    for side in sides:
         key = side.name.lower()
         order = InFlightOrder(key, PAIR, OrderType.LIMIT_MAKER, side, Decimal('.05'), 1, Decimal(100),
                               exchange_order_id='venue-' + key, initial_state=OrderState.OPEN)
         order._managed_recovery_order = True
         market._order_tracker.start_tracking_order(order)
+        if TradeType.BUY not in sides:
+            order._spot_wallet_ack = order_submission_guard.spot_wallet_ack_key(owner, order)
+            owner.intent_scopes.pop(key)
         if side == TradeType.BUY:
             guard.orders[key] = (market, order)
             assert guard.projection.reserve(order)
@@ -111,6 +117,22 @@ def mark_rows(stamp, reason):
     if reason == 'hold_changed':
         original.update(eq='89.5', upl='-10.5')
     return original, dict(original, eq='90', frozenBal='11', upl='-10')
+
+
+def wallet_valuation_rows(case, *, zero_margin=False):
+    signed_row, frame = mark_rows(1000, 'hold_negative')
+    signed_row.update(availEq='80', upl='-11.500000000002')
+    frame.update(availEq='80', upl='-10.000000000001')
+    if zero_margin:
+        signed_row['ordFrozen'] = frame['ordFrozen'] = '0'
+    if case == 'signed_short':
+        signed_row['upl'] = '-11.499999999999'
+    frame.update({
+        'rising': dict(upl='-10.000000000003'), 'equal': dict(upl='-10.000000000002'),
+        'short': dict(upl='-9.999999999999'), 'limit': dict(upl='-10.00000001'),
+        'margin': dict(ordFrozen='6'), 'availability': dict(availBal='79'),
+    }.get(case, {}))
+    return signed_row, frame
 
 
 async def replay_spot_marks(path):
