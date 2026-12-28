@@ -1604,6 +1604,20 @@ class BotOwnership:
                     context = dispatch_context if dispatch else self._validate_send_context(row, headers)
                 if cleanup is None:
                     self._check_mm_quote(connector, order, data, context)
+                    # A dispute may start during the authority SELECT, even
+                    # when a controller is still reporting its prior readiness.
+                    # Only an unsent order can wait and reacquire authority.
+                    if (sending and scope and connector.name == 'okx' and order.order_type == OrderType.LIMIT_MAKER
+                            and order.position != PositionAction.CLOSE and order.is_pending_create):
+                        pending = pending_wallet_rechecks(connector, order.trading_pair)
+                        if pending:
+                            error = MarketDataOrderWait("Spot wallet changed during native admission.")
+                            error.blocked_gate = gate
+                            error.blocked_reason = 'account_balance_unavailable'
+                            error.wallet_pending = len(pending)
+                            if not dispatch:
+                                error.wallet_rechecks = pending
+                            raise error
             except BaseException:
                 # Only unwind a new, local identity before any durable write.
                 if (not sending and client_id not in self.active_intents and client_id not in self.sent_intents
@@ -2202,8 +2216,7 @@ class BotOwnership:
                         await asyncio.sleep(0)
                         # A wallet update and an ACK can arrive on that turn.
                         # Do not queue a known waiter ahead of ready work.
-                        if (writer.locked() and active_guard() is self and self._order_recorder() is recorder
-                                and wallet.should_yield_writer()):
+                        if active_guard() is self and self._order_recorder() is recorder and wallet.should_yield_writer():
                             continue
                     lease = _SendConnection()
                     ticket = None

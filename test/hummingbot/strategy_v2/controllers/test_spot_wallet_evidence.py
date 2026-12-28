@@ -248,3 +248,70 @@ async def test_wallet_timeout_partitions_reader_rest_and_followup_wait(monkeypat
     assert not balance_trusted(wallet, 'BTC')
     await read(100, 400)
     assert wallet.wallet_evidence.wait_fields(clock[0]) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['covered', 'new_fill', 'stale', 'newer_dispute', 'failed'])
+async def test_periodic_sweep_joins_only_qualifying_inflight_dispute(monkeypatch, change):
+    from unittest.mock import AsyncMock
+
+    from hummingbot.connector.okx_account_observations import pending_wallet_rechecks
+
+    state = await ladder(monkeypatch, skew=True)
+    market = state.wallet
+    market.account_uid = 'fixture'
+    await state.dispute(frame_offset=100)
+    waiting = [pending_wallet_rechecks(market, 'BTC-USDT') for _ in range(10)]
+    assert all(events and events == waiting[0] for events in waiting)
+    entered, release, queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reads = []
+    acquire = market._balance_read_lock.acquire
+
+    async def lock():
+        if market._balance_read_lock.locked():
+            queued.set()
+        return await acquire()
+
+    async def response(**kwargs):
+        reads.append(True)
+        stamp = state.stamp + 400
+        if len(reads) == 1:
+            entered.set()
+            await release.wait()
+            if change == 'failed':
+                raise IOError('first read failed')
+            if change == 'stale':
+                stamp = state.stamp + 10
+        return dict(code='0', data=[dict(uTime=str(stamp), details=state.rows)])
+
+    monkeypatch.setattr(market._balance_read_lock, 'acquire', lock)
+    market._api_get = response
+    market._update_order_status = AsyncMock()
+    inflight = asyncio.create_task(market._update_all_balances())
+    await asyncio.wait_for(entered.wait(), 2)
+    sweep = asyncio.create_task(market._status_polling_loop_fetch_updates())
+    try:
+        await asyncio.wait_for(queued.wait(), 2)
+        if change == 'new_fill':
+            market.request_fill_confirmation(1)
+        if change == 'newer_dispute':
+            await state.dispute(frame_offset=200, availBal='945', availEq='945')
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(inflight, sweep), 2)
+    assert len(reads) == (1 if change == 'covered' else 2)
+    assert not market.balance_faults and all(event.is_set() for event in waiting[0])
+    market._update_order_status.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_defer_discretionary_refresh_only_while_signed_proof_is_pending(monkeypatch):
+    state = await ladder(monkeypatch, buys=5, skew=True)
+    market = state.wallet
+    assert market.can_refresh_spot_quotes()
+    await state.dispute(frame_offset=100)
+    assert not market.can_refresh_spot_quotes()
+    await read_wallet(market, state.stamp + 300, *state.rows)
+    assert market.can_refresh_spot_quotes()
+    market.request_fill_confirmation(1)
+    assert not market.can_refresh_spot_quotes()

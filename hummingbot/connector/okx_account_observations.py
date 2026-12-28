@@ -30,6 +30,7 @@ class WalletReadMetrics:
     """Connector lifetime counters. Overlapping currency disputes share one interval."""
     reads: int = 0
     fault_reads: int = 0
+    shared_sweeps: int = 0
     inflight_matches: int = 0
     retry_matches: int = 0
     capped_equity_matches: int = 0
@@ -52,7 +53,7 @@ class WalletReadMetrics:
 
     def fields(self, now_ns):
         pending_ns = max(0, now_ns - self.started_ns) if self.started_ns is not None else 0
-        return dict(wallet_reads_total=self.reads, wallet_fault_reads_total=self.fault_reads,
+        return dict(wallet_reads_total=self.reads, wallet_fault_reads_total=self.fault_reads, wallet_shared_sweeps_total=self.shared_sweeps,
                     wallet_inflight_matches_total=self.inflight_matches,
                     wallet_retry_matches_total=self.retry_matches,
                     wallet_capped_equity_matches_total=self.capped_equity_matches,
@@ -1082,6 +1083,47 @@ def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None, lo
         _request_balance_verification(connector, asset, currency_ms, through_ms, require_signed=True,
                                       reason='wallet_signed_dispute', signed_dispute=local_dispute,
                                       review=review if previous is None and local_dispute else None)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class WalletReadNeed:
+    """A periodic Spot sweep may join one already running, sufficiently recent signed GET."""
+    started_ns: int
+    previous: BalanceSnapshot
+    disputes: tuple[tuple[str, _BalanceFault], ...]
+    deadline_ns: int
+    binding: tuple
+    last_fill_ns: int
+
+    @classmethod
+    def capture(cls, connector):
+        evidence = connector.wallet_evidence
+        start = evidence.in_flight_ns
+        if (not start or not getattr(connector, 'account_uid', None) or not evidence.lock.locked() or not evidence.faults or None in evidence.faults
+                or _spot_fill_checks(connector) != frozenset()):
+            return None
+        deadline = start + WALLET_RECHECK_WAIT_NS
+        for fault in evidence.faults.values():
+            if not fault.signed_dispute or fault.signed_confirmation is None or fault.received_ns >= start:
+                return None
+            deadline = min(deadline, fault.retention_deadline_ns or deadline)
+        return cls(start, evidence.snapshot, tuple(evidence.faults.items()), deadline,
+                   (connector.account_uid, connector.trading_environment), connector._last_confirmation_requested_ns)
+
+    def covered(self, connector):
+        evidence = connector.wallet_evidence
+        snapshot = evidence.snapshot
+        if (evidence.faults or snapshot is self.previous or snapshot.read_started_ns != self.started_ns
+                or not self.started_ns <= monotonic_ns() < self.deadline_ns or snapshot.observed_at is None
+                or self.binding != (getattr(connector, 'account_uid', None), connector.trading_environment)
+                or self.last_fill_ns != connector._last_confirmation_requested_ns
+                or _spot_fill_checks(connector) != frozenset()):
+            return False
+        # Only the existing signed merge may settle a fault. Reuse its clock
+        # rules, never an equal number or a private wakeup alone.
+        return all(fault.signed_confirmation.is_set() and fault.signed_decision(
+            asset, snapshot, self.started_ns, present=asset in connector.account_balance_observations
+        ) is _WalletDecision.CONFIRM for asset, fault in self.disputes)
 
 
 @dataclass(slots=True)

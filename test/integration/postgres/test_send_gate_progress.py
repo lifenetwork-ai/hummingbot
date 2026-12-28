@@ -2042,3 +2042,51 @@ def test_wallet_change_during_marker_reports_exact_gate_and_retires_only_unsent(
     assert submit['blocked_reason'] == ('executor_stopping' if outcome == 'stopping' else 'account_balance_unavailable')
     assert submit['wallet_pending'] == 1
     assert identity not in json.dumps(submit)
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_dispute_during_authority_read_must_release_writer_before_marker(native, monkeypatch, side):
+    from test.hummingbot.connector.test_okx_account_observations import cash, private_account_update, read_wallet
+
+    from hummingbot.connector.okx_account_observations import pending_wallet_rechecks
+
+    owner, market = native.owner, native.market
+    authority, commit = owner._read_send_authority, owner._record_send_attempt
+    stamp = int(time.time() * 1000) - 500
+    base, quote = cash('LIFE', 500, stamp), cash('USDT', 10000, stamp)
+    changed = dict(quote, availBal='9998', availEq='9998', frozenBal='2')
+    reads, markers = [], []
+    disputed = asyncio.Event()
+
+    async def inject(*args, **kwargs):
+        row = await authority(*args, **kwargs)
+        reads.append(True)
+        if len(reads) == 1:
+            await private_account_update(market, dict(uTime=str(stamp + 100), details=[changed]))
+            assert pending_wallet_rechecks(market, 'LIFE-USDT')
+            disputed.set()
+        return row
+
+    async def record(*args, **kwargs):
+        markers.append(bool(pending_wallet_rechecks(market, 'LIFE-USDT')))
+        return await commit(*args, **kwargs)
+
+    async def confirm():
+        await asyncio.wait_for(disputed.wait(), 2)
+        # A separate writer must be able to run while the original quote waits.
+        async with owner._order_recorder().order_writes.write('wallet_probe'):
+            with patch.object(market, '_api_request'), patch.object(market, '_api_get'):
+                await read_wallet(market, stamp + 200, base, changed)
+
+    async def exercise():
+        with patch.object(market, '_api_request'), patch.object(market, '_api_get'):
+            await read_wallet(market, stamp, base, quote)
+        with session_order_scope(native.session.id, native.session.generation):
+            await asyncio.wait_for(asyncio.gather(confirm(), market._create_order(
+                side, 'during-read', 'LIFE-USDT', Decimal('1'), OrderType.LIMIT_MAKER, Decimal('10'))), 4)
+
+    monkeypatch.setattr(owner, '_read_send_authority', inject)
+    monkeypatch.setattr(owner, '_record_send_attempt', record)
+    native.loop.run_until_complete(exercise())
+    assert markers == [False] and len(reads) == 2
+    native.transport.call.assert_awaited_once()

@@ -13,6 +13,7 @@ from hummingbot.connector.okx_account_observations import (
     BASE_PREFETCH_INTERVAL_NS,
     MAX_RETENTION_READ_AGE_NS,
     WalletEvidence,
+    WalletReadNeed,
 )
 from hummingbot.connector.okx_order_status import (
     FILL_ARCHIVE_AGE_SECONDS,
@@ -373,6 +374,11 @@ class OKXAccountPolling:
         # The tick only establishes that regular polling is running.
         return self.current_timestamp > 0 and received > 0 and 0 <= now - received <= self.TICK_INTERVAL_LIMIT
 
+    def wallet_refresh_busy(self):
+        """Discretionary depth changes must give way to the active wallet read and cancellations."""
+        return bool(self.balance_faults or self._fill_confirmation_pending or getattr(self, '_reading_fill_checks', None)
+                    or self._poll_notifier.pending_cancels)
+
     def can_refresh_wallet_only(self, *, valuation_update=False):
         """A dated Spot dispute needs fresh cash, even just after a full sweep."""
         notifier = self._poll_notifier
@@ -671,4 +677,22 @@ class OKXAccountPolling:
             else:
                 # The first authenticated reads need a synchronized clock.
                 await self._update_time_synchronizer()
-        await notifier.read(confirm, *other_reads, wallet_lock=self._balance_read_lock if self.name == 'okx' else None)
+        wallet_lock = self._balance_read_lock if self.name == 'okx' else None
+        need = WalletReadNeed.capture(self) if wallet_lock is not None and other_reads and wallet_lock.locked() else None
+        if need is None:
+            return await notifier.read(confirm, *other_reads, wallet_lock=wallet_lock)
+
+        async def join_first_read():
+            nonlocal need
+            if need is not None:
+                captured, need = need, None
+                async with wallet_lock:
+                    if not notifier.refresh.is_set() and captured.covered(self):
+                        self._wallet_read_metrics.shared_sweeps += 1
+                        return
+                    # The full confirmation below consumes queued fills too.
+                    # A new fill during its I/O always schedules a follow-up.
+                    notifier.refresh.clear()
+            await confirm()
+
+        await notifier.read(join_first_read, *other_reads, wallet_lock=wallet_lock)

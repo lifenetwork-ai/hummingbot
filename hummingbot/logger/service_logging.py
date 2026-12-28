@@ -58,7 +58,7 @@ class ServiceFormatter(logging.Formatter):
                      "wallet_signed_cash_split", "wallet_cash_gap_match", "wallet_refresh_action", "wallet_cash_change",
                      "wallet_available_change", "wallet_mark_recheck_reason", "wallet_mark_gap_band", "wallet_mark_upl_changed", "wallet_mark_blocker",
                      "wallet_read_in_flight", "wallet_overlap_retention",
-                     "wallet_overlap_fill_checks", "wallet_reads_total", "wallet_fault_reads_total", "wallet_inflight_matches_total", "wallet_fault_ms_total",
+                     "wallet_overlap_fill_checks", "wallet_reads_total", "wallet_fault_reads_total", "wallet_shared_sweeps_total", "wallet_inflight_matches_total", "wallet_fault_ms_total",
                      "wallet_cash_preserving_marks_total", "wallet_fixed_hold_marks_total", "wallet_order_backed_marks_total",
                      "wallet_cash_capped_marks_total", "wallet_signed_surplus_marks_total",
                      "wallet_urgent_polls_total", "wallet_open_peers_skipped_total", "wallet_capped_equity_matches_total",

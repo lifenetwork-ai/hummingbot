@@ -363,7 +363,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
     def can_refresh_spot_quotes(self) -> bool:
         # A rolling cancel and its replacement can each trigger a signed
         # balance read. This scheduling hint never delays a wallet read.
-        if self.throttler.execute_task(CONSTANTS.OKX_BALANCE_PATH).has_capacity_for(2):
+        if not self.wallet_refresh_busy() and self.throttler.execute_task(CONSTANTS.OKX_BALANCE_PATH).has_capacity_for(2):
             return True
         self._wallet_read_metrics.refresh_deferrals += 1
         return False
