@@ -1,5 +1,10 @@
 # Plans and remaining verification
 
+The [OKX wallet and order admission refactor](MM_OKX_WALLET_ADMISSION_TDD_PLAN.md)
+separates account observations, order reservations and permission to keep or
+send Spot quotes. It tracks five phases from diagnostic attribution through
+side-by-side verification, rollback and matched Demo measurements.
+
 The [OKX runtime correctness and latency plan](MM_OKX_RUNTIME_OPTIMIZATION_TDD_PLAN.md)
 starts with a reproduced out-of-order position update. It tracks wallet and
 order verification, recovery, quote gaps and PostgreSQL latency through local

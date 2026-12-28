@@ -478,3 +478,22 @@ def test_diagnostic_is_a_warning_with_the_existing_service_log_format(caplog):
     rendered = json.loads(ServiceFormatter('json', {}).format(record))
     assert rendered['severity'] == 'WARNING' and rendered['scope'] == 'runtime'
     assert json.loads(rendered['message'].split('Engine diagnostic ', 1)[1])['event'] == 'engine_stage_slow'
+
+
+def test_mixed_wallet_withdrawals_keep_trigger_and_per_order_decision(caplog):
+    from hummingbot.core.engine_diagnostics import observe_spot_withdrawals
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    rows = [SimpleNamespace(id=key, config=SimpleNamespace(side=SimpleNamespace(name=side)),
+                            custom_info={'order_ids': [key]}) for key, side in [('secret-a', 'SELL'), ('secret-b', 'BUY')]]
+    observe_spot_withdrawals(SimpleNamespace(connector_name='okx', runtime_config_managed=True), rows,
+                             [SimpleNamespace(executor_id=r.id) for r in reversed(rows)], 'account_balance_unavailable',
+                             withdrawals={'secret-a': 'quote_policy', 'secret-b': 'quote_balance_unverified'},
+                             policy_reasons={'secret-a': 'fee_floor'}, stages={'secret-b': 'before_send'},
+                             wallet_timing={'wallet_evidence_version': 17})
+    payload = json.loads(ServiceFormatter('json', {}).format(caplog.records[-1]))
+    assert 'secret-' not in str(payload)
+    assert payload['withdrawal_trigger'] == payload['reason_code'] == 'account_balance_unavailable'
+    assert payload['withdrawal_decisions'] == 'fee_floor,quote_balance_unverified'
+    assert payload['withdrawal_stages'] == 'other,before_send'
+    assert payload['wallet_evidence_version'] == 17

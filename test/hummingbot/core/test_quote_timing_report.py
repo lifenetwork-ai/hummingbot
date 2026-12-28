@@ -213,3 +213,13 @@ def test_report_counts_missing_submit_evidence_independently_of_batch_overflow()
     span = dict(id=1, operation='order.submit', order=first['order'], at_ns=6_000_000, end_ns=21_000_000, error=False)
     report = summarize([event(first, span), event(second, span)])
     assert report['unverified_submit_spans'] == 1 and report['dropped'] == 0
+
+
+def test_same_timestamp_sequence_chunks_deduplicate_after_reordering():
+    chunks = [event(opened(completion_sequence=i), from_sequence=i - 1, to_sequence=i, at_ns=50,
+                    dropped_since_previous=1) for i in (2, 4)]
+    replay = dict(chunks[0], message='Engine diagnostic ' + json.dumps(
+        json.loads(chunks[0]['message'].removeprefix('Engine diagnostic ')), sort_keys=True))
+    report = summarize([chunks[1], replay, chunks[0], dict(chunks[0], revision='next')])
+    assert report['missing_sequences'] == 0
+    assert report['dropped'] == 3

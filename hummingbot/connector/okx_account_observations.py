@@ -1130,7 +1130,8 @@ class WalletEvidence:
         rest = self.episode_rest_ns
         if self.in_flight_ns is not None:
             rest += max(0, now_ns - max(start, self.in_flight_ns))
-        return dict(wallet_episode_ms=elapsed // 1_000_000, wallet_episode_reads=self.episode_reads,
+        return dict(wallet_evidence_version=self.snapshot.read_started_ns, wallet_frame_version=max(self.frames.values(), default=0),
+                    wallet_episode_ms=elapsed // 1_000_000, wallet_episode_reads=self.episode_reads,
                     wallet_reader_wait_ms=queue // 1_000_000, wallet_rest_ms=rest // 1_000_000,
                     wallet_followup_wait_ms=max(0, elapsed - queue - rest) // 1_000_000)
 

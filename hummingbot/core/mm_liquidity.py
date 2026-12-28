@@ -12,6 +12,7 @@ from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.mm_quote_activity import quote_activity, unavailable_activity
 from hummingbot.core.overview_coverage import (
     GROUPS,
+    RESTRICTIONS,
     CoverageBucket,
     add_interval,
     eligibility_evidence,
@@ -216,7 +217,36 @@ class LiquidityObserver:
         self.previous_wall = None
         self._warning_logs = {}
         self._unknown_intervals = {}
+        self._depth_intervals = {}
         self._validated_bucket_markets = set()
+
+    def _log_depth(self, market, now, before, after, seconds, two_sided, state, *, gap, flush):
+        """Count only corroborated level time. A denied addition may overlap working depth."""
+        start, totals = self._depth_intervals.setdefault(market, (now, dict.fromkeys((
+            'two_sided_ms', 'restricted_two_sided_ms', 'eligibility_unknown_ms', 'buy_missing_ms', 'sell_missing_ms',
+            'buy_add_blocked_ms', 'sell_add_blocked_ms', 'retained_buy_level_ms', 'retained_sell_level_ms'), 0.)))
+        if state == 'unknown':
+            totals['eligibility_unknown_ms'] += seconds
+        if seconds and not gap:
+            covered = min(seconds, two_sided)
+            totals['two_sided_ms'] += covered
+            if state in GROUPS:
+                totals['restricted_two_sided_ms'] += covered
+            for side, field in (('buy', 'bid_ids'), ('sell', 'ask_ids')):
+                old, new = before.get(field, ()), after.get(field, ())
+                if not old and not new:
+                    totals[side + '_missing_ms'] += seconds
+                totals['retained_' + side + '_level_ms'] += seconds * len(set(old).intersection(new))
+                if state in GROUPS and all(any(code in RESTRICTIONS for code in row['proposal']['reasons'][side.upper()])
+                                           for row in (before, after)):
+                    totals[side + '_add_blocked_ms'] += seconds
+        if flush or now - start >= 60:
+            if any(totals.values()):
+                logging.getLogger(__name__).info(
+                    'Sampled MM working depth market=%s', market,
+                    extra=dict(event='mm_working_depth', scope=market, session_id=self.frame['session_id'],
+                               **{key: round(value * 1000) for key, value in totals.items()}))
+            self._depth_intervals[market] = now, dict.fromkeys(totals, 0.)
 
     def _log_eligibility(self, market, now, reason, seconds, *, flush=False):
         # Diagnostics only. Never persist counters or attribute gaps between
@@ -272,6 +302,7 @@ class LiquidityObserver:
             self.previous_wall = None
             self._validated_bucket_markets.clear()
             self._unknown_intervals.clear()
+            self._depth_intervals.clear()
         old = self.frame.get('markets', {})
         if not isinstance(old, dict) or not set(old).union(observations) <= {'spot', 'perpetual'}:
             raise ValueError('liquidity_checkpoint_unavailable')
@@ -315,6 +346,7 @@ class LiquidityObserver:
                 self._validated_bucket_markets.add(market)
             buckets = {key: value for key, value in buckets.items() if int(key) + 1 > cutoff}
             unknown_reason = None
+            state = 'unknown'
             credited = 0.
             if (continuous and wall_continuous and abs(delta - wall_delta) <= 1
                     and before and before.get('valid') and observation.get('valid')):
@@ -344,6 +376,8 @@ class LiquidityObserver:
                 # Attribute a discontinuity to sampling, never to either endpoint.
                 unknown_reason = 'sampling_gap'
                 credited = min(wall_delta, COVERAGE_WINDOW_SECONDS)
+            self._log_depth(market, monotonic_now, before, observation, credited, two_sided, state,
+                            gap=unknown_reason == 'sampling_gap', flush=ended is not None)
             self._log_eligibility(market, monotonic_now, unknown_reason, credited, flush=ended is not None)
             histories[market] = history
             all_buckets[market] = buckets

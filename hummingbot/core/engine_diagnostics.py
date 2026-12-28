@@ -444,6 +444,13 @@ def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=No
             pass
 
 
+_WITHDRAWAL_POLICY = frozenset(('not_ready', 'candles_unavailable', 'defense_level', 'defense_limit', 'price_bounds',
+                                'spread_floor', 'fee_floor'))
+_WITHDRAWAL_CAUSES = frozenset(('quote_balance_unverified', 'base_balance_unverified', 'unverified_executor', 'quote_policy',
+                                'quote_refresh', 'fill_pending', 'pending_create', 'pending_cancel', 'partially_filled',
+                                'entry_not_submitted', 'no_verified_quotes', 'entry_unverified', 'terminal_unverified'))
+
+
 def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=None, stages=None, retention_denial=None,
                              retention_detail=None, retention_executor=None, wallet_fault_cause=None, policy_reasons=None,
                              wallet_wait_ms=None, wallet_last_frame_age_ms=None, wallet_handoff_levels=None, wallet_timing=None):
@@ -479,6 +486,11 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=
                 causes.append(withdrawals.get(executor.id, 'unverified_executor'))
             elif retention_denial:
                 causes.append(retention_denial)
+        policies = [policy_reasons.get(key, 'other') if policy_reasons else 'other' for key in refs]
+        policies = [code if code in _WITHDRAWAL_POLICY else 'other' for code in policies]
+        decisions = [policy if cause == 'quote_policy' and policy != 'other' else
+                     cause if cause in _WITHDRAWAL_CAUSES or cause == reason else 'other'
+                     for cause, policy in zip(causes or [reason] * len(refs), policies)]
         level = logging.INFO if reason == 'quote_refresh' else logging.WARNING
         logging.getLogger(__name__).log(
             level, 'Spot withdrawal requested %s', json.dumps(list(refs.values()), separators=(',', ':')),
@@ -487,8 +499,9 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=
                        retention_denial=retention_denial, retention_detail=retention_detail, retention_executor=retention_executor,
                        wallet_fault_cause=wallet_fault_cause, wallet_handoff_levels=wallet_handoff_levels,
                        wallet_wait_ms=wallet_wait_ms, wallet_last_frame_age_ms=wallet_last_frame_age_ms, **(wallet_timing or {}),
+                       withdrawal_trigger=reason, withdrawal_decisions=','.join(decisions) or None,
                        withdrawal_reasons=','.join(causes) or None,
-                       withdrawal_policy=','.join(policy_reasons.get(key, 'other') for key in refs) if policy_reasons else None,
+                       withdrawal_policy=','.join(policies) if policy_reasons else None,
                        withdrawal_stages=','.join(stages.get(key, 'other') for key in refs) if stages else None))
     except Exception:
         pass  # Malformed diagnostic metadata must not prevent a withdrawal.

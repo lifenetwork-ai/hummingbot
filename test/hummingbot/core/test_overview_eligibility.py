@@ -7,10 +7,10 @@ import pytest
 from hummingbot.core.mm_liquidity import LiquidityObserver, rolling_coverage
 
 
-def sample(observer, at, *, restriction=None, valid=True, quotes=True, pending=False, generation=0):
+def sample(observer, at, *, restriction=None, valid=True, quotes=True, pending=False, generation=0, sell_only=False):
     reasons = {'BUY': [restriction] if restriction else ['active_executor'], 'SELL': []}
     market = dict(valid=valid, eligible=True, slo_scope_valid=True, session_admitted=True, two_sided=quotes, connector='okx', pair='BTC-USDT',
-                  bid_ids=['bid'] if quotes else [], ask_ids=['ask'] if quotes else [],
+                  bid_ids=['bid'] if quotes else [], ask_ids=['ask'] if quotes or sell_only else [],
                   proposal=dict(observed_at=at, reasons=reasons, proposed={'BUY': 1, 'SELL': 1}),
                   pending_orders={'BUY': {'submission_pending': int(pending)}, 'SELL': {}},
                   working_orders=[], best_bid=None, best_ask=None, bid_notional=None, ask_notional=None,
@@ -310,3 +310,20 @@ def test_brief_unknown_flushes_once_when_session_stops(caplog):
                          observer.previous, now=now, monotonic_now=now, owner_generation=1)
     record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_eligibility_unknown']
     assert record.elapsed_ms == 500 and record.reason_code == 'transition_account_balance_unavailable'
+
+
+def test_depth_restriction_with_working_orders_and_loss_of_last_bid_cross_minute(caplog):
+    import logging
+
+    observer = LiquidityObserver()
+    with caplog.at_level(logging.INFO, logger='hummingbot.core.mm_liquidity'):
+        for i in range(61):
+            sample(observer, 1000 + i, restriction='spot_outflow_limit')
+        for i in range(61, 121):
+            sample(observer, 1000 + i, quotes=False, sell_only=True,
+                   restriction='account_balance_unavailable' if i >= 70 else 'spot_outflow_limit')
+    first, second = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_working_depth']
+    assert first.two_sided_ms == first.restricted_two_sided_ms == first.buy_add_blocked_ms == 60000
+    assert first.buy_missing_ms == first.eligibility_unknown_ms == 0
+    assert second.buy_missing_ms == 59000 and second.eligibility_unknown_ms == 51000
+    assert second.two_sided_ms == 0

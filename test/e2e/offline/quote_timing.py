@@ -69,7 +69,10 @@ def _events(logs):
         body = json.loads(message.removeprefix('Engine diagnostic '))
         scope = tuple(fields.get(k) for k in ('revision', 'owner_uuid', 'owner_generation', 'session_id'))
         scope += (body['process_id'],)
-        key = scope, hashlib.sha256(message.encode()).digest()
+        # Equivalent Cloud Logging exports can serialize a batch with different
+        # key order. A timestamp alone can also identify multiple chunks.
+        canonical = json.dumps(body, sort_keys=True, separators=(',', ':'))
+        key = scope, hashlib.sha256(canonical.encode()).digest()
         if key not in seen:
             seen.add(key)
             yield scope, body
