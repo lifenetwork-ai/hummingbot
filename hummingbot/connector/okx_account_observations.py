@@ -79,6 +79,11 @@ class _CurrencyGuard(NamedTuple):
     through_ms: int
 
 
+class _MarkPnlConflict(NamedTuple):
+    gap_band: str
+    upl_changed: bool
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _SpotMark:
     """Optional independent evidence from the confirmed USDT detail, never collateral."""
@@ -97,8 +102,15 @@ class _SpotMark:
             return 'order_margin_conflict'
         # eq, availEq and frozenBal need not have the same basis. Do not
         # infer a debit from their residual or credit any unrealized gains.
-        if signed['equity'] - self.unrealized != current['equity'] - upl:
-            return 'mark_pnl_conflict'
+        signed_basis = signed['equity'] - self.unrealized
+        current_basis = current['equity'] - upl
+        if signed_basis != current_basis:
+            # The band is diagnostic only. Even a sub-tick conflict requires a
+            # signed recheck. Never export either balance or the exact delta.
+            gap = abs(signed_basis - current_basis)
+            band = ('below_1e-8' if gap < Decimal('1e-8') else 'below_1e-4' if gap < Decimal('1e-4')
+                    else 'below_cent' if gap < Decimal('.01') else 'cent_or_more')
+            return _MarkPnlConflict(band, upl != self.unrealized)
         if any(not 0 <= row['equity'] - row['available_equity'] <= locked for row in (signed, current)):
             return 'mark_equity_bounds'
         if self.book is None or connector.spot_wallet_book() != self.book:
@@ -920,6 +932,9 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                  **connector.wallet_evidence.diagnostics(connector.balance_faults[asset].received_ns),
                  wallet_changed_fields=changed_fields, wallet_cash_split=split,
                  wallet_signed_cash_split=signed_split, wallet_cash_gap_match=gap_match)
+    if isinstance(mark_recheck_reason, _MarkPnlConflict):
+        extra.update(wallet_mark_recheck_reason='mark_pnl_conflict', wallet_mark_gap_band=mark_recheck_reason.gap_band,
+                     wallet_mark_upl_changed=mark_recheck_reason.upl_changed)
     if reason == 'wallet_signed_dispute' and asset == 'USDT' and connector.name == 'okx':
         extra['wallet_overlap_retention'] = overlap is not None
         if review:

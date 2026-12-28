@@ -788,11 +788,12 @@ async def test_terminal_commit_during_local_retry_preserves_other_proofs(sibling
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['success', 'stopping', 'failure', 'replaced'])
-async def test_late_outflow_arrival_during_last_batch_resumes_without_periodic_poll(case):
+@pytest.mark.parametrize('initial', [5, 10])
+async def test_late_outflow_arrival_during_last_batch_resumes_without_periodic_poll(case, initial):
     from test.hummingbot.core.test_spot_outflow_fairness import guard_with_pending
 
     item = host()
-    guard = guard_with_pending(5)
+    guard = guard_with_pending(initial)
     guard.projection = SimpleNamespace(reason=lambda: None)
     guard.reason_code = None
     guard._on_terminal_pending = item.poll_outflow
@@ -820,12 +821,67 @@ async def test_late_outflow_arrival_during_last_batch_resumes_without_periodic_p
     item.poll_outflow()
     await item.outflow_task
     if case == 'success':
-        assert len(attempts) == 6 and attempts[-1] == 'late'
-        assert set(attempts[:-1]) == {f'order-{i}' for i in range(5)}
+        assert len(attempts) == initial + 1 and attempts[-1] == 'late'
+        assert set(attempts[:-1]) == {f'order-{i}' for i in range(initial)}
         assert not guard.terminal_pending
         controller.notify_spot_outflow_ready.assert_called_once()
     else:
         assert 'late' in guard.terminal_pending and 'late' not in attempts
+        assert attempts == [f'order-{i}' for i in range(5)]
+        assert {f'order-{i}' for i in range(5, initial)} <= set(guard.terminal_pending)
         controller.notify_spot_outflow_ready.assert_not_called()
         if case == 'failure':
             assert item._outflow_retry_at > time.monotonic()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('initial', [1, 4, 10])
+async def test_live_outflow_reuses_free_slots_while_one_proof_is_slow(initial):
+    from test.hummingbot.core.test_spot_outflow_fairness import guard_with_pending
+
+    from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS
+
+    item = host()
+    guard = guard_with_pending(initial)
+    guard._on_terminal_pending = item.poll_outflow
+    guard.projection = SimpleNamespace(reason=lambda: None)
+    guard.reason_code = None
+    guard._identity_matches = lambda: True
+    item.owner = SimpleNamespace(spot_outflow=guard, allow_new_orders=True)
+    item.running = True
+    controller = MagicMock()
+    item._mm_controllers = lambda: [controller]
+    started, peers_done, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    running, verified = set(), set()
+
+    async def confirm(identity):
+        assert identity not in running | verified
+        running.add(identity)
+        assert len(running) <= MAX_RECOVERY_WORKERS
+        if identity == 'order-0':
+            started.set()
+            await release.wait()
+        await asyncio.sleep(0)
+        running.remove(identity)
+        verified.add(identity)
+        if len(verified) == 9:
+            peers_done.set()
+        return True
+
+    guard._confirm = confirm
+    item.poll_outflow()
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        for i in range(initial, 10):
+            key = f'order-{i}'
+            guard.orders[key] = guard.orders['order-0']
+            guard.mark_terminal_pending(key)
+        await asyncio.wait_for(peers_done.wait(), 1)
+        assert set(guard.terminal_pending) == {'order-0'}
+        assert guard.preview_with_reason(None, 1, 1) == (None, 'spot_outflow_reconciling')
+        controller.notify_spot_outflow_ready.assert_not_called()
+    finally:
+        release.set()
+        await item.outflow_task
+    assert not guard.terminal_pending and len(verified) == 10
+    controller.notify_spot_outflow_ready.assert_called_once()

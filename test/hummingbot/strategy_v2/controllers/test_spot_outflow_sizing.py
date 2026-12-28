@@ -228,3 +228,19 @@ def test_completed_level_never_displaces_the_nearest_buy_when_outflow_is_tight(m
     controller._remember_spot_fill(completed)
     assert (TradeType.BUY, 'buy_1') in controller._spot_fill_priority
     assert [bid.level_id for bid in proposals(controller)] == ['buy_0']
+
+
+@pytest.mark.parametrize('remaining, expected', [('2.06', 'buy_0'), ('30', 'buy_0'), ('100', 'buy_1')])
+def test_paced_fill_priority_uses_only_fully_funded_slots(monkeypatch, remaining, expected):
+    from hummingbot.strategy_v2.utils.mm_admission import SpotRequotePacing
+
+    controller, _, guard = ladder(monkeypatch, remaining)
+    completed = controller.get_executor_config('buy_1', Decimal('99'), Decimal('0.1'))
+    completed.controller_id = controller.config.id
+    controller._remember_spot_fill(completed)
+    controller._requote = SpotRequotePacing()
+    controller._requote.withdrawn(controller.get_executor_config('buy_0', Decimal('100'), Decimal('0.1')), 1)
+    wave = controller.create_actions_proposal()
+    assert [a.executor_config.level_id for a in wave if a.executor_config.side == TradeType.BUY] == [expected]
+    assert sum(a.executor_config.side == TradeType.SELL for a in wave) == 1
+    assert not guard.projection.reservations

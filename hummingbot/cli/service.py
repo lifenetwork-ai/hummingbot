@@ -1724,7 +1724,7 @@ class ServiceHost:
 
     def poll_outflow(self, *, terminal_guard=None):
         from hummingbot.client.config.mm_profiles import MAX_MM_QUOTE_LEVELS_PER_SIDE
-        from hummingbot.core.spot_outflow_guard import TERMINAL_BATCH_SIZE, SpotOutflowGuard
+        from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
         owner = self.owner
         guard = getattr(owner, "spot_outflow", None)
         if (not isinstance(guard, SpotOutflowGuard) or guard.initializing or self.stop.is_set()
@@ -1753,17 +1753,8 @@ class ServiceHost:
                 def can_join():
                     return not guard.terminal_reason_code() and can_recheck()
 
-                drained = not local_only and await guard.reconcile_terminal(can_join=can_join)
-                # New terminal orders can arrive while the last fixed batch
-                # awaits its proof. Spend only the remaining ladder budget,
-                # bounded in both turns and identities even under continuous fills.
-                remaining = 0 if local_only else MAX_MM_QUOTE_LEVELS_PER_SIDE
-                for _ in range(0, remaining, TERMINAL_BATCH_SIZE):
-                    if not guard.terminal_pending or not can_join():
-                        break
-                    batch = min(remaining, len(guard.terminal_pending), TERMINAL_BATCH_SIZE)
-                    drained = await guard.reconcile_terminal(batch_limit=batch)
-                    remaining -= batch
+                drained = not local_only and await guard.reconcile_terminal(
+                    can_join=can_join, followup_limit=MAX_MM_QUOTE_LEVELS_PER_SIDE)
                 # A terminal commit can arrive while REST is running or after
                 # its retry timer was armed. Both paths use the same worker.
                 if guard.has_local_retry():

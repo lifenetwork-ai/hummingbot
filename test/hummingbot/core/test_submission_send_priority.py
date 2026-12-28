@@ -332,3 +332,23 @@ async def test_open_can_share_one_bounded_mixed_burst_without_reordering_writers
     assert grants == list(range(len(operations)))
     assert ack.claimed is grouped
     assert not gate.locked()
+
+
+def test_forbidden_order_paces_new_entries_immediately_and_preserves_exit_paths(monkeypatch):
+    from hummingbot.core import bot_ownership
+    from hummingbot.core.data_type.common import PositionAction
+
+    owner = BotOwnership(None, 'test')
+    now = 5.
+    monkeypatch.setattr(bot_ownership, 'time', SimpleNamespace(monotonic=lambda: now))
+    spot = SimpleNamespace(name='okx')
+    order = SimpleNamespace(client_order_id='new')
+    owner._observe_order_pressure({'http_status': 403})
+    assert owner._entry_delay(spot, order) == pytest.approx(.5)
+    assert owner._entry_delay(SimpleNamespace(name='okx_perpetual'), SimpleNamespace(position=PositionAction.CLOSE)) == 0
+    assert owner._entry_delay(spot, order) == pytest.approx(.6)
+    with monkeypatch.context() as patch:
+        patch.setattr('hummingbot.core.cleanup_authority.current_cleanup_scope', lambda: 'cleanup')
+        assert owner._entry_delay(spot, order) == 0
+    now += 2
+    assert owner._entry_delay(spot, order) == 0

@@ -4203,3 +4203,26 @@ async def test_spot_mark_never_counts_locked_funds_or_bypasses_order_uncertainty
             assert market._poll_notifier.is_set()
         assert market.frozen_quote_observation is None
         assert owner.spot_outflow.projection.reserved() == Decimal('5.05')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('upl, band', [
+    ('-10.000000000001', 'below_1e-8'), ('-9.99999999', 'below_1e-4'),
+    ('-10.0001', 'below_cent'), ('-10.01', 'cent_or_more'), ('-11.5', 'cent_or_more'),
+])
+async def test_mark_conflict_reports_only_magnitude_band_and_keeps_the_signed_gate(caplog, upl, band):
+    from test.hummingbot.connector.okx_lifecycle_replay import managed_spot_book, mark_rows
+
+    from hummingbot.logger.service_logging import ServiceFormatter
+
+    original, changed = mark_rows(1000, 'hold_negative')
+    with managed_spot_book() as (market, _):
+        await read_wallet(market, 1100, original)
+        await private_account_update(market, dict(uTime='1200', details=[dict(changed, upl=upl)]))
+        assert_quote_blocked(market)
+        record = next(r for r in caplog.records if getattr(r, 'event', '') == 'okx_wallet_recheck')
+        logged = json.loads(ServiceFormatter('json', {}).format(record))
+        assert logged['wallet_mark_recheck_reason'] == 'mark_pnl_conflict'
+        assert logged['wallet_mark_gap_band'] == band
+        assert logged['wallet_mark_upl_changed'] == (upl != original['upl'])
+        assert upl not in str(logged) and original['upl'] not in str(logged)

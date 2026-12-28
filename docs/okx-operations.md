@@ -976,8 +976,11 @@ A timed session, HALT, incomplete scope or unverified owner prevents interventio
 Every 30 seconds the supervisor checks for one to eight unresolved Spot maker
 orders after escalation to operator review. The most recent read for each
 order must be inconclusive due to absence. A temporary read failure keeps
-the batch waiting. Stop withdraws remaining quotes. Check and Reset each
-verify the entire checkpoint and exact order set. A late ACK, fill, open
+the batch waiting. Before Stop, the supervisor checks the exact pending set,
+each receipt and the time window of every send against the reviewed checkpoint.
+An unsupported reply or an unsettled send keeps the whole batch waiting.
+Stop withdraws remaining quotes. Check and Reset each verify the entire
+checkpoint and exact order set. A late ACK, fill, open
 order, changed scope or additional repair blocks the batch. Start restores
 the same fixed profile or random selection policy only after confirming
 all reviewed orders have been resolved.
@@ -992,8 +995,15 @@ and `order_recovery_interrupted` if the session remains stopped. The
 scope and scheduled retries. Earlier owners may publish only `order_id`.
 
 Two busy order responses (OKX 50013 or HTTP 503) within two seconds briefly
-pace new entries before intent admission. Cancellation, cleanup and closing
-orders remain available. The original POST is never retried by this mechanism.
+pace new entries before intent admission. A single order HTTP 403 triggers
+the same pacing immediately. Cancellation, cleanup and closing orders remain
+available. The original POST is never retried by this mechanism.
+
+A bare HTTP 403 or 504 response carries no confirmed order outcome. Keep
+the reservation until exact-order, history, open-order, fill and exposure
+checks have all succeeded. If a previous Check already failed and the
+session is stopped, use a fresh Check for the complete pending set on the
+updated revision. A failed supervisor attempt cannot authorize a restart.
 
 The admin status field `order_recovery_supervisor` identifies an active
 Stop-to-Start attempt on the responding API process and the reported session.

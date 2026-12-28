@@ -1624,8 +1624,9 @@ same `uncertain_order_id` to Check and Reset.
 
 This scope covers managed OKX cash post-only BUY and SELL orders with an expired
 authenticated request deadline and a durable 50013 response without an order
-acknowledgment. A BUY or SELL with a durable send attempt and no transport
-receipt can also be reviewed in its original stopped session. The service
+acknowledgment. A BUY or SELL with a durable send attempt and a missing
+receipt or a bare HTTP 403 or 504 can also be reviewed in its original
+stopped session. These statuses alone cannot establish rejection. The service
 requires a reviewed financial checkpoint predating the send, waits through a
 60-second settlement grace period, and limits the attempt age to less than
 six days. Check and Reset each verify open orders, journaled fills, exposure,

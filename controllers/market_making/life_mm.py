@@ -2108,7 +2108,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if self._inventory_floor is not None:
                 actions.sort(key=lambda action: action.executor_config.level_id != self._inventory_floor.level_id)
             if rebuilding:
-                staged = set()
+                staged = {}
+                deferred_fills = []
                 ready = []
                 for action in actions:
                     config = action.executor_config
@@ -2126,17 +2127,22 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             for index, action in enumerate(actions):
                 candidate = action.executor_config
                 if rebuilding and candidate.side in staged and not self._requote.is_handoff(candidate):
-                    self._quote_reason('wallet_requote_wait', candidate.side, level_id=candidate.level_id)
+                    if self._has_fill_priority(candidate, now):
+                        deferred_fills.append(action)
+                    else:
+                        self._quote_reason('wallet_requote_wait', candidate.side, level_id=candidate.level_id)
                     continue
                 config = self._admit_candidate(connector, budget, candidate,
                                                first_limit=first_limit if index == 0 else None)
                 if config is None:
                     continue
                 if rebuilding:
-                    staged.add(config.side)
+                    staged[config.side] = len(accepted)
                 if config is not action.executor_config:
                     action = action.model_copy(update={'executor_config': config})
                 accepted.append(action)
+            if rebuilding and deferred_fills:
+                self._prioritize_paced_fills(connector, budget, accepted, staged, deferred_fills, now)
             if pace and accepted:
                 accepted = self._stage_spot_depth(connector, accepted)
             for action in accepted:
@@ -2166,6 +2172,26 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return counts[side]
 
         actions.sort(key=turn)
+
+    def _has_fill_priority(self, config, now):
+        return self._inventory_floor is None and self._spot_fill_priority.get((config.side, config.level_id), 0) > now
+
+    def _prioritize_paced_fills(self, connector, budget, accepted, staged, deferred, now):
+        # Only exchange places within an ordinary paced slot. The nearer quote
+        # and the other side must already be funded, even if depth is tight.
+        for action in deferred:
+            entry = action.executor_config
+            index = staged[entry.side]
+            scheduled = accepted[index].executor_config
+            if not self._requote.is_handoff(scheduled) and not self._has_fill_priority(scheduled, now):
+                trial = copy(budget)
+                fitted = self._admit_candidate(connector, trial, entry)
+                if fitted is not None and fitted.amount == entry.amount:
+                    # Account for both substitutions against one allocation.
+                    budget = trial
+                    accepted[index] = action
+                    entry = scheduled
+            self._quote_reason('wallet_requote_wait', entry.side, level_id=entry.level_id)
 
     def _stage_spot_depth(self, connector, actions):
         """Rebuild deferred levels from fresh inputs as the last batch opens."""
@@ -2203,7 +2229,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             for side in {key[0] for key in self._spot_fill_priority}:
                 slots = [i for i, action in enumerate(actions) if action.executor_config.side == side]
                 ranked = sorted((actions[i] for i in slots),
-                                key=lambda a: (side, a.executor_config.level_id) not in self._spot_fill_priority)
+                                key=lambda a: not self._has_fill_priority(a.executor_config, now))
                 for index, action in zip(slots, ranked):
                     actions[index] = action
         for action in actions[room:]:

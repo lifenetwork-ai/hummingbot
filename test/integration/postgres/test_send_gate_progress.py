@@ -1955,3 +1955,29 @@ def test_missing_tracker_with_a_durable_send_marker_still_requires_reconciliatio
     assert owned.store.read()['recovery_state']['halt']
     with owned.manager.get_new_session() as db:
         assert db.get(SubmissionAttempt, 'order-1').state == 'possibly_sent'
+
+
+@pytest.mark.parametrize("body, reviewable", [
+    ("<html>Forbidden</html>", True),
+    ({"code": "", "data": []}, True),
+    ({"code": "0", "data": []}, False),
+    ({"data": [{"ordId": "first"}, {"ordId": "second"}]}, False),
+    ({"data": {"ordId": "unexpected"}}, False),
+    ({"ordId": "outside-data"}, False),
+    ({"result": {"ordId": "nested"}}, False),
+    ([{"ordId": "not-an-envelope"}], False),
+])
+def test_403_transport_receipt_never_discards_ambiguous_order_data(owned, body, reviewable):
+    from hummingbot.model.recovery_uncertain import receipt_kind
+
+    identity = 'receipt-403'
+    intent(owned, identity)
+    seed_sent_attempt(owned, identity)
+    request = SimpleNamespace(url='https://offline.invalid' + ORDER_PATH, data=json.dumps({'clOrdId': identity}))
+    response = SimpleNamespace(status=403, json=AsyncMock(return_value=body))
+    owned.loop.run_until_complete(owned.owner.record_transport_receipt(request, response))
+    with owned.manager.get_new_session() as db:
+        attempt = db.get(SubmissionAttempt, identity)
+        assert attempt.state == 'possibly_sent'
+        assert (receipt_kind(identity, 'PendingSell', attempt.receipt) == 'transport') is reviewable
+        assert 'Forbidden' not in str(attempt.receipt)

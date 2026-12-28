@@ -723,10 +723,12 @@ with technical HALT removal. Receipts/context, financial fills/positions/costs,
 credentials, risk limits and peaks remain unchanged; success stays stopped.
 The generic terminal-metadata route requires a venue order ID and positive
 cancellation evidence. For a stopped, non-halted session, an admin may review
-one exact expired Spot order with `uncertain_order_id` on Check and Reset. The
-bound order intent, original OKX deadline and any 50013 receipt must agree with
-the current tracker and account. A SELL can also qualify when the durable send
-has no receipt. The reviewed checkpoint must precede the send.
+an expired Spot order with `uncertain_order_id` or the complete batch of
+two to eight orders with `uncertain_order_ids` on Check and Reset. The bound
+order intent, original OKX deadline and any 50013 receipt must agree with
+the current tracker and account. A BUY or SELL may also qualify with a missing
+receipt or bare HTTP 403 or 504 without a venue code or order data. A malformed
+order envelope blocks review. The reviewed checkpoint must precede every send.
 Two full checkpoint fill scans plus open-order and position checks cover
 exchange effects. Exact-order and bounded order-history reads are repeated
 around the final proof. Any order record or conflicting financial evidence

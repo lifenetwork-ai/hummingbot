@@ -1,6 +1,7 @@
 """Owner adapter for spot cashflow; recorder rows remain the only fill ledger."""
 import asyncio
 import logging
+from collections import deque
 from contextlib import contextmanager
 from decimal import Decimal
 from functools import partial
@@ -693,50 +694,76 @@ class SpotOutflowGuard:
             if order.is_done:
                 self.mark_terminal_pending(client_id)
 
-    async def _live_proofs(self, candidates, verify, can_join):
-        """Fill idle slots during the initial live reads. Each slot takes at most one order."""
+    async def _live_proofs(self, candidates, verify, can_join, followup_limit):
+        """Reuse idle workers across bounded batches without retrying an identity."""
         from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS, run_recovery_workers
 
-        remaining = len(candidates)
+        ready = deque(candidates)
         claimed = set(candidates)
+        active = 0
         arrival = self._terminal_arrival = asyncio.Event()
+        remaining_turns = len(range(0, followup_limit, TERMINAL_BATCH_SIZE))
 
-        async def worker(slot):
-            nonlocal remaining
-            if slot < len(candidates):
-                try:
-                    await verify(candidates[slot])
-                finally:
-                    remaining -= 1
-                    if not remaining:
-                        arrival.set()
-                return
-            while remaining and can_join():
-                # Claim without yielding. A duplicate notification cannot start
-                # a second proof, even if a sibling is still recording.
-                for identity in self.terminal_pending:
-                    if identity not in claimed:
-                        claimed.add(identity)
-                        await verify(identity)
+        def replenish():
+            nonlocal followup_limit, remaining_turns
+            if not can_join():
+                return False
+            # Late arrivals can fill the original worker slots. Additional
+            # batches spend the same per-poll turn and ladder budgets, even
+            # when a single proof outlives every other worker.
+            spare = max(0, MAX_RECOVERY_WORKERS - len(claimed)) if active else 0
+            limit = spare or (min(TERMINAL_BATCH_SIZE, followup_limit) if remaining_turns else 0)
+            if not limit:
+                return False
+            fresh = (key for key in self.terminal_pending if key not in claimed)
+            ready.extend(islice(fresh, limit))
+            if ready:
+                claimed.update(ready)
+                if not spare:
+                    followup_limit -= len(ready)
+                    remaining_turns -= 1
+            return True
+
+        async def worker(_):
+            nonlocal active
+            while True:
+                # A peer may have failed or the owner stopped since these
+                # optional reads were queued. Leave them for the next poll.
+                if ready and ready[0] not in candidates and not can_join():
+                    return
+                if not ready:
+                    if not replenish():
                         return
-                arrival.clear()
-                await arrival.wait()
+                    if not ready:
+                        if not active:
+                            return
+                        arrival.clear()
+                        await arrival.wait()
+                        continue
+                identity = ready.popleft()
+                active += 1
+                try:
+                    await verify(identity)
+                finally:
+                    active -= 1
+                    if not active:
+                        arrival.set()
 
         try:
-            await run_recovery_workers(range(min(MAX_RECOVERY_WORKERS, TERMINAL_BATCH_SIZE)), worker)
+            await run_recovery_workers(range(MAX_RECOVERY_WORKERS), worker)
         finally:
             self._terminal_arrival = None
 
     async def reconcile_terminal(self, *, all_orders=False, deferred=(), retry_deadline=None, can_join=None,
-                                 batch_limit=TERMINAL_BATCH_SIZE):
+                                 followup_limit=0):
         """Reconcile a bounded batch and report when it drains terminal work."""
-        from hummingbot.core.automatic_recovery import MAX_RECOVERY_WORKERS, run_recovery_workers
+        from hummingbot.core.automatic_recovery import run_recovery_workers
 
         for client_id, (_, order) in self.orders.items():
             if order.is_done or all_orders:
                 self.mark_terminal_pending(client_id)
         candidates = tuple(islice((identity for identity in self.terminal_pending if identity not in deferred),
-                                  MAX_FILLS if all_orders else min(TERMINAL_BATCH_SIZE, batch_limit)))
+                                  MAX_FILLS if all_orders else TERMINAL_BATCH_SIZE))
         confirm = self._confirm if retry_deadline is None else partial(self._confirm, retry_deadline=retry_deadline)
 
         async def verify(client_id):
@@ -761,8 +788,8 @@ class SpotOutflowGuard:
             self._forget_terminal_order(client_id)
 
         if (can_join is not None and not all_orders and not deferred and retry_deadline is None
-                and 0 < len(candidates) < min(MAX_RECOVERY_WORKERS, TERMINAL_BATCH_SIZE)):
-            await self._live_proofs(candidates, verify, can_join)
+                and candidates):
+            await self._live_proofs(candidates, verify, can_join, followup_limit)
         elif candidates:
             await run_recovery_workers(candidates, verify)
         if all_orders and set(self.terminal_pending) - set(deferred):

@@ -312,3 +312,22 @@ async def test_fill_priority_does_not_survive_expiry_or_session_revocation(monke
     first = await state.run()
     assert first[0].executor_config.level_id == 'buy_0'
     assert not controller._spot_fill_priority
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_rebuild_gives_the_next_paced_slot_to_a_filled_level_without_bypassing_waits(monkeypatch, side):
+    from hummingbot.strategy_v2.utils.mm_admission import SpotRequotePacing
+
+    state = await ladder(monkeypatch, buys=10 if side == TradeType.BUY else 0)
+    c = state.controller
+    filled = state.levels[-1].executor.config
+    c._remember_spot_fill(filled)
+    c._requote = SpotRequotePacing()
+    c._requote.withdrawn(state.levels[0].executor.config, 1)
+    state.levels.clear()
+    state.connector.in_flight_orders.clear()
+    wave = await state.run()
+    assert [a.executor_config.level_id for a in wave if a.executor_config.side == side] == [filled.level_id]
+    assert not c._spot_fill_priority
+    assert not await state.run()  # A priority slot still consumes the normal pacing interval.

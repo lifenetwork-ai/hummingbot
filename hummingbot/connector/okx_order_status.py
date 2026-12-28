@@ -14,6 +14,7 @@ from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate
 _EXPIRED_ORDER_CODES = frozenset({"50036", "50037"})
 _PRICE_LIMIT_ORDER_CODES = frozenset({"51006", "51137", "51138"})
 OKX_RATE_LIMIT_CODE = '50011'
+REVIEWABLE_TRANSPORT_STATUSES = frozenset({403, 504})
 PRICE_LIMIT_RETRY_SECONDS = 5
 FILL_PAGE_SIZE = 100
 FILL_ARCHIVE_AGE_SECONDS = 2 * 86400
@@ -347,6 +348,22 @@ def cancel_status_code(response, order):
             or row.get('clOrdId') and row['clOrdId'] != order.client_order_id):
         raise IOError('OKX cancellation response does not match the requested order.')
     return code
+
+
+def submission_receipt(status, body):
+    """Keep the bounded venue evidence. Never collapse ambiguous rows into an empty reply."""
+    receipt = {'http_status': status}
+    if isinstance(body, dict):
+        receipt['code'] = str(body.get('code', ''))[:32]
+        rows = body.get('data')
+        if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
+            receipt['order'] = {key: str(rows[0][key])[:128] for key in ('clOrdId', 'ordId', 'sCode') if key in rows[0]}
+        elif (rows not in (None, []) or any(key in body for key in ('clOrdId', 'ordId', 'sCode', 'order'))
+              or (status in REVIEWABLE_TRANSPORT_STATUSES and body.keys() - {'code', 'msg', 'data'})):
+            receipt['ambiguous_data'] = True
+    elif body is not None and not isinstance(body, str):
+        receipt['ambiguous_data'] = True
+    return receipt
 
 
 def order_rejection_reason(receipt, client_order_id):

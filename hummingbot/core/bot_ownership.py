@@ -30,6 +30,7 @@ from hummingbot.connector.okx_order_status import (
     OKXPriceLimitOrderRejection,
     price_recently_rejected,
     remember_rejected_price,
+    submission_receipt,
 )
 from hummingbot.connector.okx_order_terms import MAX_SIGNED_ORDER_LIFETIME_MS
 from hummingbot.connector.okx_position_evidence import cross_hold_compatible
@@ -1296,13 +1297,15 @@ class BotOwnership:
 
     def _observe_order_pressure(self, receipt):
         # This is pacing only. The original submission still needs durable proof.
-        if receipt.get('code') != '50013' and receipt.get('http_status') != 503:
+        forbidden = receipt.get('http_status') == 403
+        if not forbidden and receipt.get('code') != '50013' and receipt.get('http_status') != 503:
             return
         now = time.monotonic()
-        if self._last_busy_response is not None and now - self._last_busy_response <= 2:
+        if forbidden or (self._last_busy_response is not None and now - self._last_busy_response <= 2):
             if self._busy_until <= now:
-                logging.getLogger(__name__).warning('OKX busy burst. Spacing new entries.',
-                                                    extra=dict(event='order_entry_backoff', reason_code='okx_busy_burst'))
+                reason = 'okx_http_403' if forbidden else 'okx_busy_burst'
+                logging.getLogger(__name__).warning('Spacing new OKX entries after an order response.',
+                                                    extra=dict(event='order_entry_backoff', reason_code=reason))
             self._busy_until = now + 2
             self._next_entry = max(self._next_entry, now + .5)
         self._last_busy_response = now
@@ -1833,12 +1836,7 @@ class BotOwnership:
             body = await response.json()
         except (ValueError, TypeError):
             body = {}
-        receipt = {'http_status': response.status}
-        if isinstance(body, dict):
-            receipt['code'] = str(body.get('code', ''))[:32]
-            rows = body.get('data')
-            if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
-                receipt['order'] = {key: str(rows[0][key])[:128] for key in ('clOrdId', 'ordId', 'sCode') if key in rows[0]}
+        receipt = submission_receipt(response.status, body)
         self._observe_order_pressure(receipt)
         loop = asyncio.get_running_loop()
         stored = loop.create_future()

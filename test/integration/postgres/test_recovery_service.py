@@ -16,7 +16,7 @@ from hummingbot.model.runtime_journal import SubmissionAttempt
 
 @pytest.mark.parametrize(
     'checkpoint_history,terminal_metadata,uncertain_count,pending_fills,sell_last,rollover_terminal,price_rejected,failed_start,'
-    'lost_buy_receipt,gateway_timeout',
+    'lost_buy_receipt,transport_status',
     [
         (False, False, 0, False, False, False, False, False, False, False),
         (True, False, 0, False, False, False, False, False, False, False),
@@ -36,20 +36,23 @@ from hummingbot.model.runtime_journal import SubmissionAttempt
         pytest.param(True, False, 1, False, True, False, True, False, False, False, id='spot-sell-price-limit'),
         pytest.param(True, False, 1, False, True, False, True, True, False, False, id='halted-price-limit-after-failed-start'),
         pytest.param(True, False, 1, False, False, False, False, False, True, False, id='spot-buy-lost-receipt'),
-        pytest.param(True, False, 1, False, False, False, False, False, False, True, id='spot-buy-gateway-timeout'),
-        pytest.param(True, False, 1, False, True, False, False, False, False, True, id='spot-sell-gateway-timeout'),
-        pytest.param(True, False, 1, True, True, False, False, False, False, True, id='spot-sell-gateway-timeout-with-recovered-buy-fill'),
+        pytest.param(True, False, 1, False, False, False, False, False, False, 504, id='spot-buy-gateway-timeout'),
+        pytest.param(True, False, 1, False, True, False, False, False, False, 504, id='spot-sell-gateway-timeout'),
+        pytest.param(True, False, 1, True, True, False, False, False, False, 504, id='spot-sell-gateway-timeout-with-recovered-buy-fill'),
+        pytest.param(True, False, 3, False, True, False, False, False, False, 403, id='spot-three-sells-http-403'),
+        pytest.param(True, False, 1, False, False, False, False, False, False, 403, id='spot-buy-http-403'),
     ],
 )
 def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         pg_engine, tmp_path, monkeypatch, checkpoint_history, terminal_metadata, uncertain_count, pending_fills, sell_last,
-        rollover_terminal, price_rejected, failed_start, lost_buy_receipt, gateway_timeout):
+        rollover_terminal, price_rejected, failed_start, lost_buy_receipt, transport_status):
     uncertain = bool(uncertain_count)
     batch = uncertain_count > 1
-    buy_without_response = lost_buy_receipt or (gateway_timeout and not sell_last)
+    buy_without_response = lost_buy_receipt or (transport_status and not sell_last)
     deferred_fills = pending_fills and uncertain
     rollover_halt = bool(rollover_terminal)
     halted_batch = rollover_halt and batch
+    all_sells = halted_batch or (batch and sell_last and bool(transport_status))
     halted_review = rollover_halt or failed_start
     prepared = terminal_metadata == 'prepared'
     terminal_count = (1 if pending_fills else 5) if terminal_metadata else 0
@@ -97,7 +100,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                 seeded = seed_uncertain(RecoveryStore(state), existing_binding=True, api_key='RECOVERY-CANARY-API',
                                         count=uncertain_count, sell_last=sell_last,
                                         lost_receipt=lost_buy_receipt or sell_last and (not batch or halted_batch),
-                                        pending_fills=pending_fills, all_sells=halted_batch)
+                                        pending_fills=pending_fills, all_sells=all_sells)
                 if pending_fills:
                     seeded, filled = seeded
                     identities = [seeded, *filled]
@@ -109,10 +112,10 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
                     with pg_engine.begin() as db:
                         db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == seeded).values(
                             receipt=dict(http_status=200, code='1', order=dict(clOrdId=seeded, ordId='', sCode='51138'))))
-                elif gateway_timeout:
+                elif transport_status:
                     with pg_engine.begin() as db:
-                        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == seeded).values(
-                            receipt=dict(http_status=504, code='')))
+                        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id.in_(reviewed_ids)).values(
+                            receipt=dict(http_status=transport_status, code='')))
                 if pending_fills:
                     from test.integration.postgres.test_recovery_pending_fills import pending_native_fills
                     with pg_engine.connect() as db:
@@ -263,7 +266,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
         if uncertain:
             preview = check['proposed_uncertain_orders'] if batch else [check['proposed_uncertain_order']]
             assert [item['id'] for item in preview] == reviewed_ids
-            sell_count = uncertain_count if halted_batch else int(sell_last)
+            sell_count = uncertain_count if all_sells else int(sell_last)
             expected_statuses = ['PendingBuy'] * (uncertain_count - sell_count) + ['PendingSell'] * sell_count
             assert [item['before'] for item in preview] == expected_statuses
             assert [item['side'] for item in preview] == [value.removeprefix('Pending').upper() for value in expected_statuses]
@@ -372,7 +375,7 @@ def test_supervised_review_confirm_retry_and_restart_stay_stopped(
             repairs = [event for event in audit['items'] if event['action'] == 'recovery_order_repaired']
             assert sorted(event['target_id'] for event in repairs) == reviewed_ids
             assert all(event['actor_role'] == 'admin' for event in repairs)
-            if rollover_halt or lost_buy_receipt or gateway_timeout:
+            if rollover_halt or lost_buy_receipt or transport_status:
                 assert all(event['reason_code'] == 'operator_reviewed_transport_absence' for event in repairs)
             if rollover_halt:
                 assert any(event['action'] == 'recovery_reset_completed'

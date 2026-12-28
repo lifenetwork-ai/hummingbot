@@ -302,6 +302,7 @@ class RecoveryStore:
         from sqlalchemy.orm import Session
 
         from hummingbot.model.checkpoint_recovery import reviewed_anchor
+        from hummingbot.model.recovery_uncertain import require_send_window
         from hummingbot.model.runtime_journal import RuntimeCheckpoint, environment_identity
 
         try:
@@ -311,7 +312,8 @@ class RecoveryStore:
         if not identities:
             return False
         with self._snapshot_connection() as connection, Session(bind=connection) as session:
-            if not self._uncertain_orders_pending(connection, identities):
+            pending = self._pending_attempts(connection, identities)
+            if not pending:
                 return False
             state = self._state(connection)
             if state['config_type'] != 'mm-session' or not state['config_file_path']:
@@ -320,23 +322,34 @@ class RecoveryStore:
             if checkpoint is None or checkpoint.payload.get('environment') != environment_identity():
                 return False
             anchor = reviewed_anchor(connection, state, checkpoint)
-            return anchor is not None and connection.scalar(select(func.count()).select_from(Order).where(
-                Order.id.in_(identities), Order.creation_timestamp > anchor['verified_at_ms'])) == len(identities)
+            if anchor is None:
+                return False
+            now = int(state['database_now'].timestamp() * 1000)
+            try:
+                for row in pending:
+                    require_send_window(row, row['deadline_ms'], anchor, now)
+            except RecoveryBlocked:
+                return False
+            return True
 
     def uncertain_orders_pending(self, identities):
         with self.engine.connect() as connection:
-            return self._uncertain_orders_pending(connection, identities)
+            return bool(self._pending_attempts(connection, identities))
 
     @staticmethod
-    def _uncertain_orders_pending(connection, identities):
-        from hummingbot.model.recovery_uncertain import PENDING_STATUS
+    def _pending_attempts(connection, identities):
+        from hummingbot.model.recovery_uncertain import receipt_kind
         from hummingbot.model.runtime_journal import SubmissionAttempt
-        rows = connection.execute(select(Order.id, Order.market, Order.last_status, Order.exchange_order_id,
-                                         SubmissionAttempt.state).outerjoin(SubmissionAttempt, SubmissionAttempt.order_id == Order.id)
-                                  .where(Order.creation_pending.is_(True)).limit(len(identities) + 1)).all()
-        return {row.id for row in rows} == set(identities) and all(
-            row.market == 'okx' and row.last_status in PENDING_STATUS.values()
-            and row.exchange_order_id is None and row.state == 'uncertain' for row in rows)
+        rows = connection.execute(select(
+            Order.id, Order.market, Order.last_status, Order.exchange_order_id, Order.creation_timestamp,
+            Order.last_update_timestamp, SubmissionAttempt.state, SubmissionAttempt.receipt, SubmissionAttempt.deadline_ms,
+        ).outerjoin(SubmissionAttempt, SubmissionAttempt.order_id == Order.id)
+            .where(Order.creation_pending.is_(True)).limit(len(identities) + 1)).mappings().all()
+        if (len(rows) != len(identities) or {row.id for row in rows} != set(identities)
+                or any(row.market != 'okx' or row.exchange_order_id is not None or row.state != 'uncertain'
+                       or receipt_kind(row.id, row.last_status, row.receipt) is None for row in rows)):
+            return []
+        return rows
 
     @staticmethod
     def _same_owner(state, private):
@@ -915,7 +928,7 @@ class RecoveryStore:
         apply_changes(connection, candidates, timestamp)
         events = []
         for candidate, change in zip(candidates, changes):
-            missing = candidate.get('transport_receipt_missing') or candidate.get('receipt_http_status') == 504
+            missing = candidate.get('transport_receipt_missing') or 'receipt_http_status' in candidate
             events.append(dict(target_id=change['id'],
                                reason_code='operator_reviewed_transport_absence' if missing else reason,
                                details=dict(order_id=change['id'], pair=change['pair'], amount=change['amount'],

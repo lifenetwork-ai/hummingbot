@@ -4,7 +4,11 @@ from functools import cache, partial
 from sqlalchemy import exists, func, select, tuple_, update
 
 from hummingbot.connector import okx_order_terms
-from hummingbot.connector.okx_order_status import OKXPriceLimitOrderRejection, order_rejection_reason
+from hummingbot.connector.okx_order_status import (
+    REVIEWABLE_TRANSPORT_STATUSES,
+    OKXPriceLimitOrderRejection,
+    order_rejection_reason,
+)
 from hummingbot.core.automatic_recovery import eligible
 from hummingbot.core.data_type.in_flight_order import InFlightOrder
 from hummingbot.core.recovery import (
@@ -29,6 +33,42 @@ PENDING_STATUS = {'BUY': 'PendingBuy', 'SELL': 'PendingSell'}
 def _require(condition):
     if not condition:
         raise RecoveryBlocked('recovery_uncertain_order_scope')
+
+
+def receipt_kind(identity, pending_status, receipt):
+    """Classify eligibility for independent review, never the outcome of a POST."""
+    if pending_status not in PENDING_STATUS.values():
+        return None
+    if receipt is None:
+        return 'missing'
+    if not isinstance(receipt, dict) or type(receipt.get('http_status')) is not int:
+        return None
+    status = receipt['http_status']
+    bare = receipt.keys() <= {'http_status', 'code'}
+    if status in REVIEWABLE_TRANSPORT_STATUSES:
+        # A bare transport response has no venue outcome. Even an empty order
+        # object or an unrecognized field must not pass as a bare response.
+        if bare and receipt.get('code', '') == '':
+            return 'transport'
+        return None
+    if order_rejection_reason(receipt, identity) == OKXPriceLimitOrderRejection.reason_code:
+        return 'price_rejected'
+    statuses = (200, 429, 500, 503) if pending_status == PENDING_STATUS['SELL'] else (429, 500, 503)
+    if bare and status in statuses and receipt.get('code') == '50013':
+        return 'busy'
+    return None
+
+
+def require_send_window(order, deadline, anchor, now):
+    """The youngest send must settle before the supervisor can stop a session."""
+    created = order['creation_timestamp']
+    _require(type(deadline) is int and anchor['verified_at_ms'] < created <= deadline
+             and created <= order['last_update_timestamp'] <= now
+             and deadline - created <= 60_000)
+    if now - created >= ORDER_HISTORY_AGE_MS:
+        raise RecoveryBlocked('recovery_history_window_exceeded')
+    if now - deadline < SETTLEMENT_GRACE_MS:
+        raise RecoveryBlocked('recovery_uncertain_order_wait')
 
 
 def _step_event(db, bot_id, session_id, generation, *, step=None, after=None, profile=None):
@@ -198,23 +238,13 @@ def _candidate(db, state, bindings, checkpoint, anchor, order, attempt, tracker_
     _require(side in PENDING_STATUS and order['last_status'] == PENDING_STATUS[side] and order['exchange_order_id'] is None
              and order['order_type'] == 'LIMIT_MAKER' and order['position'] == 'NIL'
              and not order['position_applied'] and not order['cleanup_operation_id'])
-    price_rejected = order_rejection_reason(receipt, identity) == OKXPriceLimitOrderRejection.reason_code
+    kind = receipt_kind(identity, order['last_status'], receipt)
+    _require(kind is not None)
     if halted_rollover:
         _require(side == 'SELL' and receipt is None)
-    statuses = (200, 429, 500, 503) if side == 'SELL' else (429, 500, 503)
-    # A bare gateway timeout carries no venue order outcome. The journaled
-    # send window and independent venue proof still apply in full.
-    gateway_timeout = (isinstance(receipt, dict) and receipt.get('http_status') == 504
-                       and receipt.get('code', '') == '' and 'order' not in receipt)
-    _require(price_rejected or receipt is None or gateway_timeout or (isinstance(receipt, dict)
-             and receipt.get('code') == '50013' and receipt.get('http_status') in statuses and not receipt.get('order')))
     created, deadline = order['creation_timestamp'], attempt['deadline_ms']
     now = int(state['database_now'].timestamp() * 1000)
-    # The authenticated journaled deadline caps when this POST can first be
-    # processed. Follow-up financial proof must cover its entire lifetime.
-    _require(type(deadline) is int and anchor['verified_at_ms'] < created <= deadline
-             and created <= order['last_update_timestamp'] <= now
-             and deadline - created <= 60_000)
+    require_send_window(order, deadline, anchor, now)
     session = state['mm_session'] or {}
     if session.get('status') == 'expired':
         # Expiry stops the current session. A retained BUY still needs its original session's send window below.
@@ -223,17 +253,13 @@ def _candidate(db, state, bindings, checkpoint, anchor, order, attempt, tracker_
                  and type(expires) in (int, float) and decimal(expires) * 1000 <= now)
     else:
         _require(session.get('status') == 'stopped')
-    if now - created >= ORDER_HISTORY_AGE_MS:
-        raise RecoveryBlocked('recovery_history_window_exceeded')
     if failed_start or context['session'][0] != session.get('id'):
         if failed_start:
-            _require(side == 'SELL' and price_rejected)
+            _require(side == 'SELL' and kind == 'price_rejected')
         else:
             _require(side == 'BUY' and not state['recovery_state'].get('halt'))
         session = _previous_stopped_session(db, state, context['session'], created, deadline, failed_start=failed_start)
     _require(_matches_session_window(step_event, session, context['session'], created, deadline))
-    if now - deadline < SETTLEMENT_GRACE_MS:
-        raise RecoveryBlocked('recovery_uncertain_order_wait')
     amount, price = decimal(order['amount']), decimal(order['price'])
     pair = order['symbol']
     _require(amount > 0 and price > 0 and pair == f"{order['base_asset']}-{order['quote_asset']}")
@@ -251,8 +277,8 @@ def _candidate(db, state, bindings, checkpoint, anchor, order, attempt, tracker_
                      credential_fingerprint=context['credential_fingerprint'])
     if side == 'BUY' and receipt is None:
         candidate['transport_receipt_missing'] = True
-    if gateway_timeout:
-        candidate['receipt_http_status'] = 504
+    if kind == 'transport':
+        candidate['receipt_http_status'] = receipt['http_status']
     return candidate
 
 

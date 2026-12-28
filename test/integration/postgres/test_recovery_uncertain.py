@@ -720,3 +720,46 @@ def test_preflight_requires_exact_batch_after_anchor(recovering, monkeypatch, al
     with store.engine.begin() as db:
         db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == identities[-1]).values(state='terminal'))
     assert not store.has_reviewed_order_anchor(tuple(identities))
+
+
+@pytest.mark.parametrize('receipt, allowed', [
+    ({'http_status': 403}, True),
+    ({'http_status': 403, 'code': ''}, True),
+    ({'http_status': 403, 'code': '0'}, False),
+    ({'http_status': 403, 'code': '50013'}, False),
+    ({'http_status': 403, 'order': {}}, False),
+    ({'http_status': 403, 'ordId': '123'}, False),
+    ({'http_status': 403.0}, False),
+    ({'http_status': 502}, False),
+    ({'http_status': 504, 'order': {'ordId': '123'}}, False),
+    ({'http_status': 429, 'code': '50011'}, False),
+])
+def test_one_unsupported_receipt_blocks_entire_batch_before_stop_and_during_check(recovering, monkeypatch, receipt, allowed):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    ids = seed_uncertain(store, count=3, all_sells=True)
+    with store.engine.begin() as db:
+        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == ids[1]).values(receipt=receipt))
+    assert store.has_reviewed_order_anchor(ids) is allowed
+    assert store.uncertain_orders_pending(ids) is allowed
+    if allowed:
+        snapshot = store.operation_snapshot({'uncertain_order_ids': ids})
+        assert snapshot['uncertain_orders'][1]['receipt_http_status'] == 403
+    else:
+        with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_scope'):
+            store.operation_snapshot({'uncertain_order_ids': ids})
+
+
+def test_preflight_waits_for_the_youngest_send_in_the_batch(recovering, monkeypatch):
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
+    store, _ = recovering
+    ids = seed_uncertain(store, count=3, all_sells=True)
+    with store.engine.begin() as db:
+        recent = int(store._state(db)['database_now'].timestamp() * 1000) - 10000
+        db.execute(update(Order).where(Order.id == ids[-1]).values(creation_timestamp=recent, last_update_timestamp=recent))
+        db.execute(update(SubmissionAttempt).where(SubmissionAttempt.order_id == ids[-1]).values(deadline_ms=recent + 5000))
+    assert not store.has_reviewed_order_anchor(ids)
+    with pytest.raises(RecoveryBlocked, match='recovery_uncertain_order_wait'):
+        store.operation_snapshot({'uncertain_order_ids': ids})
