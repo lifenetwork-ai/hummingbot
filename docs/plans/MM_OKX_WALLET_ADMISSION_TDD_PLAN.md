@@ -1,6 +1,11 @@
 # OKX wallet evidence and order admission — implementation plan and checklist
 
-2026-12-28 · Proposed · Baseline `dev` at `1bf16332b` · Demo `00614-thw`
+2026-12-28 · Deployed to Demo, release verification in progress · Baseline `dev` at `1bf16332b` · Demo `00614-thw`
+
+[Evidence by phase](../../reports/performance/mm-okx-wallet-admission-evidence.md) records
+the failing cases, implementation commits, passing suites and limits of the
+measurements. Checked items describe tested behavior. Production admission
+continues to use the reference decision.
 
 **Goal.** Keep a change in USDT valuation from unnecessarily interrupting
 funded Spot quotes. Make the evidence required to keep, propose and send each
@@ -44,7 +49,7 @@ historical logs cannot prove which live rechecks meet those conditions.
 ## Design and boundaries
 
 Keep the current process, PostgreSQL journal and connector polling loop.
-Use one owner for each kind of fact. Proposed changes apply to managed OKX
+Use one owner for each kind of fact. These changes apply to managed OKX
 Spot. Test Perpetual, shared accounts, recovery and restart for compatibility.
 
 | Responsibility | Existing code to extend | Contract |
@@ -78,23 +83,23 @@ dispatch. A matching numeric balance cannot hide an intervening debit.
 
 ## Phase 1 — Attribute waits and withdrawals correctly
 
-- [ ] **Red.** Reproduce a mixed withdrawal where one level violates the
+- [x] **Red.** Reproduce a mixed withdrawal where one level violates the
   fee floor while a sibling needs wallet proof. Reproduce a denied extra BUY
   level with both sides still working, then a real loss of the last BUY.
   Include unknown eligibility and an interval crossing a minute boundary.
-- [ ] **Green.** In [engine diagnostics](../../hummingbot/core/engine_diagnostics.py)
+- [x] **Green.** In [engine diagnostics](../../hummingbot/core/engine_diagnostics.py)
   record the reason that started the evaluation separately from the reason
   each selected order must leave. Preserve the existing event and fields.
   Use bounded reason codes, opaque order references, side, stage and evidence
   versions. Update the [logging allowlist](../../hummingbot/logger/service_logging.py).
-- [ ] Attribute time to queued reads, REST, retries, database work and
+- [x] Attribute time to queued reads, REST, retries, database work and
   scheduling using observed intervals. Count overlaps once and leave
   unexplained time unassigned. Separate recheck events, actual signed reads,
   blocked submissions and confirmed cancellations.
-- [ ] In [liquidity reporting](../../hummingbot/core/mm_liquidity.py) expose
+- [x] In [liquidity reporting](../../hummingbot/core/mm_liquidity.py) expose
   working-side time, retained levels, blocked additions and unknown time
   side by side in diagnostics. Keep the current public coverage calculation.
-- [ ] Verify split batches with equal timestamps, duplicates, sequence gaps,
+- [x] Verify split batches with equal timestamps, duplicates, sequence gaps,
   restarts and reordered delivery in the [timing report](../../test/e2e/offline/quote_timing.py).
   Match by process, revision, owner, session and sequence. Never log raw
   orders, account IDs, balances or credentials.
@@ -119,26 +124,26 @@ the WS frame. Count actual mock balance requests as well as recheck decisions.
 For negative controls set WS `upl` to `-9.999999999999` or `availBal` to
 `79` in separate runs. Both controls must still require signed proof.
 
-- [ ] **Red.** Turn the review replay into a committed fixture in
+- [x] **Red.** Turn the review replay into a committed fixture in
   [OKX lifecycle replay](../../test/hummingbot/connector/okx_lifecycle_replay.py).
   Cross a mixed book, SELL-only, BUY-only and empty book with equal, rising
   and falling valuation residuals, a shortfall on either source, the exact
   upper bound, changed availability and changed order margin. Include the
   SELL-only case with zero margin. Use synthetic amounts and deterministic clocks.
-- [ ] Replay WS before, during and after REST, duplicate and tied timestamps,
+- [x] Replay WS before, during and after REST, duplicate and tied timestamps,
   late responses, omissions and A → B → A changes. Assert the same raw
   observation for the same feed regardless of book contents. Assert the
   resulting permissions separately.
-- [ ] **Green.** Move the order-dependent part of `_SpotMark.failure` out
+- [x] **Green.** Move the order-dependent part of `_SpotMark.failure` out
   of feed classification. Keep the original valuation evidence and the
   signed cash anchor. Preserve the existing decision by joining that evidence
   with the book in the policy layer. Keep a reference path for comparison.
-- [ ] Represent `open_buy_reservation` outcomes explicitly. Prove zero only
+- [x] Represent `open_buy_reservation` outcomes explicitly. Prove zero only
   if the current binding, owner, session, tracker and committed holds agree
   and no pending intent, lost ACK, cancellation, late fill or recovery
   obligation can contradict zero. An absent ledger, lookup failure or missing
   owner stays unknown. Proved zero alone never qualifies a differing mark.
-- [ ] Invalidate the projection on order, fill, scope or binding changes.
+- [x] Invalidate the projection on order, fill, scope or binding changes.
   Reuse existing reservations exactly once across pending, sent, frozen,
   partially filled and retiring orders. Check for double counting on restart.
 
@@ -149,22 +154,22 @@ outcomes before the new policy is enabled.
 
 ## Phase 3 — Apply one policy to each side and action
 
-- [ ] **Red.** Extend [Spot retention](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py)
+- [x] **Red.** Extend [Spot retention](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py)
   and [balance verification](../../test/hummingbot/core/test_balance_verifier.py).
   A funded resting SELL may survive a USDT recheck under the current rules.
   The same evidence cannot authorize a new SELL. Repeat with a BTC debit,
   a quote-denominated fee, inventory skew, pending fill, shared Perpetual
   wallet, changed owner and Stop.
-- [ ] **Green.** Extract a pure decision function shared by
+- [x] **Green.** Extract a pure decision function shared by
   [entry sizing](../../hummingbot/strategy_v2/utils/mm_admission.py),
   `_entry_budget`, `spot_quote_retention`, `native_entry_denial` and the
   owner gate. Give it an explicit action and side. Publish per-side missing
   dependencies instead of aborting both budgets on the first unavailable row.
-- [ ] Resolve spending, fee and policy dependencies before requesting a wait.
+- [x] Resolve spending, fee and policy dependencies before requesting a wait.
   Permit independent proposal calculations without treating a calculation
   as permission to send. Keep the current send restrictions in force while
   comparing the candidate. Missing mandatory evidence always blocks.
-- [ ] Compare the same fixture through the controller, inventory skew,
+- [x] Compare the same fixture through the controller, inventory skew,
   recorder, dispatch and recovery. Reuse the same rules for shared facts.
   Keep recovery checks, Perpetual margin, CLOSE and fill boundaries distinct.
 
@@ -183,31 +188,31 @@ inactive pending explicit review of the safety evidence.
 
 ## Phase 4 — Coordinate signed reads and protect the send boundary
 
-- [ ] **Red.** In [wallet polling tests](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py)
+- [x] **Red.** In [wallet polling tests](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py)
   combine a periodic refresh, multiple levels waiting on a currency, a
   delayed signed response and a fill received during I/O. Verify when one
   response suffices and when a further read is mandatory.
-- [ ] **Green.** Extend the existing serial reader. Carry the affected
+- [x] **Green.** Extend the existing serial reader. Carry the affected
   currencies, minimum account and currency clocks, required read start,
   fill checks and original deadline per need. Merge compatible requests
   within a connector. Preserve urgent reads, scheduled sweeps, fairness
   and independent Spot and Perpetual confirmation boundaries.
-- [ ] Make every waiter re-evaluate on wake. Preserve the original deadline
+- [x] Make every waiter re-evaluate on wake. Preserve the original deadline
   across requeues. A retry, newer frame or replay cannot restart a hold.
   No SQL transaction or writer slot may be held while waiting for REST.
-- [ ] **Red.** Inject a change before queuing, while waiting for the writer,
+- [x] **Red.** Inject a change before queuing, while waiting for the writer,
   during the marker commit and immediately before dispatch in
   [PostgreSQL send-gate tests](../../test/integration/postgres/test_send_gate_progress.py).
   Cover BUY and SELL, commit reply loss, expiry, owner loss and cancellation.
-- [ ] **Green.** Check relevant versions before taking the writer and again
+- [x] **Green.** Check relevant versions before taking the writer and again
   before recording the marker. If dependencies changed, release the slot
   and reevaluate within the existing budget. After the marker, repeat the
   full native checks. Do not yield between final proof and transport.
-- [ ] If the final check blocks, complete the existing durable unsent path
+- [x] If the final check blocks, complete the existing durable unsent path
   only with proof of no dispatch. Retain unknown outcomes for reconciliation.
   Never replay a marked identity. Verify exactly one durable outcome
   through retries, restart and delayed exchange acknowledgement.
-- [ ] Defer discretionary depth refreshes that would compete with a pending
+- [x] Defer discretionary depth refreshes that would compete with a pending
   wallet change only within existing refresh deadlines. Prioritize a missing
   eligible side. Never delay mandatory withdrawal, Stop or fill handling.
 
@@ -218,34 +223,46 @@ when PostgreSQL loses a commit reply.
 
 ## Phase 5 — Compare, roll out and verify
 
-- [ ] Run both decisions on the same immutable input. Initially the existing
+- [x] Run both decisions on the same immutable input. Initially the existing
   decision alone controls trading. Bound the comparison work and record
   dropped comparisons. The candidate must not schedule reads, write SQL,
   reserve funds, wake controllers or call transport during comparison.
-- [ ] Classify differences by side, action, old and new decision, blocking
+- [x] Classify differences by side, action, old and new decision, blocking
   dependency and evidence versions. Reproduce every unexplained difference
   locally. Treat any unsupported permission or release as a release blocker.
-- [ ] Run the focused suites below, all stable CI partitions, all PostgreSQL
-  shards, Cloud Run regression and all offline E2E shards against one clean
-  candidate. Include `spot-outflow`, `scoped-uncertainty`, `automatic-recovery`,
+- [x] Run the focused unit suites, all stable CI partitions and Cloud Run regression.
+- [x] Verify the focused PostgreSQL suite, all PostgreSQL shards and all
+  offline E2E shards against one clean candidate. Include `spot-outflow`, `scoped-uncertainty`, `automatic-recovery`,
   `pending-terminal-ws`, `rolling-refresh`, shared accounts and both reductions.
   Retain failure evidence and verify rollback with a distinct previous image.
-- [ ] Compare three paired load probes in alternating order with identical
-  inputs, then run the [full load and fault checks](../life-mm-load-tests.md).
+- [x] Verify [one through ten Spot levels](../../reports/performance/mm-okx-wallet-admission-evidence.md#paced-spot-ladder-replay)
+  with consecutive and spaced switches. Require every paced burst to be
+  complete and every venue order to match the same durable session and generation.
+- [x] Compare three paired load probes in alternating order with identical
+  inputs. [Probe results](../../reports/performance/mm-okx-wallet-admission-evidence.md#paired-diagnostic-probes) are inconclusive on overall wallet cost.
+- [x] Run the [full load and fault checks](../life-mm-load-tests.md).
+  The [isolated repeat](../../reports/performance/mm-okx-wallet-admission-evidence.md#isolated-repeat-with-faults)
+  passed all windows and faults. Earlier intermittent SQL timeouts remain documented.
   Include market switches, one to ten levels, late fills, HTTP timeouts,
   stale REST, restart and database outage. Check CPU, memory, loop lag,
   SQL query counts and connection wait alongside account reads.
-- [ ] On an approved Demo rollout verify the image digest, commit, traffic
-  and active owner. Introduce diagnostics first, then observation and
-  retention changes, then scheduling, and finally any reviewed change to
-  admission. Keep each step independently reversible.
+- [x] Verify the [Demo deployment](../../reports/performance/mm-okx-wallet-admission-evidence.md#demo-deployment)
+  against the image digest, commit, traffic and active owner.
+- [ ] Introduce diagnostics first, then observation and retention changes,
+  then scheduling, and finally any reviewed change to admission. Keep each
+  step independently reversible. The direct push to `dev` released the first
+  three groups together. Their separate effects on Demo remain unverified.
 - [ ] Compare complete 30-minute windows matched by revision, market,
   profile, depth, load, fill mix and outflow utilization. Report restricted
   periods separately. Require real fills and switches to qualify those
   paths. Mark sparse or incomplete comparisons inconclusive.
-- [ ] Record results, sample counts, exclusions and remaining uncertainty in
-  [performance reports](../../reports/performance/). Retire the comparison
-  path only after the acceptance checks and rollback rehearsal pass.
+  The [Demo observation](../../reports/performance/mm-okx-wallet-admission-evidence.md#demo-observations-after-recovery)
+  covers 39 fills and three switches, but the reference capture was interrupted.
+- [x] Record local results, sample counts, exclusions and remaining uncertainty in
+  [performance reports](../../reports/performance/mm-okx-wallet-admission-evidence.md).
+- [ ] Record rollout results and retire the comparison path only after the
+  acceptance checks and rollback rehearsal pass. Keep the reference decision
+  in control until wallet cost and latency are qualified.
 
 ### Acceptance and rollback
 

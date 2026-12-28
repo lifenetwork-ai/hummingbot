@@ -1,0 +1,419 @@
+# OKX Spot wallet admission verification
+
+2026-12-28 · Local and Demo verification of the [wallet admission plan](../../docs/plans/MM_OKX_WALLET_ADMISSION_TDD_PLAN.md)
+
+The baseline is `1bf16332b`. The comparison build is `c0f1f5da3`.
+Test groups overlap. Counts below describe individual runs and must not be
+added together. Replay amounts and clocks are synthetic. The Demo window in
+the plan predates this change and had no fills. It cannot qualify this build.
+
+## What the tests establish
+
+| Phase | Commit | Failing observation before the change | Result after the change |
+| --- | --- | --- | --- |
+| Attribution | `7c9348331` | Three failures. The trigger and depth sample were absent. Reserializing a split batch counted a duplicate. | 1,131 focused tests passed. Mixed reasons survive per level. A depth restriction with a working bid and a later missing bid are distinct. |
+| Obligations | `670eea08f` | The signed mark embedded the working book. A caller could not distinguish proved absence from missing evidence. | 3,081 focused tests and six signed-mark PostgreSQL tests passed. Thirty-two book and valuation combinations plus eight zero-margin SELL variants count mock GETs. Fifteen invalidation cases require unknown evidence. |
+| Decisions | `a3f02b803` | Eleven tests failed before the action policy and dual currency capture existed. Failure reading USDT suppressed the BTC observation. | 4,191 focused tests passed. Evidence for one side survives missing evidence for the other. A retention result or a sizing result cannot authorize a new order. |
+| Reads and send boundary | `14c2aea8c` | A periodic sweep duplicated the in-flight read. In both native directions the writer could reach the marker with a dispute that began during the authority SELECT. | 32 wallet polling tests, 136 admission checks and both injected PostgreSQL cases passed. The writer becomes available to the confirmation task. A second authority read precedes the only marker and dispatch. |
+| Side-by-side checks | `c0f1f5da3` | The comparison state was absent. | 4,253 focused tests passed. Twelve deliberately unsafe comparison results and one injected comparison exception left the hold, signed evidence and rejection intact. The comparison initiated zero API calls. |
+
+### How to interpret the evidence
+
+- [Attribution tests](../../test/hummingbot/core/test_quote_timing_report.py) check overlaps, unknown intervals, distinct bursts, reordering, session switches and owner restarts. A submit span and a first-write span have different endpoints. Use the per-process completion sequence to detect loss. Match the scoped order reference before attributing a withdrawal. A request to cancel does not establish that the venue confirmed it.
+- [Wallet intervals](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py) cover a 305 ms dispute with two reads. The deterministic split was 30 ms queued, 180 ms in REST and 95 ms between reads. For a read already in progress it was 0, 180 and 125 ms. Report SQL and scheduling separately when spans exist. Leave a residual unknown. Overlapping level time in `mm_working_depth` cannot be added to elapsed coverage time.
+- [The obligation matrix](../../test/hummingbot/connector/test_okx_wallet_obligations.py) uses the original signed cash anchor. With a verified positive BUY reservation, equal, rising and falling residuals inside the existing bounds avoid an extra read. Missing holds, shortfalls, the excluded upper bound, changed margin or availability still require a signed read. Even proved zero BUY exposure does not explain a changed frozen amount.
+- [Retention](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py) exercises pending fills, fee and price guards, skew, disputed currencies, expiry and Stop. [Balance verification](../../test/hummingbot/core/test_balance_verifier.py) checks a single sample per turn, a fresh native check and shared wallet resolution. Independent SELL sizing is a pure calculation only. The active send policy still requires both currencies.
+- [Native gate tests](../../test/integration/postgres/test_send_gate_progress.py) distinguish a pre-marker wait from a post-marker rejection. After the marker, only proof that the request was unsent permits local retirement. Unknown transport outcomes remain reserved for reconciliation.
+
+## Signed reads per coordinated sweep
+
+Ten consumers wait on the same disputed currency during one periodic sweep.
+The measurement counts calls to the signed balance endpoint in the replay.
+A status poll still runs. These counts cannot be extrapolated to live traffic.
+
+| Input | Baseline | Candidate |
+| --- | ---: | ---: |
+| In-flight response covers the original dispute | 2 | 1 |
+| Fill during the first read | 3 | 2 |
+
+A changed binding, expired budget, failed read or newer conflicting frame
+cannot use the original response as sufficient proof. A new request keeps
+the existing hold deadline. The rollback boundaries and guard conditions
+are in the plan. Leave the reference decision in control pending acceptance.
+
+## Local release checks
+
+The stable partitions ran under Python 3.13 on macOS, with the CI selectors
+and pytest options. All four XML files reported zero skips. Core passed
+6,155 tests, strategy 327, Strategy V2 2,883 and connectors 9,116. Combined
+coverage was 76.27%. Diff coverage against the baseline passed the 80% gate
+at 92% (24 uncovered lines out of 320). The offline service template check
+passed. The Cloud Run regression target passed 2,048 generated sequences and
+four groups of 238, 11, 4,604 and 4,388 tests. The local shell used the test
+timeouts without the outer GNU timeout wrapper used by Actions. After the
+test-only ladder change, core passed 6,156 tests with zero skips. Replacing
+the earlier core count gives 18,482 stable cases across the four groups.
+
+The initial local image was discarded before comparison. A restrictive file
+mode on the new module prevented the non-root service user from importing it.
+Both images were rebuilt from Git archives with standard checkout permissions.
+The service import and readability check passed in both images. The local
+image IDs start with `8d8f56263cc4` (baseline) and `b66f4aedc18d` (candidate).
+
+### Paired diagnostic probes
+
+Order was A/B, B/A, A/B. Each run used an independent offline venue, a
+PostgreSQL history of 100,000 rows, two application CPUs, 2 GiB, tracing
+and a 60-second measurement window. A is the baseline and B is the candidate.
+Each completed 1,200 admin reads and 60 valid fills with no budget violations
+or trace drops. All ran on an arm64 host emulating amd64 while other suites
+shared the machine. Use these as diagnostics only.
+
+| Pair | Build | Balance GETs | Positions GETs | Admin read p50 / p95 / p99 (ms) | SQL statements | Pool queue p95 (ms) | Loop lag p99 (ms) | Peak RSS (MiB) | CPU (s) |
+| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | A | 1 | 12 | 21.5 / 192.5 / 530.5 | 4,991 | 0.138 | 69.9 | 584.1 | 92.8 |
+| 1 | B | 3 | 13 | 19.2 / 185.9 / 528.1 | 4,963 | 0.137 | 30.0 | 582.9 | 69.2 |
+| 2 | B | 4 | 12 | 21.5 / 187.9 / 483.9 | 4,860 | 0.287 | 51.7 | 584.9 | 89.7 |
+| 2 | A | 3 | 12 | 17.5 / 163.2 / 375.8 | 4,942 | 0.121 | 35.0 | 583.8 | 71.6 |
+| 3 | A | 4 | 12 | 19.5 / 179.3 / 336.9 | 4,955 | 0.308 | 41.8 | 584.2 | 70.5 |
+| 3 | B | 1 | 12 | 15.9 / 190.2 / 658.9 | 4,733 | 0.168 | 53.8 | 586.6 | 87.6 |
+
+Balance and position counts use the venue request path and the probe's UTC
+start and end. Their sums agree with the load client's account counter.
+SQL, queue, loop and CPU are runtime snapshots with cumulative counters,
+including setup. CPU is cgroup usage in seconds. The three candidate logs
+contained 13 working-depth summaries. The baseline had no such event.
+
+**Result.** Both builds made eight signed balance reads across the three
+windows. Positions accounted for the additional read on B (37 versus 36).
+Candidate admin p95 was higher in two pairs. These samples cannot establish
+a general speedup or lower wallet cost. They lack the scoped engine spans
+needed to classify BUY/SELL submission latency, blocked sends and time from
+fill to durable OPEN. Those acceptance gates remain open.
+
+## PostgreSQL and offline Cloud Run checks
+
+All 2,940 collected PostgreSQL node IDs appeared once across four successful
+shard runs. Shard 1 took 20m27s on repeat, shard 2 took 29m02s, shard 3 took
+21m15s and shard 4 took 20m29s. The initial shard 1 reached 686 passes before
+the 30-minute watchdog. All 49 remaining tests passed separately before the
+complete shard rerun. No timeout was changed.
+
+An earlier targeted run passed 708 of 709. PostgreSQL terminated an idle
+transaction while `clone_pending` was seeding the `risk` case in
+`test_delayed_scoped_proof_never_overrides_a_newer_authority_or_failed_database`.
+The error preceded the delayed proof. All four variants passed on a separate
+run, and the original case also passed in the full shard. The failed run
+remains evidence of sensitivity to the local test environment. The complete
+focused suite then passed all 709 cases in 15m49s on the candidate.
+
+All 44 standard offline Cloud Run scenarios passed (15, 15, 14). This
+includes both perpetual reductions, automatic and scoped recovery, delayed
+terminal evidence, outflow, rolling refresh and profile switching. A separate
+upgrade scenario exercised handoff to the candidate and rollback to the
+baseline. The ledger and the additive fixture survived rollback. The local
+manifest digests started with `286a80c92271` and `9a4809c5b504` respectively.
+
+### Sustained load and faults
+
+The first 300-second warmup exceeded the 1,000 ms admin read p99 limit
+at 1,037 ms. The maximum sampled event-loop lag reached 1,627 ms. A separate
+fault run passed feed loss, owner restart, queued expiry, database delay and
+database failure. The full repeat used the same image and `--keep-going`,
+which collects the remaining windows while preserving a failed exit on any
+budget violation.
+
+| Repeat window | Valid fills | Admin read p95 / p99 (ms) | Budget result |
+| --- | ---: | ---: | --- |
+| Warmup, 300 s | 300 | 158 / 490 | Pass |
+| Mixed, 900 s | 900 | 197 / 661 | Pass |
+| Burst, 90 s | 90 | 733 / 1,548 | Over both limits. Auxiliary p99 was 1,439 ms |
+| Soak, 3,600 s | 3,594 | 139 / 445 | Pass |
+
+During the burst, the backlog drained in 4.74 s. The slowest admin page
+sizes were 500 orders (p95 1,277 ms) and 500 fills (p95 1,205 ms). The
+API worker queue and event-loop lag reached p99 values of 446 and 365 ms
+respectively in the runtime snapshot. These observations do not identify
+a cause. The parallel suite load makes attribution to this change uncertain.
+The soak completed 72,000 admin reads with zero unexpected errors. Memory
+growth was 22.9 MiB over 58 samples, within the 64 MiB budget. All five
+faults passed. The command still exited with status 1 for the failed burst.
+
+After the concurrent suites finished, isolated 90-second burst replays each
+completed 1,800 admin reads and 90 valid fills without violations.
+
+| Image | Admin p95 / p99 (ms) | Auxiliary p99 (ms) | Backlog drained (s) |
+| --- | ---: | ---: | ---: |
+| Baseline | 104 / 500 | 761 | 2.30 |
+| Candidate | 100 / 124 | 46 | 0.95 |
+
+The two short replays do not cover the effects of accumulated history or
+establish a causal speedup. The release run starts from a clean instance
+and retains the same service limits and latency thresholds.
+
+#### Isolated full run
+
+The first isolated run passed the warmup, mixed and burst windows. During
+the soak 71,997 of 72,000 admin reads succeeded. The zero-error gate failed.
+The run stopped before the fault sequence. The following data preserve that
+failure separately from the run under concurrent test load.
+
+| Window | Fills | Account reads | Admin p50 / p95 / p99 (ms) | Peak RSS (MiB) | SQL | Pool p95 (ms) | Loop p99 (ms) | CPU (s) |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Warmup | 300 | 62 | 11.9 / 100.6 / 152.3 | 586.4 | 19,979 | 0.021 | 12.1 | 104.1 |
+| Mixed | 900 | 188 | 11.9 / 106.2 / 455.8 | 616.1 | 80,789 | 0.018 | 202.2 | 448.3 |
+| Burst | 90 | 26 | 10.0 / 99.3 / 128.3 | 636.1 | 87,347 | 0.018 | 41.5 | 482.4 |
+| Soak | 3,595 | 783 | 12.8 / 139.2 / 850.8 | 650.3 | 349,548 | 0.021 | 148.3 | 2,242.8 |
+
+SQL and CPU are cumulative snapshots. The burst drained in 4.84 seconds.
+Soak memory growth was 28.3 MiB. At 15:04:24 UTC PostgreSQL cancelled the
+fill aggregate for a 500-order page. One Orders request returned HTTP 503.
+At 15:27:46 UTC it cancelled a daily report query. Two daily requests
+exceeded the client timeout. Engine probes timed out during both episodes,
+and an API probe timed out during the first. These timestamps show concurrent
+delays in the offline stack. They do not identify the cause of either delay
+or demonstrate an incident on Demo.
+
+#### Isolated repeat with faults
+
+A clean repeat on the same candidate completed at 17:28 UTC. The invocation
+used the same two CPUs, 15-second daily cache TTL and unchanged acceptance
+thresholds. The host stayed awake with `caffeinate -i`. The `--keep-going`
+option allows all fault scenarios to run even if an earlier budget fails.
+The command exited zero with both `passed` and `release_scope_complete` true.
+All four windows recorded zero unexpected errors across 97,800 admin reads.
+
+| Window | Fills | Account reads | Admin p50 / p95 / p99 (ms) | Peak RSS (MiB) | SQL | Pool p95 (ms) | Loop p99 (ms) | CPU (s) |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Warmup | 300 | 68 | 11.4 / 111.2 / 767.3 | 587.5 | 19,911 | 0.026 | 81.6 | 128.4 |
+| Mixed | 900 | 198 | 12.8 / 109.9 / 556.9 | 619.3 | 80,749 | 0.022 | 82.7 | 492.9 |
+| Burst | 90 | 23 | 12.9 / 115.2 / 842.8 | 639.0 | 87,200 | 0.022 | 124.6 | 532.7 |
+| Soak | 3,595 | 797 | 13.2 / 118.7 / 637.3 | 646.1 | 349,454 | 0.020 | 95.4 | 2,211.5 |
+
+The burst drained in 3.56 seconds. Auxiliary p99 was 965.1 ms, close to
+the 1,000 ms limit. The soak had 58 samples and 21.5 MiB of memory growth.
+Feed loss, owner restart, queued expiry, database delay and database failure
+all passed. The prior SQL timeouts did not recur. The image was unchanged,
+so this repeat does not establish a fix for the intermittent timeouts.
+
+### Interrupted Demo reference
+
+At 15:07:01 UTC the existing Demo revision `00614-thw` had a complete
+30-minute coverage window. Both sides were working for 1,740.5 seconds.
+Of 1,590.1 eligible seconds, 1,583.1 were two-sided. Unknown eligibility
+accounted for 209.9 seconds, with no restricted time. Conditional coverage
+was 99.56% and conservative coverage was 87.95%. The history had 11 BUY
+and 96 SELL fills. The submission buffer covered only the last 11 minutes.
+
+A new continuous capture on that same revision encountered three
+`okx_http_403` backoff events between 15:13:49 and 15:14:35 UTC.
+Four submit outcomes were uncertain. The supervisor stopped the session
+and checked one BUY and three SELLs. The subsequent Reset stopped during
+the second exchange scan at 15:25:21 UTC with
+`recovery_credentials_unavailable`. Local zero fills alone cannot resolve
+these orders. The interrupted capture is excluded from matched comparisons.
+All of these events preceded deployment of the candidate.
+
+### Demo deployment
+
+Cloud Build completed at 15:29:40 UTC for
+`e9d0c81cb247c4b6a30ce42b35be6ab76609b768`. The deployment log selected
+`sha256:b67811fc4d701e00eb784f0c9eb7bfd36588b5ffe7654b11270da2c813aed198`.
+The service template and serving revision matched this digest. Revision
+`00615-w4b` received 100% of traffic. At 15:30:35 UTC the process and
+active owner both reported that revision in Demo, with the prior session
+stopped and its requested and acknowledged versions equal.
+
+This was one deployment from the direct push to `dev` during the isolated
+load run. The commits retain separate rollback boundaries. There are no
+intermediate Demo measurements to isolate each change. Only host tests
+changed between the local application build and the deployed commit.
+The comparison path has no transport authority.
+
+During startup the owner handover indicator showed zero quarantined orders.
+The complete open-order response still contained the original four pending
+identities. Verification used the durable orders and exact scoped Check.
+
+The new Check completed at 15:34:36 UTC. It verified the checkpoint and
+proposed exactly four uncertain-order changes, with zero pending orders
+at the venue. Reset repeated the exchange scans, completed at 15:38:38 UTC
+and retired the four pending records as `OrderFailure`. There were no
+additional order repairs or position changes. The API then reported zero
+open orders, no pending mutation, no HALT and no quarantined order.
+No direct database changes or credential updates were made.
+
+Start succeeded at 15:39:06 UTC. The new continuous Spot session matched
+the pinned random profile configuration and the original rolling outflow
+policy. At 15:39:13 UTC, order history showed ten working BUYs and five
+working SELLs in the sideways profile. Other SELL sizes were below the
+venue minimum after inventory skew. A 4,535 ms SQL span during the stopped
+Check and 1,101 ms for startup reconciliation fall outside steady trading.
+A successful retry does not establish the cause of the earlier HTTP 403s.
+
+## Paced Spot ladder replay
+
+The additional timing scenario originally timed out on both images. Both
+replacement OPENs were present. The reporter required the entire ladder
+to be proposed as one burst even though three levels per side produced
+complete bursts of four and two orders. Starting at three levels, the
+reporter discarded valid timing data.
+
+Test-only commit `e9d0c81cb` checks the durable session and generation of
+every venue order after the timed transitions. It requires exact membership
+and size for each burst, unique lanes, ordered timestamps and one owner,
+revision and process. Different burst sizes, missing or additional orders,
+a new generation and a different process fail the regression test. The
+comparison with the separate admin stream remains mandatory.
+
+All four replays passed after the reporting fix, using the original two
+images. A focused rerun passed 1,140 tests and four PostgreSQL submission
+stream tests. Repeating the stable core partition with the new regression
+test gave 6,156 passes and zero skips. The resulting four-partition total
+is 18,482. Each replay tested one through ten levels per side, nine switches,
+112 successful sends and two distinct fills with duplicate delivery. All
+eight replacements were matched to the venue and durable OPEN. No submission
+sequence gaps or drops were reported. The spaced case waits 2.2 seconds
+between stimuli, outside the measured gaps.
+
+### Order and handoff timings in milliseconds
+
+Each percentile row has 56 successful submissions. Values in the two timing
+columns are p50 / p95 / p99 / maximum. With this sample size p99 equals the
+maximum. Handoff is the maximum interval from the prior side's last cancel
+to the new side's first working quote, measured by the offline venue.
+
+| Stimuli | Build | Side | Proposal to first write | Full submit | Max throttle wait | Max handoff | Single fill to OPEN |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| Immediate | A | BUY | 65 / 162 / 199 / 199 | 122 / 271 / 320 / 320 | 3.2 | 2,346 | 905 |
+| Immediate | A | SELL | 76 / 175 / 222 / 222 | 126 / 271 / 303 / 303 | 4.1 | 2,351 | 423 |
+| Immediate | B | BUY | 64 / 112 / 161 / 161 | 116 / 161 / 196 / 196 | 0.8 | 865 | 1,041 |
+| Immediate | B | SELL | 73 / 122 / 169 / 169 | 124 / 180 / 211 / 211 | 2.1 | 869 | 363 |
+| Spaced | A | BUY | 72 / 235 / 397 / 397 | 133 / 295 / 424 / 424 | 1.4 | 1,246 | 360 |
+| Spaced | A | SELL | 85 / 251 / 447 / 447 | 143 / 330 / 472 / 472 | 1.9 | 1,250 | 315 |
+| Spaced | B | BUY | 68 / 126 / 184 / 184 | 128 / 164 / 287 / 287 | 0.7 | 708 | 778 |
+| Spaced | B | SELL | 79 / 136 / 190 / 190 | 131 / 188 / 246 / 246 | 0.3 | 716 | 372 |
+
+One additional attempt on the immediate candidate run was blocked at
+dispatch with `position_checkpoint_pending`. Its 592 ms total included
+316 ms of throttle wait. It is excluded from successful sends. No other
+attempt was blocked. Keep the checkpoint check in force.
+
+The last durable OPEN for the 20-order ladder took 682 ms on A and
+794 ms on B for immediate switches, and 1,004 ms on A and 847 ms on B
+for spaced switches. The longest venue gap until the full ladder was
+working was 2,917 / 1,390 ms for immediate A/B and 2,625 / 1,451 ms
+for spaced A/B. These are different endpoints. Four candidate fills
+are insufficient to qualify replacement percentiles. The immediate BUY
+exceeded one second. The local measurements do not establish a Demo gain.
+
+Reproduce with distinct locally cached immutable image references and
+disposable databases. Keep the timing harness on the same commit for A and B.
+
+```sh
+python scripts/test_e2e_offline.py --image "$IMAGE" --trading-env demo --scenario quote-timing
+python scripts/test_e2e_offline.py --image "$IMAGE" --trading-env demo --scenario quote-timing-spaced
+python scripts/test_e2e_offline.py --image "$CANDIDATE" --previous-image "$BASELINE" --trading-env demo --scenario upgrade
+python scripts/test_mm_load.py --image "$IMAGE" --profile probe --probe-seconds 60 --history-rows 100000 --trace
+python scripts/test_mm_load.py --image "$CANDIDATE" --profile all --cpus 2 --daily-cache-ttl-seconds 15 --keep-going
+```
+
+## Demo observations after recovery
+
+From 15:40:17 to 16:10:17 UTC on 2026-12-28, one Demo owner on
+`00615-w4b` ran Spot BTC-USDT. The session moved from sideways to
+follow_token, follow_market and follow_token again. All 31 sampled states
+had orders on both sides, with no quarantined orders or HALT. The order
+and fill histories show 29 BUY and 10 SELL fills inside the window.
+The 30-minute coverage measurement was ready.
+
+| Coverage signal | Observed |
+| --- | ---: |
+| Actual two-sided time | 1,749.23 s / 1,800 s (97.18%) |
+| Eligible time with both sides | 1,347.53 s / 1,354.02 s (99.52%) |
+| Policy restricted | 282.75 s |
+| Eligibility unknown | 163.23 s |
+| Conservative eligible coverage | 88.81% |
+
+Five status samples recorded the rolling Spot BUY outflow limit as the
+last denial. That limit can block an addition while a funded quote is still
+working. The coverage denominator and risk thresholds are unchanged.
+
+The admin stream contained 286 intact batches and consecutive completion
+sequences 1 through 4,703, with no drops, invalid batches or missing
+sequences. It includes 75.6 seconds before and 15.9 seconds after the
+measurement window. Validate sequence continuity before filtering events by
+time. Use the wall/monotonic pair in each batch to select submit starts and
+fill events, then link to OPEN across both boundaries within the same engine.
+One SELL fill started 272 ms before the window ended and its OPEN occurred
+191 ms after the boundary. A BUY fill at 15:48:59.839 had no paired OPEN
+across the switch. Lifetime counters included one expired replacement.
+Do not treat it as a zero-duration replacement.
+
+| Endpoint | Count | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BUY proposal to first write | 296 | 98.9 | 226.8 | 414.0 | 485.8 |
+| SELL proposal to first write | 242 | 110.7 | 277.5 | 386.4 | 434.6 |
+| BUY with wallet wait, proposal to write | 35 | 214.5 | 434.5 | 485.8 | 485.8 |
+| SELL with wallet wait, proposal to write | 31 | 224.6 | 386.4 | 434.6 | 434.6 |
+| BUY filtered proposal to write | 257 | 91.4 | 170.8 | 246.5 | 363.1 |
+| SELL filtered proposal to write | 210 | 104.2 | 224.1 | 339.8 | 398.0 |
+| SELL throttle wait above 1 ms, proposal to write | 1 | 209.8 | 209.8 | 209.8 | 209.8 |
+| BUY full submit, dispatched | 296 | 248.9 | 436.7 | 570.4 | 727.8 |
+| SELL full submit, dispatched | 242 | 269.2 | 460.1 | 544.4 | 601.8 |
+| Blocked submit, both sides | 34 | 219.1 | 749.0 | 1,096.1 | 1,096.1 |
+| BUY fill receipt to durable OPEN | 28 | 612.7 | 1,858.0 | 2,017.5 | 2,017.5 |
+| SELL fill receipt to durable OPEN | 10 | 676.5 | 1,614.0 | 1,614.0 | 1,614.0 |
+| BUY filtered fill to OPEN | 13 | 515.0 | 612.7 | 612.7 | 612.7 |
+| SELL filtered fill to OPEN | 3 | 499.6 | 740.7 | 740.7 | 740.7 |
+
+Filtered observations exclude measured wallet waits, throttle spans over
+1 ms, submission errors and previous rejections or retry waits. The fill
+subset also requires a single proposal and attempt without proposal waits.
+These are diagnostic subsets. They do not prove healthy dependencies across
+the full interval. No BUY throttle span exceeded 1 ms. Of the blocked
+submits, 17 matched a BUY, three matched a SELL and 14 lacked a durable
+order match. The last group was blocked at intent. Leave its side unknown.
+
+The slowest BUY replacement took 2,017.5 ms. Its checkpoint completed
+408 ms after receipt and the first controller evaluation occurred at 414 ms.
+A rejected attempt recorded `spot_outflow_pending`. The successful proposal
+came at 1,607 ms and wrote at 1,823 ms. The observed waits do not account
+for the entire interval. Six of the 16 linked replacements over one second
+retried after this rejection. No linked replacement exceeded five seconds.
+A complete per-side handoff timeline is unavailable from the sampled statuses.
+
+The log export contained 814 wallet recheck events, including 553 available
+cash changes and 186 mark PnL conflicts. Between the first and last sampled
+counters at 15:40:18 and 16:10:15 UTC, the connector recorded 3,573 reads,
+816 fault reads, 88.60 seconds of disputes and zero coalesced sweeps.
+Thirteen of the 572 submits were blocked for unavailable account balances
+(22.7 per 1,000). The comparison counter increased by 22,740, with zero
+differences, unsupported permissions or drops. It uses the existing wallet
+requirements, so parity cannot authorize relaxing them.
+
+**Release limits.** The Cloud Logging export returned no INFO working-depth
+summaries. There is no matching 30-minute baseline with the same activity,
+depth and outflow usage. The older continuous capture was interrupted and
+the earlier architecture sample had no fills. The observed conditional
+coverage clears 99%, but the unfiltered SELL dispatch and both replacement
+p95 values exceed the latency targets. Keep comparison enabled and retain
+the existing admission rules. This window does not establish fewer signed
+reads, a reduction in blocks or a resolution of the earlier exchange errors.
+
+In a later observation at 16:27:31 UTC the rolling outflow limit left
+0.13 USDT, below the next 2.91 USDT requirement. The API showed ten SELLs,
+no BUY and no unresolved orders. The next scheduled release was 16:44:35
+UTC if nothing else changed. The venue recorded SELL fills starting at
+16:31:49. At 16:32:49 the observer saw two BUYs again. At 16:46:02 the
+Orders API confirmed three on each side. No change to the limit or session
+was required. In the 30 minutes ending then, conditional coverage was 99.81%
+while actual two-sided coverage was 62.12%. The two measures answer
+different questions.
+
+At 17:28:43 UTC, after ten profile steps, the same session had 48 BUY
+and 124 SELL fills. The order history confirmed ten working BUYs and five
+working SELLs. No order was quarantined and automatic recovery was idle.
+For the trailing 30 minutes, actual two-sided coverage was 99.45%,
+conditional coverage was 99.95% and conservative coverage was 92.18%.
+Unknown eligibility accounted for 139.93 seconds. These later observations
+overlap the same session and are separate from the timed capture above.
