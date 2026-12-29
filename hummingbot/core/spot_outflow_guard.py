@@ -27,6 +27,7 @@ from hummingbot.core.order_submission_guard import (
     SpotOutflowBlocked,
     SpotOutflowPending,
     SubmissionBlocked,
+    acknowledged_managed_order,
     matches_quote_scope,
     spot_create_awaiting_ack,
     spot_create_stage,
@@ -1205,8 +1206,22 @@ class SpotOutflowGuard:
             recorder.sql_manager.assert_persistence_healthy()
             return True
 
+    def _can_resume_pending_fill(self, recorder, connector, order, status, total, snapshot):
+        """A complete signed proof can supply the poll a pending native BUY was waiting for."""
+        evidence = order_evidence(order)
+        return (status.new_state == OrderState.FILLED and order.is_open
+                and total == order.amount == order.executed_amount_base
+                and getattr(order, '_terminal_proof_pending', False) is True
+                and not getattr(order, '_terminal_proof_active', False)
+                and acknowledged_managed_order(order) and recorder.cleanup_operation_id is None
+                and self.owner.spot_outflow is self and self.owner.allow_new_orders
+                and not self.owner.shutdown_requested and not self.owner.automatic_recovery.active
+                and self.owner.connectors.get('okx') is connector
+                and connector._order_tracker.active_orders.get(order.client_order_id) is order
+                and not evidence.conflicts and not evidence.unresolved_ids and evidence.snapshot == snapshot)
+
     async def _record_terminal_proof(self, recorder, connector, order, proof, apply_terminal, timing):
-        from hummingbot.core.automatic_recovery import require_applied_order_proof
+        from hummingbot.core.automatic_recovery import proof_covers_local, require_applied_order_proof
 
         client_id = order.client_order_id
         first, final, proved_fills, total, snapshot = proof
@@ -1222,9 +1237,15 @@ class SpotOutflowGuard:
             # Keep native fill-before-terminal ordering. The converter is the
             # connector's normal polling converter; it performs no second GET.
             status = connector._order_update_from_data(order, final)
-            if apply_terminal:
-                await connector._order_tracker.process_order_update(status)
-                await self._check_terminal_identity(connector, order)
+            resume = not apply_terminal and self._can_resume_pending_fill(recorder, connector, order, status, total, snapshot)
+            if resume:
+                proof_covers_local(order, status, proved_fills)
+            if apply_terminal or resume:
+                # The tracker rechecks durable fills and serializes the terminal
+                # write. Keep the reservation until that write succeeds.
+                with _proof_stage(timing, 'proof_apply_us'):
+                    await connector._order_tracker.process_order_update(status)
+                    await self._check_terminal_identity(connector, order)
             try:
                 require_applied_order_proof(order, status, proved_fills)
             except IOError:

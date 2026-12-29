@@ -300,12 +300,14 @@ def test_transport_and_wallet_diagnostics_include_only_bounded_request_evidence(
     record.event, record.asset, record.currency_ms, record.account_ms = 'okx_wallet_recheck', 'USDT', 100, 101
     record.wallet_retained_sell_peers = 9
     record.proof_cancel_prefetch = True
+    record.proof_apply_us = 27123
     record.wallet_mark_echo_matches_total = 3
     record.wallet_slow_retries_total = 2
     record.wallet_slow_retry_confirmed_total = 1
     wallet = json.loads(formatter.format(record))
     assert wallet['wallet_retained_sell_peers'] == 9
     assert wallet['proof_cancel_prefetch'] is True
+    assert wallet['proof_apply_us'] == 27123
     assert wallet['wallet_mark_echo_matches_total'] == 3
     assert wallet['wallet_slow_retries_total'] == 2
     assert wallet['wallet_slow_retry_confirmed_total'] == 1

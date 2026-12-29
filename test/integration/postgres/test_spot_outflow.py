@@ -29,6 +29,7 @@ from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
 from hummingbot.model.order import Order
+from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.trade_fill import TradeFill
 
 owned = _owned
@@ -1268,6 +1269,95 @@ def test_spot_outflow_dispatch_only_verifies_existing_reservation(owned, monkeyp
         asyncio.run(owned.owner.authorize_rest(spot_order_request(order)))
     assert order.client_order_id in owned.owner.sent_intents
     assert (order.client_order_id in projection.reservations) is (change != 'lost')
+
+
+@pytest.mark.parametrize('case', [
+    'pending', 'pending_during_read', 'busy', 'replaced', 'stopping', 'changed', 'missing_fill',
+    'unconfirmed', 'prior_conflict', 'tracker_deferred',
+])
+def test_outflow_full_proof_finishes_pending_native_buy_without_waiting_for_next_poll(owned, case, caplog):
+    """A complete signed order/fills/order proof arrives after the native update failed."""
+    from test.hummingbot.cli.test_service_availability import host
+
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    caplog.set_level('INFO', logger='hummingbot.core.spot_outflow_guard')
+    order, event = fully_executed_buy(owned)
+    order.current_state = OrderState.OPEN
+    order._managed_recovery_order = True
+    order._terminal_proof_pending = case not in ('pending', 'pending_during_read')
+    order._terminal_proof_active = case == 'busy'
+    tracker = owned.market._order_tracker
+    tracker.start_tracking_order(order)
+    if case == 'tracker_deferred':
+        tracker.process_order_update = AsyncMock()
+    if case == 'prior_conflict':
+        order_evidence(order).conflicts += 1
+    guard = owned.owner.spot_outflow
+    service = host()
+    service.owner, service.running = owned.owner, True
+    guard._on_terminal_pending = service.poll_outflow
+    controller = MagicMock()
+    service._mm_controllers = lambda: [controller]
+    detail = dict(ordId=order.exchange_order_id, clOrdId='a', instId=order.trading_pair, side='buy',
+                  sz=str(order.amount), px=str(order.price), state='filled', accFillSz=str(order.amount),
+                  tdMode='cash', ordType='post_only', uTime=str(int(time.time() * 1000)))
+    fill = dict(tradeId='1', billId='2', ordId='42', instId=order.trading_pair, side='buy',
+                fillSz=str(order.amount), fillPx=str(order.price), fee='-.000000573448', feeCcy='LIFE',
+                ts=str(int(event.timestamp * 1000)))
+    owned.market._order_update_from_data = MethodType(OkxExchange._order_update_from_data, owned.market)
+    statuses = []
+
+    async def status(tracked):
+        statuses.append(tracked)
+        if len(statuses) == 2:
+            if case == 'pending_during_read':
+                order._terminal_proof_pending = True
+            if case == 'unconfirmed':
+                owned.owner.sent_intents.add(order.client_order_id)
+            if case == 'replaced':
+                tracker.start_tracking_order(InFlightOrder.from_json(order.to_json()))
+            if case == 'stopping':
+                owned.owner.allow_new_orders = False
+            if case == 'changed':
+                return dict(code='0', data=[dict(detail, uTime=str(int(detail['uTime']) + 1))])
+        return dict(code='0', data=[detail])
+
+    owned.market._request_order_update = status
+    owned.market._request_order_fills = AsyncMock(return_value=dict(code='0', data=[] if case == 'missing_fill' else [fill]))
+
+    async def run():
+        if case == 'pending':
+            # The native FILLED update arrived before its durable read could succeed.
+            update = owned.market._order_update_from_data(order, detail)
+            with patch.object(owned.owner.automatic_recovery, '_read_durable_fills', side_effect=IOError('read interrupted')):
+                await tracker.process_order_update(update)
+            assert order._terminal_proof_pending and order.current_state == OrderState.OPEN
+        service.poll_outflow()
+        await service.outflow_task
+        if case == 'pending':
+            assert order.current_state == OrderState.FILLED
+            await tracker.process_order_update(update)  # A late poll must not settle the order twice.
+
+    owned.loop.run_until_complete(run())
+    if case in ('pending', 'pending_during_read'):
+        assert order.current_state == OrderState.FILLED and not order._terminal_proof_pending
+        assert len([r for r in caplog.records if hasattr(r, 'proof_apply_us') and r.reason_code == 'verified']) == 1
+        assert not guard.terminal_pending and not guard.projection.reservations
+        assert guard.projection.net == order.amount * order.price
+        assert service._outflow_retry_at == 0
+        assert statuses == [order, order] and owned.market._request_order_fills.await_count == 1
+        controller.notify_spot_outflow_ready.assert_called_once_with(order.trading_pair)
+        with owned.manager.get_new_session() as db:
+            assert db.get(Order, 'a').last_status == 'BuyOrderCompleted'
+            assert db.query(OrderStatus).filter_by(order_id='a', status='BuyOrderCompleted').count() == 1
+            assert db.query(TradeFill).count() == 1
+    else:
+        assert order.current_state == OrderState.OPEN
+        assert 'a' in guard.terminal_pending and 'a' in guard.projection.reservations
+        controller.notify_spot_outflow_ready.assert_not_called()
+        if case == 'tracker_deferred':
+            tracker.process_order_update.assert_awaited_once()
 
 
 @pytest.mark.parametrize('case', ['late', 'during', 'recording', 'conflict', 'uncommitted', 'stopping', 'offline'])

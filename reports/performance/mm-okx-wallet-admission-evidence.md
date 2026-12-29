@@ -770,3 +770,40 @@ On the next deployment, match `mm_spot_resting_read` counts to subsequent
 withdrawals, fill evidence and working depth. Compare equal observation
 windows with similar fill activity. The replay cannot establish how many
 of the 13 orders on Demo qualified or whether total coverage improved.
+
+## 2026-12-29 · Two private frames and a pending BUY on Demo revision 00626-mng
+
+At 13:37:14.321 UTC a USDT update disputed a signed snapshot aged 296 ms.
+The urgent GET started about 2 ms later. A second frame arrived at +99 ms
+with a new available balance and the same currency clock. At +303 ms the
+controller requested withdrawal of ten BUYs and ten SELLs during read two.
+The previous check compared the first GET start to the first frame, missing
+the overlap with the second.
+
+The [controller replay](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py)
+uses synthetic balances, a stable acknowledged book and a follow-up starting
+at +108 ms. Counts below are requested withdrawals at +303 ms.
+
+| Account evidence | BUY / SELL on `79a9a5dfb` | BUY / SELL after change |
+| --- | ---: | ---: |
+| Independent funding on both sides | 10 / 10 | 0 / 0 |
+| First frame lacks USDT for the ladder | 10 / 10 | 10 / 0 |
+| New fill or another disputed frame during read two | 10 / 10 | 10 / 10 |
+
+At +408 ms the replay withdraws all 20 if the read still has not finished.
+Funding on Demo and the precise start of the second GET remain unknown.
+
+At 13:40:17.166 UTC a native BUY reported pending terminal evidence. At
+13:40:17.503 the outflow proof reported `recording/not_terminal`. The same
+order reached `BuyOrderCompleted` at 13:40:20.191. Its replacement took
+4,762 ms from fill to OPEN, including 4,458 ms before the proposal. Both
+outflow reconciliation and balance verification delayed the proposal.
+
+The [PostgreSQL replay](../../test/integration/postgres/test_spot_outflow.py)
+interrupts the initial durable fill read. On `79a9a5dfb` a complete signed
+proof left the tracker open. The same two status reads and one history read
+now complete the pending BUY in that pass. Replaying the late terminal
+update leaves one fill and one completion. A deferred tracker write keeps
+the reservation. After deployment compare `proof_apply_us` on verified
+outflow proofs, recurring `recording/not_terminal` waits and replacement
+times under similar fill activity. The replay does not measure Demo speedup.

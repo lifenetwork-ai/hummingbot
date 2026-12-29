@@ -1256,9 +1256,9 @@ class WalletReadNeed:
     def resting_deadline_ns(cls, connector, snapshot, faults, now):
         """Bound KEEP for a stable Spot book during the first post-frame GET.
 
-        The overlapping GET must already have corroborated principal on the
-        same currency clocks. It cannot settle the dispute. A later retry or
-        a new frame cannot restart this wait or refresh the original age.
+        The GET must overlap the latest disputed frame and corroborate
+        principal on the same currency clocks. A second frame can overtake
+        the first urgent GET. Only the original dispute sets the time budget.
         """
         evidence = connector.wallet_evidence
         book = snapshot.spot_book
@@ -1274,7 +1274,7 @@ class WalletReadNeed:
         for asset, fault in need.disputes:
             if (faults.get(asset) is not fault or fault.signed_overlap or fault.retention_failure
                     or fault.cash_hold is None or need.last_fill_ns >= fault.retention_read_ns
-                    or not fault.retention_read_ns < snapshot.read_started_ns <= fault.retention_started_ns
+                    or not fault.retention_read_ns < snapshot.read_started_ns < fault.received_ns
                     or snapshot.venue_ms <= fault.private_conflict.signed_through):
                 return None
             deadline = min(deadline, fault.retention_read_ns + MAX_RETENTION_READ_AGE_NS)

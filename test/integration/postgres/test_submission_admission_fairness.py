@@ -110,8 +110,16 @@ def test_known_terminal_backlog_keeps_buy_out_of_writer_until_proof(native, monk
     owner, market = native.owner, native.market
     guard = owner.spot_outflow
     place = market._place_order_and_process_update
+    recheck = guard.terminal_recheck_for
+    waiting = native.loop.create_future()
     reads = []
     read = owner._read_order_authority
+
+    def observe_recheck(order):
+        progress = recheck(order)
+        if progress is not None and order.client_order_id == 'BUY' and not waiting.done():
+            waiting.set_result(progress)
+        return progress
 
     async def counted(*args, **kwargs):
         boundary = 'final' if kwargs.get('client_id') is not None else 'intent'
@@ -126,6 +134,7 @@ def test_known_terminal_backlog_keeps_buy_out_of_writer_until_proof(native, monk
 
     monkeypatch.setattr(owner, '_read_order_authority', counted)
     monkeypatch.setattr(market, '_place_order_and_process_update', prepare)
+    monkeypatch.setattr(guard, 'terminal_recheck_for', observe_recheck)
 
     async def submit(side):
         with session_order_scope(native.session.id, native.session.generation):
@@ -137,10 +146,10 @@ def test_known_terminal_backlog_keeps_buy_out_of_writer_until_proof(native, monk
             guard.mark_terminal_pending('previous')
         buy = asyncio.create_task(submit(TradeType.BUY))
         try:
-            async with asyncio.timeout(2):
-                while guard._terminal_recheck is None and not buy.done():
-                    await asyncio.sleep(.001)
-            assert not buy.done()
+            # At the final gate, BUY must first commit its PostgreSQL intent.
+            # Synchronize on its real proof subscription, outside the writer.
+            progress = await _wait_for_submission_barrier(f'{stage} BUY terminal proof', waiting, buy)
+            assert not progress.is_set()
             assert 'BUY' not in owner.sent_intents
             assert guard.projection.reserved() == (Decimal('50.5') if stage == 'final' else 0)
             assert not native.recorder.order_writes.locked()
@@ -151,7 +160,11 @@ def test_known_terminal_backlog_keeps_buy_out_of_writer_until_proof(native, monk
                 owner.mm_ready_check = lambda: False
         finally:
             guard._forget_terminal_order('previous')
-            await buy
+            if not waiting.done() and not buy.done():
+                buy.cancel()
+                await asyncio.gather(buy, return_exceptions=True)
+            else:
+                await buy
 
     buy = None
     native.loop.run_until_complete(exercise())
@@ -344,15 +357,19 @@ def _tracking_read(statement):
     return 'FROM market_states' in statement or 'JOIN market_states' in statement
 
 
-async def wait_for_sql_barrier(reached, *tasks):
-    """Allow for worker startup, but fail immediately if submission exits before the SQL hook."""
+async def _wait_for_submission_barrier(name, reached, *tasks):
+    """Allow for worker startup, but fail immediately if submission exits before the hook."""
     done, _ = await asyncio.wait([reached, *tasks], timeout=10, return_when=asyncio.FIRST_COMPLETED)
     for task in tasks:
         if task in done:
             await task
-            pytest.fail('Submission finished before the expected SQL barrier')
-    assert reached in done, 'Submission did not reach the expected SQL barrier'
+            pytest.fail(f'Submission finished before the expected {name} barrier')
+    assert reached in done, f'Submission did not reach the expected {name} barrier'
     return reached.result()
+
+
+async def wait_for_sql_barrier(reached, *tasks):
+    return await _wait_for_submission_barrier('SQL', reached, *tasks)
 
 
 @contextmanager

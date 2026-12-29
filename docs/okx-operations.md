@@ -753,7 +753,10 @@ At the 300 ms deadline, the controller checks whether an independent
 reservation still covers each acknowledged, unfilled Spot maker order.
 This requires a signed read that overlapped the private update, advanced
 account time and corroborated unchanged principal at the same currency
-times. The first follow-up GET must have started after the latest disputed
+times. If a second private update arrives during the first urgent GET,
+use that latest update to check overlap. The first update still fixes the
+deadline, and every intermediate balance counts towards the free cash floor.
+The first follow-up GET must have started after the latest disputed
 frame and before the original deadline, and must still be in flight.
 The signed book must still match the owner, account, session, tracker
 generation and order terms. Any fill since the original read blocks this path.

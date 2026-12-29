@@ -538,6 +538,13 @@ the proposed amount and every ordinary trading gate must still pass. Owner loss
 marks the snapshot stale and hides current capacity. A cold stopped process shows
 the binding with unknown current amounts until reconstruction.
 
+When a managed BUY has filled completely but its native terminal check is
+pending, a matching signed order, full fill history and unchanged order
+recheck can finish the pending update through the same tracker. In
+`spot_terminal_proof_timing` with `scope=outflow`, `proof_apply_us` measures
+that attempt including the ownership recheck. Look for `reason_code=verified`
+to confirm settlement. A deferred write leaves the reservation in place.
+
 When pacing is active, `pacing_window_ms` and `pacing_limit_quote` describe
 the additional constraint. `remaining_quote` reflects both limits. A positive
 balance can still be too small for a specific proposal. `next_buy_required_quote`

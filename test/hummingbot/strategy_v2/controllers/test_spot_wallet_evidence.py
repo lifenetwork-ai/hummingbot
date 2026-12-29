@@ -542,9 +542,10 @@ async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_
         assert evidence.retry_after_ns == calls[1] + 2_000_000_000
 
 
-async def acknowledged_book(monkeypatch):
+async def acknowledged_book(monkeypatch, *, full_ladder=False):
     """Expose the same tracked orders and signed wallet to the controller and the reader."""
-    state = await ladder(monkeypatch, buys=9, depth=13, skew=True)
+    state = await ladder(monkeypatch, buys=10 if full_ladder else 9, depth=10 if full_ladder else 13,
+                         skew=True, full_ladder=full_ladder)
     guard = committed_buy_guard(state, monkeypatch)
     set_base_lot(state)
     wallet, connector = state.wallet, state.connector
@@ -564,6 +565,86 @@ async def acknowledged_book(monkeypatch):
     connector.spot_wallet_book.side_effect = lambda: OKXAccountPolling.spot_wallet_book(connector)
 
     return state, guard
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['covered', 'short_intermediate', 'new_fill', 'another_frame', 'expired', 'late_snapshot'])
+async def test_second_usdt_frame_races_first_urgent_read(monkeypatch, case):
+    """20:37:14 Demo timing. Two private changes straddle one GET, then a slow second GET."""
+    state, guard = await acknowledged_book(monkeypatch, full_ladder=True)
+    wallet, controller = state.wallet, state.controller
+    now = wallet.balance_snapshot.read_started_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    base = dict(state.rows[0], availBal='998', availEq='998', frozenBal='2')
+    quote = dict(state.rows[1], availBal='9900', availEq='9899', eq='9990', frozenBal='90')
+    await read_wallet(wallet, state.stamp + 110, base, quote)
+    start = now + 296_000_000
+    first = dict(quote, availBal='9800', availEq='9799', eq='9991', frozenBal='180')
+    if case == 'short_intermediate':
+        first.update(availBal='90', availEq='89', frozenBal='9900')
+    second = dict(quote, availBal='9850', availEq='9849', eq='9992', frozenBal='130')
+
+    async def frame(offset, row):
+        await private_account_update(wallet, dict(uTime=str(state.stamp + offset), details=[row]))
+
+    now = start
+    await frame(315, first)
+    if case == 'late_snapshot':
+        now += 1_000_000
+        await frame(412, second)
+    now = start + 2_000_000
+
+    async def read(**kwargs):
+        nonlocal now
+        if case != 'late_snapshot':
+            now = start + 99_000_000
+            await frame(412, second)
+        now = start + 106_000_000
+        return dict(code='0', data=[dict(uTime=str(state.stamp + 340), details=[base, quote])])
+
+    wallet._api_get = read
+    with monkeypatch.context() as patch:
+        patch.setattr(guard.owner, 'connectors', {'okx': wallet})
+        await wallet._update_balances()
+    state.sync()
+    fault = wallet.balance_faults['USDT']
+    assert wallet.balance_snapshot.spot_book is not None
+    assert wallet.balance_snapshot.read_started_ns == start + 2_000_000
+    assert fault.retention_started_ns == start
+    assert fault.received_ns == start + (1 if case == 'late_snapshot' else 99) * 1_000_000
+    before = guard.projection.status()
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def followup(**kwargs):
+        ready.set()
+        await release.wait()
+        return dict(code='0', data=[dict(uTime=str(state.stamp + 510), details=[base, quote])])
+
+    now = start + 108_000_000
+    wallet._api_get = followup
+    task = asyncio.create_task(wallet._update_balances())
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+        now = start + 303_000_000
+        if case == 'expired':
+            now = start + 408_000_000
+        elif case == 'another_frame':
+            await frame(460, first)
+        elif case == 'new_fill':
+            state.connector._last_confirmation_requested_ns = start + 50_000_000
+        actions = await state.run()
+        assert all(isinstance(a, StopExecutorAction) for a in actions)
+        expected = {'covered': [], 'short_intermediate': state.levels[:10]}.get(case, state.levels)
+        assert {a.executor_id for a in actions} == {x.executor.config.id for x in expected}, controller.processed_data
+        assert guard.projection.status() == before
+        assert not balance_trusted(wallet, 'USDT')
+        assert not fault.signed_confirmation.is_set()
+        assert not controller.create_actions_proposal()
+        if case == 'covered':
+            assert controller._quote_retention_deadline_ns == start + 408_000_000
+    finally:
+        release.set()
+        await task
 
 
 @pytest.mark.asyncio
