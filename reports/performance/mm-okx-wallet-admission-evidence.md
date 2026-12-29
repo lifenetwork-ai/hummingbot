@@ -454,3 +454,23 @@ During the six seconds before its 9.29 USDT fill, six earlier SELLs worth
 47.38 USDT aged out of the rolling hour. This explains how the total crossed
 500 USDT with no further BUY submissions. A faster wallet check cannot
 restore capacity while that limit binds.
+
+## 2026-12-29 · Two USDT verification delays on Demo revision 00616-f29
+
+| Start (UTC) | Observed on Demo | Local replay |
+| --- | --- | --- |
+| 03:03:51.943 | An equity and frozen balance update overlapped a signed read. A second frame arrived 138 ms later. Three reads overlapped the wait and 18 levels were withdrawn after 304 ms. | When the second frame exactly repeats the renewed allocation and a newer signed response confirms it, two reads settle the dispute in 202 ms from the first request. A changed allocation or pending fill still requires fresh evidence. |
+| 03:03:55.695 | One read occupied 303 ms of a 304 ms wait. The bot withdrew 16 levels. The read was still pending at 544 ms. | A loopback HTTP server delayed the first response by 544 ms and the next by 126 ms. With no latency history the two control runs took 548–551 ms. With a 126 ms historical p90, six trials took 282–285 ms each, including cancellation of the first request. |
+
+The replays use synthetic amounts and timings. The logs omit raw balances
+and cannot establish whether every condition for reuse held on Demo.
+The retry costs one extra signed GET and can discard a first response that
+would have arrived in time. It requires spare rate capacity and keeps the
+original 300 ms limit. A second slow response can still cause withdrawal.
+
+After deployment compare changes in `wallet_mark_echo_matches_total`,
+`wallet_slow_retries_total`, `wallet_slow_retry_confirmed_total`, total reads
+and `dispute_timeout` withdrawals within the same owner and revision.
+Track signed expiry and repeated changes in available cash separately.
+The four-read episode ending at 03:16:14.322 included cash changes and
+cannot be classified as an unchanged echo.

@@ -315,3 +315,212 @@ async def test_defer_discretionary_refresh_only_while_signed_proof_is_pending(mo
     assert market.can_refresh_spot_quotes()
     market.request_fill_confirmation(1)
     assert not market.can_refresh_spot_quotes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'echo', 'different_equity', 'new_hold', 'changed_free', 'cash_debit', 'other_currency',
+    'fill', 'shared', 'stale_first', 'tied', 'different_final', 'prior_debit', 'roundtrip',
+])
+async def test_signed_mark_then_private_echo_reuses_only_a_fully_corroborated_retry(monkeypatch, case):
+    # Demo 03:03:51.943 +138 ms. A mark races prefetch and an unchanged
+    # private projection follows the first response while its retry is in flight.
+    state, clock, _ = await timed_wallet(monkeypatch, [107] * 5)
+    wallet = state.wallet
+    owner = committed_buy_guard(state, monkeypatch).owner
+    owner.connectors = {'okx': wallet}
+    poll = wallet._active_poll_notifier = wallet._poll_notifier
+    initial = state.rows[1]
+    mark = dict(initial, eq='10001', frozenBal='.7')
+    if case == 'prior_debit':
+        mark.update(availBal='9997')
+    prior = dict(initial, eq='10002', frozenBal='.8')
+    if case == 'cash_debit':
+        prior.update(availBal='9997')
+    echo = dict(prior)
+    if case == 'different_equity':
+        echo.update(eq='10003')
+    if case == 'new_hold':
+        echo.update(frozenBal='.9')
+    if case == 'changed_free':
+        echo.update(availEq='9998')
+    origin = clock[0]
+    starts = []
+
+    async def frame(offset, row):
+        clock[0] = origin + offset * 1_000_000
+        await private_account_update(wallet, dict(uTime=str(state.stamp + 200 + offset), details=[row]))
+
+    async def request(**kwargs):
+        starts.append(clock[0])
+        if len(starts) == 1:
+            await frame(3, mark)
+            clock[0] = origin + 103_000_000
+            at, row = (202 if case == 'stale_first' else 250), prior
+        elif len(starts) == 2:
+            if case == 'roundtrip':
+                await frame(120, dict(prior, availBal='9997'))
+            await frame(141, echo)
+            if case == 'other_currency':
+                await frame(145, dict(state.rows[0], availBal='999', availEq='999'))
+            elif case == 'fill':
+                wallet.request_fill_confirmation(clock[0])
+            elif case == 'shared':
+                owner.connectors['okx_perpetual'] = object()
+            assert not balance_trusted(wallet, 'USDT')
+            assert wallet.balance_faults['USDT'].retention_started_ns == origin + 3_000_000
+            clock[0] = origin + 202_000_000
+            at = 341 if case == 'tied' else 360
+            row = dict(echo, eq='10004') if case == 'different_final' else echo
+        else:
+            assert len(starts) == 3
+            assert not balance_trusted(wallet, 'USDT') or case == 'fill'
+            clock[0] = origin + 315_000_000
+            at, row = 480, echo
+        return dict(code='0', data=[dict(uTime=str(state.stamp + at), details=[state.rows[0], row])])
+
+    wallet._api_get = request
+    try:
+        await poll.read(wallet._update_balances, wallet_lock=wallet._balance_read_lock)
+    finally:
+        wallet._active_poll_notifier = None
+    assert len(starts) == (2 if case == 'echo' else 3)
+    metrics = wallet.wallet_evidence.diagnostics(clock[0])
+    assert metrics['wallet_mark_echo_matches_total'] == int(case == 'echo')
+    assert balance_trusted(wallet, 'USDT')
+    assert wallet.balance_snapshot.read_started_ns == starts[-1]
+    assert not poll.refresh.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'stalled', 'fast', 'no_history', 'slow_history', 'timeout', 'cancelled', 'fresh_frame', 'expired',
+    'fill', 'lost_owner', 'shared', 'last_slot', 'unbound', 'switched', 'second_fails', 'stale_retry',
+    'cooldown', 'clock_resync', 'fill_during_cancel', 'owner_session', 'late_reply', 'missing_limit',
+])
+async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_dispute(monkeypatch, case):
+    # Replay 03:03:55.695. The initial GET is still outstanding after 544 ms.
+    # Advance the clock and fire the scheduled callback without real sleeps.
+    state, clock, _ = await timed_wallet(monkeypatch, [126] * 5)
+    wallet = state.wallet
+    owner = committed_buy_guard(state, monkeypatch).owner
+    owner.connectors = {'okx': wallet}
+    wallet.account_uid = None if case == 'unbound' else 'account'
+    wallet._active_poll_notifier = wallet._poll_notifier
+    evidence = wallet.wallet_evidence
+    before = evidence.snapshot
+    if case == 'cooldown':
+        evidence.retry_after_ns = clock[0] + 1_000_000_000
+    if case == 'missing_limit':
+        monkeypatch.setattr(wallet.throttler, 'get_related_limits', lambda *args, **kwargs: (None, []))
+    if case == 'no_history':
+        evidence.p90_ns = 0
+    if case == 'slow_history':
+        evidence.p90_ns = 180_000_000
+    row = dict(state.rows[1], eq='9999', availBal='9997', availEq='9998', frozenBal='1')
+    origin = clock[0]
+    await private_account_update(wallet, dict(uTime=str(state.stamp + 220), details=[row]))
+    fault = wallet.balance_faults['USDT']
+    assert fault.retention_deadline_ns == origin + 300_000_000
+    clock[0] += 1_000_000
+    started = clock[0]
+    timers = []
+    loop = asyncio.get_running_loop()
+    schedule = loop.call_later
+
+    def capture(delay, callback, *args, **kwargs):
+        handle = schedule(60, callback, *args, **kwargs)
+        timers.append((delay, callback, handle))
+        return handle
+
+    calls, inflight = [], 0
+
+    async def request(**kwargs):
+        nonlocal inflight
+        assert not inflight and evidence.lock.locked()
+        assert kwargs == dict(path_url=OKX_BALANCE_PATH, is_auth_required=True)
+        assert not balance_trusted(wallet, 'USDT')
+        assert evidence.snapshot is before
+        calls.append(clock[0])
+        inflight += 1
+        try:
+            if case == 'timeout':
+                raise TimeoutError('upstream')
+            if case == 'cancelled':
+                raise asyncio.CancelledError
+            if len(calls) == 1 and case != 'fast':
+                if timers:
+                    delay, callback, _ = timers[0]
+                    assert .14 <= delay <= .16
+                    clock[0] += int(delay * 1e9)
+                    if case == 'fill':
+                        wallet.request_fill_confirmation(clock[0])
+                    if case == 'fresh_frame':
+                        await private_account_update(wallet, dict(uTime=str(state.stamp + 300), details=[dict(row, eq='10000')]))
+                    if case == 'expired':
+                        clock[0] = fault.retention_deadline_ns
+                    if case == 'clock_resync':
+                        wallet._clock_generation += 1
+                    if case == 'owner_session':
+                        owner.mm_wallet_scope = ('next', 2)
+                    if case == 'lost_owner':
+                        owner.lost = True
+                    if case == 'shared':
+                        owner.connectors['okx_perpetual'] = object()
+                    if case == 'switched':
+                        wallet.account_uid = 'other'
+                    if case == 'last_slot':
+                        limit, _ = wallet.throttler.get_related_limits(OKX_BALANCE_PATH)
+                        for _ in range(int(limit.limit) - 1):
+                            async with wallet.throttler.execute_task(OKX_BALANCE_PATH):
+                                pass
+                    callback()
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        if case == 'fill_during_cancel':
+                            wallet.request_fill_confirmation(clock[0])
+                        if case == 'late_reply':
+                            return dict(code='0', data=[dict(uTime=str(state.stamp + 450), details=[state.rows[0], row])])
+                        raise
+                clock[0] = origin + 545_000_000
+            else:
+                assert wallet.balance_faults['USDT'] is fault
+                assert fault.retention_deadline_ns == origin + 300_000_000
+                clock[0] += 126_000_000
+                if case == 'second_fails':
+                    raise IOError('second request failed')
+            stamp = 101 if case == 'stale_retry' else 450
+            return dict(code='0', data=[dict(uTime=str(state.stamp + stamp), details=[state.rows[0], row])])
+        finally:
+            inflight -= 1
+
+    wallet._api_get = request
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, 'call_later', capture)
+        error = {'timeout': TimeoutError, 'cancelled': asyncio.CancelledError, 'second_fails': IOError,
+                 'fill_during_cancel': TimeoutError}.get(case)
+        confirmation = wallet._poll_notifier._confirmation(wallet._update_balances, wallet._balance_read_lock)
+        if error:
+            with pytest.raises(error):
+                await confirmation
+        else:
+            await confirmation
+    retried = case in ('stalled', 'stale_retry', 'second_fails')
+    assert len(calls) == 1 + int(retried)
+    assert not inflight and not evidence.lock.locked() and evidence.in_flight_ns is None
+    assert all(handle.cancelled() for _, _, handle in timers)
+    if error or case == 'stale_retry':
+        assert not balance_trusted(wallet, 'USDT') and not fault.signed_confirmation.is_set()
+        assert evidence.snapshot is before
+    elif case in ('stalled', 'fast'):
+        assert clock[0] < fault.retention_deadline_ns
+        assert balance_trusted(wallet, 'USDT') and fault.signed_confirmation.is_set()
+        assert evidence.snapshot.read_started_ns == started
+    if case in ('fill', 'fill_during_cancel'):
+        assert wallet._fill_confirmation_pending
+    metrics = evidence.diagnostics(clock[0])
+    assert metrics['wallet_slow_retries_total'] == int(retried)
+    assert metrics['wallet_slow_retry_confirmed_total'] == int(case == 'stalled')
+    if retried:
+        assert evidence.retry_after_ns == calls[1] + 2_000_000_000

@@ -298,5 +298,11 @@ def test_transport_and_wallet_diagnostics_include_only_bounded_request_evidence(
     assert result['connection_reused'] is False and result['headers_sent'] is True
     assert result['elapsed_ms'] == 32 and result['error_type'] == record.error_type
     record.event, record.asset, record.currency_ms, record.account_ms = 'okx_wallet_recheck', 'USDT', 100, 101
+    record.wallet_mark_echo_matches_total = 3
+    record.wallet_slow_retries_total = 2
+    record.wallet_slow_retry_confirmed_total = 1
     wallet = json.loads(formatter.format(record))
+    assert wallet['wallet_mark_echo_matches_total'] == 3
+    assert wallet['wallet_slow_retries_total'] == 2
+    assert wallet['wallet_slow_retry_confirmed_total'] == 1
     assert (wallet['asset'], wallet['currency_ms'], wallet['account_ms']) == ('USDT', 100, 101)

@@ -33,6 +33,9 @@ class WalletReadMetrics:
     shared_sweeps: int = 0
     inflight_matches: int = 0
     retry_matches: int = 0
+    mark_echo_matches: int = 0
+    slow_retries: int = 0
+    slow_retry_confirmed: int = 0
     capped_equity_matches: int = 0
     cash_preserving_marks: int = 0
     fixed_hold_marks: int = 0
@@ -56,6 +59,9 @@ class WalletReadMetrics:
         return dict(wallet_reads_total=self.reads, wallet_fault_reads_total=self.fault_reads, wallet_shared_sweeps_total=self.shared_sweeps,
                     wallet_inflight_matches_total=self.inflight_matches,
                     wallet_retry_matches_total=self.retry_matches,
+                    wallet_mark_echo_matches_total=self.mark_echo_matches,
+                    wallet_slow_retries_total=self.slow_retries,
+                    wallet_slow_retry_confirmed_total=self.slow_retry_confirmed,
                     wallet_capped_equity_matches_total=self.capped_equity_matches,
                     wallet_cash_preserving_marks_total=self.cash_preserving_marks,
                     wallet_fixed_hold_marks_total=self.fixed_hold_marks,
@@ -303,6 +309,7 @@ class _BalanceFault(NamedTuple):
     usdt_mark_only: bool = False
     usdt_cash_capped: bool = False
     signed_overlap: _SignedOverlap | None = None
+    signed_mark_echo_ns: int | None = None
 
     @property
     def retention_row(self):
@@ -821,7 +828,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
         retention_read_ns = None
         failure = 'frame_not_newer'
     cash_hold = None
-    amounts_since_ns = allocation_since_ns = cash_split_since_ns = None
+    amounts_since_ns = allocation_since_ns = cash_split_since_ns = signed_mark_echo_ns = None
     usdt_mark_only = usdt_cash_capped = False
     if retention_read_ns:
         # New envelopes always advance the venue fence. Remember when these
@@ -861,6 +868,15 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
             if (previous and asset == 'USDT' and not connector._fill_confirmation_pending
                     and (same_row or private_conflict.follows_usdt_mark(previous.private_conflict))):
                 allocation_since_ns = previous.allocation_since_ns
+                # One valuation-only frame raced a renewal. A later WS echo
+                # of the renewed signed row can corroborate the retry. Keep
+                # the exact split clock separate and never bridge a debit.
+                if (previous.usdt_mark_only and previous.received_ns == retention_started_ns
+                        and previous.account_ms < snapshot.venue_ms < private_conflict.event_ms
+                        and snapshot.read_started_ns != retention_read_ns and available_change == 'unchanged'
+                        and _cash_gap_match(snapshot, asset, gap) is True
+                        and _spot_only_wallet(connector) and _spot_fill_checks(connector) == frozenset()):
+                    signed_mark_echo_ns = previous.received_ns
     faults[asset] = _BalanceFault(max(currency_ms or 0, previous.currency_ms if previous else 0),
                                   max(account_ms or 0, previous.account_ms if previous else 0, frame_ms),
                                   received_ns, needs_signed_read,
@@ -868,6 +884,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                                   confirmation, signed_dispute, retention_read_ns, retention_started_ns=retention_started_ns,
                                   retention_snapshot=connector.balance_snapshot if retention_read_ns else None,
                                   retention_failure=failure, cash_hold=cash_hold, amounts_since_ns=amounts_since_ns,
+                                  signed_mark_echo_ns=signed_mark_echo_ns,
                                   cash_split_since_ns=cash_split_since_ns,
                                   allocation_since_ns=allocation_since_ns, usdt_mark_only=usdt_mark_only,
                                   usdt_cash_capped=usdt_cash_capped)
@@ -985,6 +1002,9 @@ def _repeated_signed_allocation(connector, asset, fault, started_ns):
     # USDT valuation can move during a retry. Both signed rows must still
     # corroborate the uninterrupted cash allocation and frozen amount.
     since = fault.cash_split_since_ns if asset == 'USDT' else fault.amounts_since_ns
+    if (asset == 'USDT' and fault.signed_mark_echo_ns and connector.balance_faults.keys() == {'USDT'}
+            and _spot_only_wallet(connector)):
+        since = fault.signed_mark_echo_ns
     if (_spot_fill_checks(connector) != frozenset() or fault.cash_hold.max_excess
             or since is None or started_ns <= since):
         return False
@@ -1110,6 +1130,19 @@ class WalletReadNeed:
         return cls(start, evidence.snapshot, tuple(evidence.faults.items()), deadline,
                    (connector.account_uid, connector.trading_environment), connector._last_confirmation_requested_ns)
 
+    def retry_delay(self, connector):
+        """Leave one p90 trip and 20 ms of slack inside the original retention window."""
+        evidence = connector.wallet_evidence
+        if (evidence.episode_reads != 1 or not evidence.p90_ns or len(self.disputes) != 1
+                or self.started_ns < evidence.retry_after_ns or not _spot_only_wallet(connector)):
+            return None
+        asset, fault = self.disputes[0]
+        if (asset != 'USDT' or _disputed_spot_fault(fault, asset, self.previous) is None
+                or fault.cash_hold is None or _freeze_failure(connector, asset, fault.private_conflict)):
+            return None
+        delay = self.deadline_ns - self.started_ns - evidence.p90_ns - 20_000_000
+        return delay / 1e9 if delay >= evidence.p90_ns + 20_000_000 else None
+
     def covered(self, connector):
         evidence = connector.wallet_evidence
         snapshot = evidence.snapshot
@@ -1147,6 +1180,8 @@ class WalletEvidence:
     first_read_ns: int | None = None
     episode_rest_ns: int = 0
     episode_reads: int = 0
+    retry_after_ns: int = 0
+    retry_need: WalletReadNeed | None = None
 
     def begin_wait(self, now_ns):
         """One interval across currencies. Count only the overlap of an existing GET."""
@@ -1184,16 +1219,27 @@ class WalletEvidence:
             # Nearest-rank p90. Sort only at publication, never on a controller tick.
             self.p90_ns = sorted(self.durations)[-1 - len(self.durations) // 10]
 
-    async def read(self, notifier, request):
-        notifier.consume_wallet_refresh()
+    def _count_request(self):
         self.metrics.reads += 1
         if self.faults:
             self.metrics.fault_reads += 1
-        self.in_flight_ns = started = monotonic_ns()
         if self.metrics.started_ns is not None:
             self.episode_reads += 1
             if self.first_read_ns is None:
-                self.first_read_ns = started
+                self.first_read_ns = self.in_flight_ns
+
+    def start_retry(self, need, interval):
+        # Charge both trips. Do not consume a poll or renew the logical read.
+        self.retry_after_ns = monotonic_ns() + int(interval * 1e9)
+        self.retry_need = need
+        self.metrics.slow_retries += 1
+        self._count_request()
+
+    async def read(self, notifier, request):
+        notifier.consume_wallet_refresh()
+        self.retry_need = None
+        self.in_flight_ns = started = monotonic_ns()
+        self._count_request()
         try:
             response = await request
         finally:
@@ -1254,6 +1300,8 @@ class WalletEvidence:
             self.metrics.settled()
             if matched:
                 self.metrics.inflight_matches += 1
+                if any(f.signed_mark_echo_ns and started_ns <= f.received_ns for f in matching_freezes.values()):
+                    self.metrics.mark_echo_matches += 1
                 if any(f.usdt_cash_capped and started_ns <= f.received_ns for f in matching_freezes.values()):
                     self.metrics.capped_equity_matches += 1
                 if any(f.retention_read_ns != f.retention_snapshot.read_started_ns for f in matching_freezes.values()):
@@ -1426,6 +1474,8 @@ async def refresh_account_balances(connector, request):
                     _invalidate(connector, asset, currency_ms=stamp, account_ms=snapshot_ms)
             raise
         if snapshot_ms is not None:
+            if evidence.retry_need is not None and evidence.retry_need.covered(connector):
+                evidence.metrics.slow_retry_confirmed += 1
             evidence.observe_latency(duration_ns)
             connector._account_update_ms = max(connector._account_update_ms, snapshot_ms)
     else:

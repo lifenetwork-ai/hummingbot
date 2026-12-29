@@ -379,8 +379,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
             self._cancel_fill_retry()
             self._fill_confirmation_pending = False
             try:
-                await refresh_account_balances(self, self._api_get(
-                    path_url=CONSTANTS.OKX_BALANCE_PATH, is_auth_required=True))
+                await refresh_account_balances(self, self._read_spot_wallet())
             finally:
                 self._reading_fill_checks = frozenset()
 

@@ -275,6 +275,61 @@ class OKXAccountPolling:
                 self._clock_generation += 1
         return await super()._api_get(*args, **kwargs)
 
+    async def _read_spot_wallet(self):
+        """Retry one stalled signed GET, serially, without renewing any dispute or fill clock."""
+        from hummingbot.core.order_submission_guard import spot_wallet_scope
+
+        def request():
+            return self._api_get(path_url=OKX_BALANCE_PATH, is_auth_required=True)
+
+        evidence = self.wallet_evidence
+        need = WalletReadNeed.capture(self)
+        delay = need.retry_delay(self) if need is not None else None
+        if delay is None or self._active_poll_notifier is not self._poll_notifier:
+            return await request()
+        scope = spot_wallet_scope(self)
+        notifier = self._poll_notifier
+        generation = self._clock_generation
+        limit, _ = self.throttler.get_related_limits(OKX_BALANCE_PATH)
+        if scope is None or limit is None or not self._time_synchronizer.has_time_offset:
+            return await request()
+
+        def can_retry():
+            # A changed frame or fill must get its normal queued read. Leave
+            # one rate-limit slot for that path even after the retry.
+            return (self._active_poll_notifier is self._poll_notifier is notifier and not notifier.refresh.is_set()
+                    and self._time_synchronizer.has_time_offset and self._clock_generation == generation
+                    and not self._clock_refresh_lock.locked() and spot_wallet_scope(self) == scope
+                    and evidence.snapshot is need.previous and evidence.faults.get('USDT') is need.disputes[0][1]
+                    and WalletReadNeed.capture(self) == need
+                    and need.retry_delay(self) is not None
+                    and monotonic_ns() + evidence.p90_ns < need.deadline_ns
+                    and self.throttler.execute_task(OKX_BALANCE_PATH).has_capacity_for(2))
+
+        loop = asyncio.get_running_loop()
+        alarm = asyncio.timeout(None)
+
+        def interrupt_stalled_read():
+            if can_retry():
+                alarm.reschedule(loop.time())
+
+        try:
+            async with alarm:
+                timer = loop.call_later(delay, interrupt_stalled_read)
+                try:
+                    return await request()
+                finally:
+                    timer.cancel()
+        except TimeoutError:
+            # A transport error or external cancellation is never a retry signal.
+            if not alarm.expired() or not can_retry():
+                raise
+
+        # The first GET has unwound. Keep the same lock and logical read
+        # start so later account changes cannot gain earlier confirmation.
+        evidence.start_retry(need, limit.time_interval)
+        return await request()
+
     async def _read_account_swap_positions(self, **request_options):
         rows = await read_swap_position_rows(self, **request_options)
         return [(row['instId'], Decimal(str(row['pos'])), row) for row in rows]
