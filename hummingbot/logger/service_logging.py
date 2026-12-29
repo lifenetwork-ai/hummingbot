@@ -75,7 +75,7 @@ class ServiceFormatter(logging.Formatter):
                      "withdrawal_trigger", "withdrawal_decisions", "wallet_evidence_version", "wallet_frame_version",
                      "two_sided_ms", "restricted_two_sided_ms", "buy_missing_ms", "sell_missing_ms", "eligibility_unknown_ms",
                      "buy_add_blocked_ms", "sell_add_blocked_ms", "retained_buy_level_ms", "retained_sell_level_ms",
-                     "withdrawal_reasons", "withdrawal_stages", "withdrawal_policy",
+                     "withdrawal_reasons", "withdrawal_stages", "withdrawal_policy", "market_detail",
                      "buy_wait_stage", "sell_wait_stage", "ownership_reason_code", "sqlstate", "connection_invalidated",
                      "ownership_backend_pid", "child_pid", "probe_started_at_ns", "probe_finished_at_ns",
                      "recovery_probe_started_at_ns", "recovery_probe_finished_at_ns",

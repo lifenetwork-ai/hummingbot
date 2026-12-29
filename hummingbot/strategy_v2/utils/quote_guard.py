@@ -17,6 +17,11 @@ from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.order_submission_guard import current_dispatch_order
 
+MARKET_OBSERVATION_FAILURES = frozenset({
+    "stale_book", "own_order_limit", "invalid_own_order", "invalid_book", "inconsistent_own_depth",
+    "empty_or_filtered_depth", "depth_limit", "crossed_book", "inconsistent_observation", "invalid_observation",
+})
+
 
 class SidewaysRange(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -168,6 +173,7 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
                 ambiguous[index].add(projected)
             own[index][projected] = own[index].get(projected, Decimal("0")) + amount
         rows = []
+        inconsistent_depth = False
         best, depths = [], []
         missing_detail = None
         rules = getattr(connector, "trading_rules", {})
@@ -190,7 +196,7 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
                 noise = Decimal(str(math.ulp(float(quantity)))) * 2
                 if remaining < -noise:
                     if price not in ambiguous[index]:
-                        raise ValueError("inconsistent_own_depth")
+                        inconsistent_depth = True
                     continue
                 # Discard residual that could be the upstream double's rounding
                 # error, including very large quantities with tiny tick sizes.
@@ -202,7 +208,7 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
                 missing_detail = "depth_limit" if len(levels) == max_levels else (missing_detail or "empty_or_filtered_depth")
             if candidate is not None and any(price not in seen and price not in ambiguous[index]
                                              and (price >= candidate if index == 0 else price <= candidate) for price in own[index]):
-                raise ValueError("inconsistent_own_depth")
+                inconsistent_depth = True
             best.append(candidate)
             depths.append(depth)
         if ((rows[0] and rows[1] and rows[0][0][0] >= rows[1][0][0])
@@ -210,15 +216,17 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
             raise ValueError("crossed_book")
         if ids != _book_version(book) or orders != _orders(connector, pair, max_orders):
             raise ValueError("inconsistent_observation")
+        # A fill or a new book during traversal invalidates the comparison
+        # itself. Only a stable mismatch can start own-depth recovery.
+        if inconsistent_depth:
+            raise ValueError("inconsistent_own_depth")
         mid = (best[0] + best[1]) / 2 if None not in best else None
         spread = (best[1] - best[0]) / mid * 10000 if mid is not None else None
         return MarketObservation(mid, book_at, now, (ids, tuple(rows)),
                                  missing_detail if mid is None else ("conservative_own_quantity_bound" if any(ambiguous) else None),
                                  depths[0], depths[1], spread, missing_detail != "depth_limit")
     except (ValueError, ArithmeticError, TypeError, AttributeError, OverflowError) as error:
-        known = {"stale_book", "own_order_limit", "invalid_own_order", "invalid_book", "inconsistent_own_depth",
-                 "empty_or_filtered_depth", "depth_limit", "crossed_book", "inconsistent_observation"}
-        detail = str(error) if str(error) in known else "invalid_observation"
+        detail = str(error) if str(error) in MARKET_OBSERVATION_FAILURES else "invalid_observation"
         return MarketObservation(None, book_at, now, detail=detail)
 
 

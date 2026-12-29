@@ -394,14 +394,15 @@ async def test_signed_mark_then_private_echo_reuses_only_a_fully_corroborated_re
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', [
-    'stalled', 'fast', 'no_history', 'slow_history', 'timeout', 'cancelled', 'fresh_frame', 'expired',
+    'stalled', 'base', 'pair', 'pair_changed', 'another_market', 'p90_142', 'fast', 'no_history', 'slow_history',
+    'timeout', 'cancelled', 'fresh_frame', 'expired',
     'fill', 'lost_owner', 'shared', 'last_slot', 'unbound', 'switched', 'second_fails', 'stale_retry',
     'cooldown', 'clock_resync', 'fill_during_cancel', 'owner_session', 'late_reply', 'missing_limit',
 ])
 async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_dispute(monkeypatch, case):
     # Replay 03:03:55.695. The initial GET is still outstanding after 544 ms.
     # Advance the clock and fire the scheduled callback without real sleeps.
-    state, clock, _ = await timed_wallet(monkeypatch, [126] * 5)
+    state, clock, _ = await timed_wallet(monkeypatch, [142 if case == 'p90_142' else 126] * 5)
     wallet = state.wallet
     owner = committed_buy_guard(state, monkeypatch).owner
     owner.connectors = {'okx': wallet}
@@ -418,9 +419,15 @@ async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_
     if case == 'slow_history':
         evidence.p90_ns = 180_000_000
     row = dict(state.rows[1], eq='9999', availBal='9997', availEq='9998', frozenBal='1')
+    base = dict(state.rows[0], availBal='990', availEq='990', frozenBal='9')
+    if case == 'another_market':
+        owner.spot_outflow.policy['trading_pair'] = 'ETH-USDT'
+    private = {'base': [base], 'pair': [base, row], 'pair_changed': [row, base], 'another_market': [base]}.get(case, [row])
+    asset = private[0]['ccy']
+    signed = [base if base in private else state.rows[0], row if row in private else state.rows[1]]
     origin = clock[0]
-    await private_account_update(wallet, dict(uTime=str(state.stamp + 220), details=[row]))
-    fault = wallet.balance_faults['USDT']
+    await private_account_update(wallet, dict(uTime=str(state.stamp + 220), details=private))
+    fault = wallet.balance_faults[asset]
     assert fault.retention_deadline_ns == origin + 300_000_000
     clock[0] += 1_000_000
     started = clock[0]
@@ -439,7 +446,7 @@ async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_
         nonlocal inflight
         assert not inflight and evidence.lock.locked()
         assert kwargs == dict(path_url=OKX_BALANCE_PATH, is_auth_required=True)
-        assert not balance_trusted(wallet, 'USDT')
+        assert not balance_trusted(wallet, asset)
         assert evidence.snapshot is before
         calls.append(clock[0])
         inflight += 1
@@ -455,6 +462,9 @@ async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_
                     clock[0] += int(delay * 1e9)
                     if case == 'fill':
                         wallet.request_fill_confirmation(clock[0])
+                    if case == 'pair_changed':
+                        await private_account_update(wallet, dict(uTime=str(state.stamp + 300), details=[
+                            dict(base, availBal='989', availEq='989', frozenBal='10')]))
                     if case == 'fresh_frame':
                         await private_account_update(wallet, dict(uTime=str(state.stamp + 300), details=[dict(row, eq='10000')]))
                     if case == 'expired':
@@ -481,17 +491,17 @@ async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_
                         if case == 'fill_during_cancel':
                             wallet.request_fill_confirmation(clock[0])
                         if case == 'late_reply':
-                            return dict(code='0', data=[dict(uTime=str(state.stamp + 450), details=[state.rows[0], row])])
+                            return dict(code='0', data=[dict(uTime=str(state.stamp + 450), details=signed)])
                         raise
                 clock[0] = origin + 545_000_000
             else:
-                assert wallet.balance_faults['USDT'] is fault
+                assert wallet.balance_faults[asset] is fault
                 assert fault.retention_deadline_ns == origin + 300_000_000
-                clock[0] += 126_000_000
+                clock[0] += evidence.p90_ns
                 if case == 'second_fails':
                     raise IOError('second request failed')
             stamp = 101 if case == 'stale_retry' else 450
-            return dict(code='0', data=[dict(uTime=str(state.stamp + stamp), details=[state.rows[0], row])])
+            return dict(code='0', data=[dict(uTime=str(state.stamp + stamp), details=signed)])
         finally:
             inflight -= 1
 
@@ -506,21 +516,23 @@ async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_
                 await confirmation
         else:
             await confirmation
-    retried = case in ('stalled', 'stale_retry', 'second_fails')
+    confirmed_retry = case in ('stalled', 'base', 'pair', 'p90_142')
+    retried = confirmed_retry or case in ('stale_retry', 'second_fails')
     assert len(calls) == 1 + int(retried)
     assert not inflight and not evidence.lock.locked() and evidence.in_flight_ns is None
     assert all(handle.cancelled() for _, _, handle in timers)
     if error or case == 'stale_retry':
-        assert not balance_trusted(wallet, 'USDT') and not fault.signed_confirmation.is_set()
+        assert not balance_trusted(wallet, asset) and not fault.signed_confirmation.is_set()
         assert evidence.snapshot is before
-    elif case in ('stalled', 'fast'):
+    elif confirmed_retry or case == 'fast':
+        assert not wallet.balance_faults
         assert clock[0] < fault.retention_deadline_ns
-        assert balance_trusted(wallet, 'USDT') and fault.signed_confirmation.is_set()
+        assert balance_trusted(wallet, asset) and fault.signed_confirmation.is_set()
         assert evidence.snapshot.read_started_ns == started
     if case in ('fill', 'fill_during_cancel'):
         assert wallet._fill_confirmation_pending
     metrics = evidence.diagnostics(clock[0])
     assert metrics['wallet_slow_retries_total'] == int(retried)
-    assert metrics['wallet_slow_retry_confirmed_total'] == int(case == 'stalled')
+    assert metrics['wallet_slow_retry_confirmed_total'] == int(confirmed_retry)
     if retried:
         assert evidence.retry_after_ns == calls[1] + 2_000_000_000

@@ -4539,3 +4539,185 @@ async def test_wallet_depth_reports_base_and_quote_independently_without_sending
     assert c.quote_diagnostics['wallet_missing'] == {'BUY': ['base'], 'SELL': ['base']}
     assert c.prepare_entry_order(state.levels[0].executor.config) is None
     assert not c._stops_requested
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'paired', 'reverse', 'sell_fill', 'base_only', 'ws_echo', 'two_echoes', 'new_fill', 'expiry', 'missing_ack',
+    'base_short', 'quote_short', 'base_principal', 'quote_principal', 'no_frozen', 'changed_witness', 'wrong_clock',
+    'later_debit', 'missing_peer', 'different_pair', 'inflight_echo', 'separate_frames', 'stale_owner',
+    'repeat_echo', 'late_conflict', 'stale_quote',
+])
+async def test_spot_pair_overlap_preserves_only_funded_acknowledged_orders(monkeypatch, case):
+    """A fill settled while REST ran. One or both private allocations disagreed with the signed response."""
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence, retain_entry_fill
+
+    state = await ladder(monkeypatch, buys=10, skew=True, full_ladder=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    acknowledge_ladder(state, guard)
+    wallet, c = state.wallet, state.controller
+    pair = c.config.trading_pair
+    side = TradeType.SELL if case == 'sell_fill' else TradeType.BUY
+    native, quote, signed_quote = private_first_rows(state)
+    if case != 'two_echoes':
+        signed_quote = dict(quote, eq='9999', frozenBal='98')
+    if case in ('base_only', 'stale_quote'):
+        signed_quote = quote
+    base = dict(state.rows[0], uTime=str(native), availBal='990', availEq='990', frozenBal='10')
+    signed_base = dict(base, availBal='989', availEq='989', frozenBal='11')
+    if case == 'base_short':
+        signed_base.update(availBal='.5', availEq='.5', frozenBal='999.5')
+    if case == 'quote_short':
+        quote.update(availBal='99', availEq='99', frozenBal='9900')
+        signed_quote.update(availBal='99', availEq='99', frozenBal='9900')
+    if case == 'base_principal':
+        signed_base.update(cashBal='1001')
+    if case == 'quote_principal':
+        signed_quote.update(cashBal='10001')
+    if case == 'no_frozen':
+        del base['frozenBal']
+    if case == 'wrong_clock':
+        signed_base['uTime'] = str(native - 1)
+    evidence = EntryFillEvidence((native - 50) / 1000, time.monotonic_ns(), 1)
+    retain_entry_fill(wallet, pair, side, evidence)
+    received, scope = evidence.confirmation_key(pair, side)
+    wallet.request_fill_confirmation(received, scope=scope)
+
+    async def request(**kwargs):
+        if case == 'separate_frames':
+            await private_account_update(wallet, dict(uTime=str(native + 64), details=[base]))
+        rows = [quote] if case == 'separate_frames' else [base, quote]
+        await private_account_update(wallet, dict(uTime=str(native + 65), details=rows))
+        assert evidence.wait(wallet, 'okx', pair, side, 1000., 5., {'okx': wallet}) is None
+        details = [signed_base, signed_quote]
+        return dict(code='0', data=[dict(uTime=str(native + 150), details=details[::-1] if case == 'reverse' else details)])
+
+    wallet._api_get = request
+    await wallet._update_balances()
+    fault = wallet.balance_faults['BTC']
+    if case in ('ws_echo', 'two_echoes', 'later_debit', 'expiry', 'inflight_echo', 'repeat_echo', 'late_conflict'):
+        rows = [signed_base, signed_quote] if case == 'two_echoes' else [signed_base]
+        if case == 'later_debit':
+            rows = [dict(signed_base, availBal='1', frozenBal='999')]
+        echo = dict(uTime=str(native + 159), details=rows)
+        if case == 'inflight_echo':
+            async def concurrent(**kwargs):
+                await private_account_update(wallet, echo)
+                return dict(code='0', data=[dict(uTime=str(native + 155), details=[signed_base, signed_quote])])
+
+            wallet._api_get = concurrent
+            await wallet._update_balances()
+        else:
+            await private_account_update(wallet, echo)
+        if case == 'repeat_echo':
+            updated = wallet.balance_faults['BTC']
+            await private_account_update(wallet, echo)
+            assert updated is wallet.balance_faults['BTC']
+        if case == 'late_conflict':
+            await private_account_update(wallet, dict(uTime=str(native + 161), details=[dict(signed_base, availBal='97')]))
+        if case == 'expiry':
+            use_wallet_clock(monkeypatch, lambda: fault.received_ns + 300_000_000)
+    if case == 'new_fill':
+        retain_entry_fill(wallet, pair, side, EntryFillEvidence(evidence.timestamp + .1, received + 1, 2))
+    if case == 'stale_quote':
+        later = dict(signed_quote, uTime=str(native + 180))
+        await private_account_update(wallet, dict(uTime=str(native + 181), details=[later]))
+    if case == 'stale_owner':
+        guard.owner.generation += 1
+    if case == 'missing_ack':
+        del state.levels[-1].order._spot_wallet_ack
+    if case == 'changed_witness':
+        wallet.balance_faults['BTC'] = fault._replace(retention_read_ns=None)
+    if case == 'missing_peer':
+        del wallet.balance_faults['USDT']
+    if case == 'different_pair':
+        wallet.request_fill_confirmation(received, scope=('ETH-USDT', side, evidence.timestamp))
+    state.sync()
+    state.connector._mm_entry_fills = wallet._mm_entry_fills
+    state.connector._pending_fill_checks = wallet._pending_fill_checks
+    state.connector._fill_confirmation_pending = wallet._fill_confirmation_pending
+    before = guard.projection.status()
+    stops = await state.run()
+    assert all(isinstance(action, StopExecutorAction) for action in stops)
+    assert not c.create_actions_proposal()
+    assert not fault.signed_confirmation.is_set()
+    assert not okx_account_observations.balance_trusted(wallet, 'BTC')
+    assert guard.projection.status() == before
+    if case in ('paired', 'reverse', 'sell_fill', 'base_only', 'ws_echo', 'two_echoes', 'repeat_echo'):
+        assert not stops, c.processed_data
+        assert wallet.balance_faults['BTC'].retention_deadline_ns == fault.received_ns + 300_000_000
+        await read_wallet(wallet, native + 220, signed_base, signed_quote)
+        assert fault.signed_confirmation.is_set()
+        assert not wallet.balance_faults
+    elif case in ('base_short', 'quote_short', 'missing_ack'):
+        expected = state.levels[10:] if case == 'base_short' else state.levels[:10] if case == 'quote_short' else state.levels[-1:]
+        assert {a.executor_id for a in stops} == {level.executor.config.id for level in expected}
+    else:
+        assert len(stops) == 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['valuation', 'verified_mark', 'equity_shortfall', 'cash_change', 'fill', 'no_ack', 'old_read', 'unproved_freeze'])
+async def test_signed_mark_behind_unchanged_private_cash_echo_is_keep_only(monkeypatch, case):
+    state = await ladder(monkeypatch, buys=10, skew=True, full_ladder=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    acknowledge_ladder(state, guard)
+    wallet, c = state.wallet, state.controller
+    previous = wallet.balance_snapshot
+    quote = state.rows[1]
+    signed = dict(quote, eq='10001')
+    if case == 'verified_mark':
+        prior = dict(quote, availBal='9900', availEq='9899', eq='9989', frozenBal='90')
+        await read_wallet(wallet, state.stamp + 110, state.rows[0], prior)
+        previous = wallet.balance_snapshot
+        signed = dict(prior, eq='9989.5', frozenBal='90.5')
+        quote = dict(prior, eq='9990', frozenBal='91')
+    if case == 'equity_shortfall':
+        signed['eq'] = '9999'
+    if case == 'cash_change':
+        signed.update(availBal='9999', frozenBal='1')
+    if case == 'no_ack':
+        del state.levels[0].order._spot_wallet_ack
+    if case == 'old_read':
+        use_wallet_clock(monkeypatch, lambda: previous.read_started_ns + 1_000_000_000)
+    if case == 'unproved_freeze':
+        quote = dict(quote)
+        del quote['frozenBal']
+        await read_wallet(wallet, state.stamp + 110, state.rows[0], quote)
+
+    async def request(**kwargs):
+        if case == 'fill':
+            wallet.request_fill_confirmation(1)
+        with monkeypatch.context() as patch:
+            patch.setattr(guard.owner, 'connectors', {'okx': wallet})
+            await private_account_update(wallet, dict(uTime=str(state.stamp + 304), details=[quote]))
+        if case == 'verified_mark':
+            assert not wallet.balance_faults and wallet.frozen_quote_observation is None
+        return dict(code='0', data=[dict(uTime=str(state.stamp + 298), details=[state.rows[0], signed])])
+
+    wallet._api_get = request
+    await wallet._update_balances()
+    state.sync()
+    state.connector._mm_entry_fills = getattr(wallet, '_mm_entry_fills', None)
+    state.connector._fill_confirmation_pending = wallet._fill_confirmation_pending
+    state.connector._pending_fill_checks = wallet._pending_fill_checks
+    stops = await state.run()
+    assert not c.create_actions_proposal()
+    assert not okx_account_observations.balance_trusted(wallet, 'USDT')
+    assert len(stops) == {'valuation': 0, 'verified_mark': 0, 'no_ack': 1}.get(case, 20), c.processed_data
+    if case in ('valuation', 'verified_mark'):
+        assert wallet.balance_faults['USDT'].retention_read_ns == previous.read_started_ns
+        await read_wallet(wallet, state.stamp + 350, state.rows[0], signed)
+        assert okx_account_observations.balance_trusted(wallet, 'USDT')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('detail', ['inconsistent_own_depth', 'stale_book', 'not-a-public-detail'])
+async def test_market_withdrawal_carries_only_recognized_book_evidence(monkeypatch, caplog, detail):
+    state = await ladder(monkeypatch, buys=5)
+    c = state.controller
+    c.processed_data = dict(ready=False, reason='market_price_unavailable', quote_guard=dict(detail=detail))
+    assert len(c.stop_quote_actions(reason='market_price_unavailable')) == 10
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
+    payload = json.loads(ServiceFormatter('json', {}).format(record))
+    assert payload.get('market_detail') == (None if detail == 'not-a-public-detail' else detail)

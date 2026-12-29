@@ -82,7 +82,7 @@ class SpotRetentionProof(NamedTuple):
             return None
         if before_send:
             return None if self.can_wait_before_send else 'pending_create'
-        if buy and self.quote_disputed and (pending or not self.committed_buys_funded):
+        if buy and (self.quote_disputed or self.require_peer_ack) and (pending or not self.committed_buys_funded):
             return 'quote_balance_unverified'
         if not buy and not self.sells_funded:
             return 'base_balance_unverified'

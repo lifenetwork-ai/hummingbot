@@ -428,6 +428,7 @@ class BalanceVerifier:
             raise SpotRetentionDenied('inventory_cap')
         if not 0 <= reserved_base <= min(cash, equity):
             raise SpotRetentionDenied('base_reservation')
+        base_overlap = faults[self.asset].signed_overlap if self.asset in faults else None
         base_hold = None if self.trusted else faults[self.asset].cash_hold
         base_exact = self.trusted or (base_hold is not None and base_hold.exact)
         # A residual cannot prove a freeze. Require the free balance alone
@@ -450,9 +451,9 @@ class BalanceVerifier:
             available = quote.spendable(spot=True)
             if buy_notional > available:
                 raise SpotRetentionDenied('quote_reservation')
-            if scoped_buy_ack and not base_exact and sells_funded:
-                # A BTC residual requires independent USDT cover for a scoped
-                # BUY. Other levels need no additional reservation lookup.
+            if base_overlap is not None or (scoped_buy_ack and not base_exact and sells_funded):
+                # A disputed base or a scoped BUY with a base residual
+                # requires independent USDT cover including the fee reserve.
                 free = min(available, _amount(quote.available_equity))
         elif check_buy_cover and hold is not None:
             # Every signed and private view must independently cover the full
@@ -462,8 +463,15 @@ class BalanceVerifier:
         overlap = faults['USDT'].signed_overlap if 'USDT' in faults else None
         pending_fill = (overlap is not None and bool(overlap.fill_checks)
                         or failure is None and pending_sell_mark(connector, faults, handoff))
-        require_peer_ack = overlap is not None and overlap.require_peer_ack
-        if pending_fill or require_peer_ack:
+        require_peer_ack = base_overlap is not None or overlap is not None and overlap.require_peer_ack
+        if base_overlap is not None:
+            # A disputed base is never spendable. Only existing, individually
+            # acknowledged peers can rely on both full debit floors.
+            if (pending_fill or handoff or free is None
+                    or (quote.trusted and quote.signed_through_ms is None)):
+                raise SpotRetentionDenied('fill_cover_unverified')
+            sells_funded = free_base_covers_sells
+        elif pending_fill or require_peer_ack:
             # Even a fill verified during this read needs independent base
             # cover. Never count proceeds from an outstanding handoff.
             if (not self.trusted or not sell_costs_known or free is None

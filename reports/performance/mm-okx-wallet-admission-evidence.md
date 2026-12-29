@@ -551,3 +551,76 @@ cancellation, holding profile and ladder depth constant. Check
 `wallet_fault_cause`. Separate `ack_unverified` decisions from wallet
 timeouts and real shortfalls. Track two-sided coverage and time to
 replacement alongside cancellations.
+
+## 2026-12-29 · Concurrent BTC and USDT disputes on Demo revision 00619-5hg
+
+From 06:54:43 to 07:24:43 UTC, four Spot withdrawals affected at least
+ten orders each. Joining the logged order references to the order API
+identified 64 distinct orders. Two BUYs completed and 62 orders were
+canceled. A request to withdraw an executor alone cannot establish that
+the exchange canceled its order.
+
+| UTC | Requested | Canceled | Evidence at withdrawal |
+| --- | ---: | ---: | --- |
+| 06:56:17.466 | 18 | 18 | BTC and USDT disputed, then a private BTC tie |
+| 06:56:21.904 | 10 | 9 | Both assets disputed, then two private ties |
+| 07:16:05.256 | 18 | 17 | Market price unavailable. The first wallet warning followed 124 ms later |
+| 07:17:25.439 | 18 | 18 | USDT valuation differed. The wallet clock check failed during a signed read |
+
+A subsequent check through 07:40:20 found three more withdrawals at the
+300 ms wallet deadline, covering 17 canceled orders. One read had a recent
+p90 of 142 ms. Another saw a new private allocation about 151 ms into
+the wait. A third began with a BTC dispute. The tests exercise those
+conditions separately. When the allocation changes during a read the old
+retry must still yield to a new verification.
+
+At 07:31:06 the session recorded inconsistent own depth with a 57 ms
+old public book. Readiness returned 243 ms after the blocked observation
+was recorded. The earlier 07:16 withdrawal lacks that detail. Neither
+event contains the original book levels or the two raw streams. The
+local moving-book test proves a specific ordering defect without assuming
+it explains either production event.
+
+### Local replay and release checks
+
+The [lifecycle replay](../../test/hummingbot/connector/okx_lifecycle_replay.py)
+passed all 727 signed conflict timings from this window (564 USDT, 163
+BTC). It uses synthetic amounts and replays each conflict independently.
+For the 184 USDT mark conflicts with a changed unrealized PnL and a gap
+below 1e-8, the three supported valuation cases avoided a recheck in
+every replay. All seven adverse variants, including changed margin and
+changed available cash, still required verification. These are model
+outcomes. The export cannot establish the original funding amounts.
+
+The [wallet tests](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py)
+replay synthetic allocations and a fill retired during the read. Before
+the change, adding a BTC conflict to a USDT valuation change withdrew all
+20 orders. With both legs tied to one snapshot and the full fee-inclusive
+reservations covered, 20 acknowledged orders can wait. A short base or
+quote floor withdraws the corresponding ten. A missing peer ACK withdraws
+that peer. New risk stays blocked. The original 300 ms deadline and
+signed-read age still apply.
+
+The [poll tests](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py)
+exercise a single serial retry on either asset and both together, including
+a 142 ms p90, a changed sibling and an unrelated market. The
+[book tests](../../test/hummingbot/strategy_v2/controllers/test_quote_guard.py)
+require one bounded rescan on a moving snapshot. Stable inconsistent
+depth continues to block trading. Check the withdrawal's `market_detail`
+alongside the session events after deployment.
+
+One offline quote timing run reached durable OPEN for ten levels per
+side in 668.5 ms from the first proposal. Fill receipt to OPEN took
+730.0 ms for one BUY and 330.9 ms for one SELL, with all 23 diagnostic
+batches present. These two fills cannot establish a change in Demo
+latency or how many real withdrawals could safely have been avoided.
+
+Local regression checks passed for 8,573 tests across the strategy,
+OKX, core and logging suites, 9 submission stream tests and 2,048
+generated order and wallet sequences. The PostgreSQL runs passed 762
+and 105 cases respectively, with selected admission tests repeated.
+Four offline scenarios passed on the same image (`sha256:abeac404d8cd…`).
+They covered `quote-timing`, `quote-guards`, `rolling-refresh` and
+`inventory-skew`. After deployment, compare withdrawals by trigger,
+two-sided coverage and fill-to-OPEN latency over a matching 30-minute
+window. Keep the live performance check open until then.

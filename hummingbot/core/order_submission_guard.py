@@ -253,10 +253,17 @@ def retained_spot_buy_cost(connector, orders, session_id, generation, buy_notion
         return None
 
 
-def spot_wallet_scope(connector):
+def spot_wallet_scope(connector, *, disputed_assets=()):
     owner = _spot_wallet_owner(connector)
     if owner is None:
         return None
+    if disputed_assets:
+        # A full account read can include unrelated balances. Only retry
+        # a disputed base currency for the owner's managed Spot pair.
+        policy = getattr(getattr(owner, 'spot_outflow', None), 'policy', None)
+        pair = policy.get('trading_pair') if isinstance(policy, dict) else None
+        if any(asset != 'USDT' and pair != f'{asset}-USDT' for asset in disputed_assets):
+            return None
     return (id(owner), getattr(owner, 'generation', None), getattr(owner, 'mm_wallet_scope', None),
             getattr(connector, 'account_uid', None), getattr(connector, 'trading_environment', None))
 

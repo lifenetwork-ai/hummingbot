@@ -56,6 +56,7 @@ from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyCon
 from hummingbot.strategy_v2.utils.perpetual_reduction import InventoryReductionConfig, PerpetualExposureBudget
 from hummingbot.strategy_v2.utils.perpetual_reduction_runtime import PerpetualReductionMixin, quote_effect, quote_price
 from hummingbot.strategy_v2.utils.quote_guard import (
+    MARKET_OBSERVATION_FAILURES,
     MarketObservation,
     QuoteGuard,
     QuoteGuardConfig,
@@ -1292,8 +1293,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     levels = set()
                 self._requote.filled_levels(levels)
                 handoff_count = len(levels)
+        guard = self.processed_data.get('quote_guard') if reason == 'market_price_unavailable' else None
+        detail = guard.get('detail') if isinstance(guard, dict) else None
         observe_spot_withdrawals(
             self.config, executors, actions, reason, wallet_timing=wallet_timing,
+            market_detail=detail if isinstance(detail, str) and detail in MARKET_OBSERVATION_FAILURES else None,
             withdrawals=retention.withdrawals if retention is not None else None,
             stages=stages, wallet_handoff_levels=handoff_count,
             policy_reasons=retention.policy_reasons if retention is not None else None,

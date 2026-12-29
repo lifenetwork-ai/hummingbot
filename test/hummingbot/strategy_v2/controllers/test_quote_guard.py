@@ -384,3 +384,31 @@ def test_own_depth_recovery_uses_two_distinct_okx_updates_within_one_second():
         assert evaluate(stamp)['recovery_valid_samples'] == 1
     market.apply_diff_message(OrderBookMessage(OrderBookMessageType.DIFF, levels, 1003.3))
     assert evaluate(1003.3)['ready']
+
+
+@pytest.mark.parametrize('change', ['book', 'tracker', 'none', 'keeps_moving'])
+@pytest.mark.parametrize('bid', [98, 99])
+def test_recheck_own_depth_only_if_snapshot_moved_during_scan(change, bid):
+    # A missing competitive price and a smaller public quantity both require a stable snapshot.
+    own = order()
+    connector = SimpleNamespace(name='okx', in_flight_orders={'own': own})
+    calls = []
+
+    def bids():
+        calls.append(True)
+        if change == 'keeps_moving' or change == 'book' and len(calls) == 1:
+            sample.last_diff_uid += 1
+        if change == 'tracker':
+            connector.in_flight_orders.clear()
+        return [OrderBookRow(99 if len(calls) > 1 else bid, 20 if len(calls) > 1 else 9, 1000)]
+
+    sample = SimpleNamespace(snapshot_uid=1000, last_diff_uid=1000, bid_entries=bids,
+                             ask_entries=lambda: [OrderBookRow(101, 20, 1000)])
+    result = observe_market(connector, sample, 'LIFE-USDT', now=1002, max_age_seconds=10, max_levels=5, max_orders=10)
+    assert len(calls) == (1 if change == 'none' else 2)
+    if change == 'none':
+        assert result.detail == 'inconsistent_own_depth' and result.market_mid is None
+    elif change == 'keeps_moving':
+        assert result.detail == 'inconsistent_observation' and result.market_mid is None
+    else:
+        assert result.market_mid == 100

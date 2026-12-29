@@ -287,7 +287,7 @@ class OKXAccountPolling:
         delay = need.retry_delay(self) if need is not None else None
         if delay is None or self._active_poll_notifier is not self._poll_notifier:
             return await request()
-        scope = spot_wallet_scope(self)
+        scope = spot_wallet_scope(self, disputed_assets=evidence.faults)
         notifier = self._poll_notifier
         generation = self._clock_generation
         limit, _ = self.throttler.get_related_limits(OKX_BALANCE_PATH)
@@ -299,8 +299,10 @@ class OKXAccountPolling:
             # one rate-limit slot for that path even after the retry.
             return (self._active_poll_notifier is self._poll_notifier is notifier and not notifier.refresh.is_set()
                     and self._time_synchronizer.has_time_offset and self._clock_generation == generation
-                    and not self._clock_refresh_lock.locked() and spot_wallet_scope(self) == scope
-                    and evidence.snapshot is need.previous and evidence.faults.get('USDT') is need.disputes[0][1]
+                    and not self._clock_refresh_lock.locked()
+                    and spot_wallet_scope(self, disputed_assets=evidence.faults) == scope
+                    and evidence.snapshot is need.previous
+                    and all(evidence.faults.get(asset) is fault for asset, fault in need.disputes)
                     and WalletReadNeed.capture(self) == need
                     and need.retry_delay(self) is not None
                     and monotonic_ns() + evidence.p90_ns < need.deadline_ns

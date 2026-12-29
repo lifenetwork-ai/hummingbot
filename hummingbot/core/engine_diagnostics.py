@@ -452,7 +452,7 @@ _WITHDRAWAL_CAUSES = frozenset(('quote_balance_unverified', 'base_balance_unveri
 
 
 def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=None, stages=None, retention_denial=None,
-                             retention_detail=None, retention_executor=None, wallet_fault_cause=None, policy_reasons=None,
+                             retention_detail=None, retention_executor=None, wallet_fault_cause=None, policy_reasons=None, market_detail=None,
                              wallet_wait_ms=None, wallet_last_frame_age_ms=None, wallet_handoff_levels=None, wallet_timing=None):
     """Correlate a withdrawal decision with quote traces, never an exchange ACK."""
     if not actions or config.connector_name != 'okx' or not config.runtime_config_managed:
@@ -499,7 +499,7 @@ def observe_spot_withdrawals(config, executors, actions, reason, *, withdrawals=
                        retention_denial=retention_denial, retention_detail=retention_detail, retention_executor=retention_executor,
                        wallet_fault_cause=wallet_fault_cause, wallet_handoff_levels=wallet_handoff_levels,
                        wallet_wait_ms=wallet_wait_ms, wallet_last_frame_age_ms=wallet_last_frame_age_ms, **(wallet_timing or {}),
-                       withdrawal_trigger=reason, withdrawal_decisions=','.join(decisions) or None,
+                       withdrawal_trigger=reason, withdrawal_decisions=','.join(decisions) or None, market_detail=market_detail,
                        withdrawal_reasons=','.join(causes) or None,
                        withdrawal_policy=','.join(policies) if policy_reasons else None,
                        withdrawal_stages=','.join(stages.get(key, 'other') for key in refs) if stages else None))
