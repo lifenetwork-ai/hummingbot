@@ -650,6 +650,7 @@ async def test_second_usdt_frame_races_first_urgent_read(monkeypatch, case):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', [
     'funded', 'base_short', 'quote_short', 'missing_ack', 'stale_scope', 'late_fill',
+    'lagging_after_frame', 'lagging_stale', 'lagging_changed', 'lagging_expired',
     'changed_book', 'no_followup', 'late_followup', 'unrenewed', 'expired', 'read_failed',
     'base_only', 'quote_only', 'unknown_fee', 'missing_buy_hold', 'original_age', 'changed_account',
     'fill_since_snapshot', 'fee_short', 'second_tick_expiry', 'repeated_read', 'no_new_snapshot', 'no_signed_book', 'partial', 'pending_cancel', 'owner_lost',
@@ -679,15 +680,23 @@ async def test_resting_quotes_during_post_conflict_read(monkeypatch, case, caplo
     if case == 'quote_only':
         rows = [private_quote]
 
+    frame = dict(uTime=str(state.stamp + 315), details=rows)
+    after_frame = case.startswith('lagging_')
+
     async def overlapping(**kwargs):
         nonlocal now
-        now = dispute
-        await private_account_update(wallet, dict(uTime=str(state.stamp + 315), details=rows))
+        if not after_frame:
+            now = dispute
+            await private_account_update(wallet, frame)
         now += 90_000_000
-        stamp = state.stamp + (109 if case == 'no_new_snapshot' else 200)
+        stamp = state.stamp + (109 if case in ('no_new_snapshot', 'lagging_stale') else 200)
         return dict(code='0', data=[dict(uTime=str(stamp), details=[base, quote])])
 
     now += 93_000_000
+    if after_frame:
+        now = dispute
+        await private_account_update(wallet, frame)
+        now += 1_000_000
     wallet._api_get = overlapping
     with monkeypatch.context() as patch:
         patch.setattr(guard.owner, 'connectors', {'okx': wallet})
@@ -696,7 +705,7 @@ async def test_resting_quotes_during_post_conflict_read(monkeypatch, case, caplo
         await wallet._update_balances()
     state.sync()
     assert wallet.balance_faults.keys() == {row['ccy'] for row in rows}
-    if case not in ('no_new_snapshot', 'no_signed_book'):
+    if case not in ('no_new_snapshot', 'no_signed_book', 'lagging_stale'):
         assert wallet.balance_snapshot.spot_book is not None
         assert connector.spot_wallet_book() == wallet.balance_snapshot.spot_book
     confirmations = [f.signed_confirmation for f in wallet.balance_faults.values()]
@@ -749,12 +758,12 @@ async def test_resting_quotes_during_post_conflict_read(monkeypatch, case, caplo
             connector._fill_confirmation_pending = True
         elif case == 'fill_since_snapshot':
             connector._last_confirmation_requested_ns = dispute - 1
-        elif case == 'changed_book':
+        elif case in ('changed_book', 'lagging_changed'):
             wallet._order_tracker.stop_tracking_order(state.levels[-1].order.client_order_id)
         elif case == 'unrenewed':
             await private_account_update(wallet, dict(uTime=str(state.stamp + 320), details=[dict(private_quote, availBal='9798')]))
             state.sync()
-        elif case == 'expired':
+        elif case in ('expired', 'lagging_expired'):
             now = read_start + 300_000_000
         elif case == 'read_failed':
             release.set()
@@ -764,14 +773,14 @@ async def test_resting_quotes_during_post_conflict_read(monkeypatch, case, caplo
         caplog.set_level('INFO')
         actions = await state.run()
         expected = {
-            'funded': [], 'base_only': [], 'quote_only': [], 'missing_ack': state.levels[-1:],
+            'funded': [], 'lagging_after_frame': [], 'base_only': [], 'quote_only': [], 'missing_ack': state.levels[-1:],
             'fee_short': state.levels[:9], 'second_tick_expiry': [],
             'base_short': state.levels[9:], 'unknown_fee': state.levels[9:],
             'quote_short': state.levels[:9], 'missing_buy_hold': state.levels[:9],
         }.get(case, state.levels)
         assert all(isinstance(a, StopExecutorAction) for a in actions)
         assert {a.executor_id for a in actions} == {x.executor.config.id for x in expected}, controller.processed_data
-        if case == 'funded':
+        if case in ('funded', 'lagging_after_frame'):
             assert controller._quote_retention_deadline_ns == read_start + 300_000_000
         if not expected:
             assert not await state.run()

@@ -228,3 +228,25 @@ async def test_sync_persists_configured_cadence_and_repairs_gap_inside_complete_
     assert store.state.get('history_gap_from_ms') is None
     assert store.state.get('history_gap_until_ms') is None
     assert public_status(store.state, now_ms=now + 600000)['state'] == 'observed'
+
+
+@pytest.mark.asyncio
+async def test_funding_stops_all_lanes_on_owner_conflict():
+    from hummingbot.core.control_errors import ControlConflict
+
+    store = Memory()
+    now = 1800000000000
+    calls = []
+
+    def changed(*args):
+        calls.append(args)
+        raise ControlConflict('Funding observation owner changed')
+
+    store.commit = changed
+    getter = AsyncMock(return_value={'code': '0', 'data': []})
+    sync = FundingSync(store, getter, environment='demo')
+    sync.account_id = 'account'
+    with pytest.raises(ControlConflict, match='owner changed'):
+        await sync.sync('owner', 1, now_ms=now, pairs={'BTC-USDT'}, earliest_ms=now - 10 * DAY_MS)
+    assert len(calls) == getter.await_count == 1
+    assert not store.state

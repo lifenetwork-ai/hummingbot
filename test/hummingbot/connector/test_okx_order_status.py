@@ -945,3 +945,76 @@ async def test_shutdown_cancel_burst_keeps_both_fresh_proofs_without_urgent_dupl
         assert read.await_count == 2 * len(orders)
         for order in orders:
             assert sum(call.args == (order,) for call in read.await_args_list) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connector', [OkxExchange, OkxPerpetualDerivative])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_shutdown_verified_cancel_can_progress_before_slow_peer(connector, side):
+    exchange = connector('', '', '', trading_pairs=[]) if connector is OkxExchange else connector(trading_pairs=[])
+    orders = [InFlightOrder(name, 'BTC-USDT', OrderType.LIMIT_MAKER, side, Decimal('1'), 100, Decimal('100'),
+                            exchange_order_id='venue-' + name, initial_state=OrderState.OPEN)
+              for name in ('slow', 'rejected', 'fast')]
+    for order in orders:
+        exchange._order_tracker.start_tracking_order(order)
+    barrier = asyncio.Future()
+    read = asyncio.Queue()
+
+    async def status(order):
+        read.put_nowait(order)
+        return SimpleNamespace(exchange_order_id=order.exchange_order_id)
+
+    exchange._request_order_status = AsyncMock(side_effect=status)
+    exchange._all_trade_updates_for_order = AsyncMock(return_value=[])
+    recorded = asyncio.Future()
+    recorded.set_result(None)
+    exchange._order_tracker.process_order_update = Mock(return_value=recorded)
+    exchange._place_cancel = AsyncMock(side_effect=[False, True, True])
+    proof = asyncio.create_task(BotOwnership._refresh_orders(exchange, orders, cancellation=barrier, worker_limit=1))
+    try:
+        await asyncio.sleep(0)
+        assert not await exchange._execute_order_cancel_and_process_update(orders[1])
+        assert await exchange._execute_order_cancel_and_process_update(orders[2])
+        assert await exchange._execute_order_cancel_and_process_update(orders[2])
+        # One worker, and the only successful ACK came last in the list.
+        assert await asyncio.wait_for(read.get(), 1) is orders[2]
+        assert not barrier.done() and not proof.done()
+        barrier.set_result(True)
+        await asyncio.wait_for(proof, 1)
+        assert [read.get_nowait(), read.get_nowait()] == orders[:2]
+        assert read.empty()
+        assert exchange._all_trade_updates_for_order.await_count == len(orders)
+        assert not exchange._shutdown_reads
+    finally:
+        barrier.cancel()
+        proof.cancel()
+        await asyncio.gather(proof, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_failed_cancel_barrier_never_releases_unknown_or_replaced_orders():
+    exchange = OkxExchange('', '', '', trading_pairs=[])
+    orders = [InFlightOrder(name, 'BTC-USDT', OrderType.LIMIT_MAKER, TradeType.SELL, Decimal('1'), 100,
+                            Decimal('100'), exchange_order_id=venue, initial_state=OrderState.OPEN)
+              for name, venue in [('unknown', None), ('replaced', 'venue')]]
+    barrier = asyncio.Future()
+    exchange._place_cancel = AsyncMock(return_value=True)
+    exchange._order_tracker.process_order_update = Mock()
+    exchange._request_order_status = AsyncMock()
+    proof = asyncio.create_task(BotOwnership._refresh_orders(exchange, orders, cancellation=barrier))
+    try:
+        await asyncio.sleep(0)
+        orders[0].update_exchange_order_id('late')
+        orders[1].update_exchange_order_id('other')
+        for order in orders:
+            await exchange._execute_order_cancel_and_process_update(order)
+        await asyncio.sleep(0)
+        barrier.set_exception(OSError('cancel failed'))
+        with pytest.raises(OSError, match='cancel failed'):
+            await asyncio.wait_for(proof, 1)
+        exchange._request_order_status.assert_not_awaited()
+        assert not exchange._shutdown_reads
+    finally:
+        barrier.cancel()
+        proof.cancel()
+        await asyncio.gather(proof, return_exceptions=True)

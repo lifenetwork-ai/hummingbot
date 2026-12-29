@@ -144,6 +144,10 @@ class FundingSync:
         if pending["begin"] < pending["end"]:
             try:
                 await self._scan(owner_uuid, generation, state, pending, now_ms, self.max_pages)
+            except ControlConflict:
+                # Every lane needs the same checkpoint authority. Only
+                # independent exchange failures can use the recent lane.
+                raise
             except Exception as error:
                 failures.append(error)
                 archive_failed = pending["begin"] < archive_boundary
@@ -161,6 +165,8 @@ class FundingSync:
                 window = dict(begin=begin, end=now_ms, after=None)
             try:
                 await self._scan(owner_uuid, generation, state, window, now_ms, 1, lane="recent")
+            except ControlConflict:
+                raise
             except Exception as error:
                 failures.append(error)
 
@@ -177,6 +183,8 @@ class FundingSync:
             if window["begin"] < window["end"]:
                 try:
                     await self._scan(owner_uuid, generation, state, window, now_ms, 1, lane="recheck", recheck_until=limit)
+                except ControlConflict:
+                    raise
                 except Exception as error:
                     failures.append(error)
         if len(failures) == 1:

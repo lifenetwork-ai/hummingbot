@@ -498,13 +498,15 @@ class BalanceVerifier:
             base_hold = self._signed_cash_hold()
             if base_hold is None:
                 raise SpotRetentionDenied('base_cash_split_unverified')
-            # A delayed USDT valuation alone cannot invalidate a signed base
-            # floor. Limit this exception to already acknowledged peers, with
-            # no fill in progress and no credit for any base discrepancy.
+            # A positive residual is neither a freeze nor free cash. During
+            # a proved USDT overlap use only the signed base floor, net of
+            # the pending credit, and require an ACK for each resting peer.
             if not base_hold.exact:
                 if pending_fill or handoff:
-                    raise SpotRetentionDenied('fill_cover_unverified')
-                if not overlap or not overlap.delayed_mark:
+                    if not (overlap and overlap.fill_checks) or base_hold.max_excess:
+                        raise SpotRetentionDenied('fill_cover_unverified')
+                    require_peer_ack = True
+                elif not overlap or not overlap.delayed_mark:
                     raise SpotRetentionDenied('base_cash_split_unverified')
             base_free = min(self.spendable(spot=True, require_cash=True), base_hold.free_floor)
             with localcontext() as context:

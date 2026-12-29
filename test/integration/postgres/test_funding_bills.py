@@ -425,3 +425,43 @@ async def test_funding_owner_change_is_not_retried(funding, monkeypatch):
     with pytest.raises(ControlConflict, match='owner changed'):
         await commit_funding_checkpoint(store, owner.owner_uuid, owner.generation + 1, [bill()], {})
     write.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('busy', [True, False], ids=['locked-row', 'owner-changed'])
+async def test_funding_observer_does_not_write_an_error_checkpoint_after_authority_conflict(funding, monkeypatch, busy):
+    from hummingbot.cli.service_availability import ServiceAvailability
+
+    store, owner, engine = funding
+    observer, core, stamp = funding_observer(store, monkeypatch)
+    observer.availability = ServiceAvailability()
+    observer.configured = True
+    monkeypatch.setattr(FundingReader, "from_current_source", lambda: account_reader("account", stamp))
+    commit = store.commit
+    attempts = []
+
+    def persist(identity, generation, bills, checkpoint):
+        attempts.append(len(bills))
+        if not busy:
+            return commit(identity, generation + 1, bills, checkpoint)
+        with engine.begin() as blocker:
+            blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
+            return commit(identity, generation, bills, checkpoint)
+
+    monkeypatch.setattr(store, 'commit', persist)
+    await observer.collect(engine, owner, core)
+    assert attempts == ([1, 1] if busy else [1])
+    assert not store.load()
+    assert observer.status(now_ms=stamp)['state'] == 'unavailable'
+    incident = observer.availability.incidents['funding']
+    if busy:
+        assert incident['reason_code'] == 'funding_checkpoint_deferred'
+        assert incident['next_retry_at'] and observer.next_poll > 0
+    else:
+        assert not incident['next_retry_at']
+    monkeypatch.setattr(store, 'commit', commit)
+    await observer.collect(engine, owner, core)
+    assert 'funding' not in observer.availability.incidents
+    assert not observer.error
+    with engine.connect() as db:
+        assert db.execute(select(FundingBill.bill_id)).scalars().all() == ['10']

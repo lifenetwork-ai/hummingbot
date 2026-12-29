@@ -1315,7 +1315,8 @@ def publish_peer_completion(state):
     state.connector._order_tracker.fetch_order.return_value = None
 
 
-async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free='9900', full_ladder=False):
+async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free='9900', full_ladder=False,
+                                 base_free=None):
     from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
 
     from hummingbot.core.data_type import in_flight_order
@@ -1335,6 +1336,14 @@ async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free=
     native = state.stamp + 200
     pair = c.config.trading_pair
     base = state.rows[0]
+    if base_free is not None:
+        base = dict(base, uTime=str(state.stamp + 100), availBal=base_free, availEq=base_free, frozenBal='0')
+        if case == 'base_excess':
+            set_base_lot(state)
+            base['frozenBal'] = '2.000000001'
+        await read_wallet(wallet, state.stamp + 110, base, state.rows[1])
+        state.sync()
+        now += 1_000_000
     # Both transports start with the same cash principal and available cash.
     free = quote_free
     if case == 'short_without_credit':
@@ -1449,6 +1458,47 @@ def acknowledge_ladder(state, guard):
         order._managed_recovery_order = True
         order._local_quote_scope = (owner.mm_wallet_scope, state.controller.config.id, cfg.id, cfg.level_id)
         order._spot_wallet_ack = spot_wallet_ack_key(owner, order, settled_scope=owner.mm_wallet_scope)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', ['rest_lower', 'no_ack', 'no_buy_ack', 'short', 'base_excess', 'changed_fence', 'expired'])
+async def test_signed_base_residual_during_fill_requires_independent_peer_cover(monkeypatch, side, case):
+    # A signed base balance can include cash outside the usable and frozen buckets.
+    # Cover all SELLs from usable cash alone, excluding any unconfirmed BUY credit.
+    short = '1.05' if side == TradeType.BUY else '.85'
+    state, guard, _, now, _, _ = await wallet_mark_with_fills(
+        monkeypatch, side, case, buys=10, full_ladder=True, base_free=short if case == 'short' else '998')
+    acknowledge_ladder(state, guard)
+    if side == TradeType.BUY:
+        order = state.levels[0].order
+        trade, = order.order_fills.values()
+        guard.projection.add_fill(dict(market='okx', symbol=order.trading_pair, order_id=order.client_order_id,
+                                       exchange_trade_id=trade.trade_id, timestamp=1001000, trade_type='BUY',
+                                       amount=trade.fill_base_amount, price=trade.fill_price, trade_fee=trade.fee.to_json()))
+        guard.mark_terminal_pending(order.client_order_id)
+        guard.projection.advance(1001001)
+    c = state.controller
+    c.executors_info = [level.executor.executor_info for level in state.levels]
+    expected = {x.executor.config.id for x in state.levels if not x.order.order_fills}
+    if case in ('no_ack', 'no_buy_ack'):
+        peer = state.levels[-1 if case == 'no_ack' else 1]
+        del peer.order._spot_wallet_ack
+        expected.remove(peer.executor.config.id)
+    elif case in ('changed_fence', 'base_excess', 'expired'):
+        expected.clear()
+    elif case == 'short':
+        expected -= {x.executor.config.id for x in state.levels[10:]}
+    before = guard.projection.status(), set(guard.terminal_pending), set(state.wallet._pending_fill_checks)
+    plan = c.spot_quote_retention()
+    assert (plan.keep if plan else set()) == expected, c.processed_data
+    assert not c.create_actions_proposal()
+    assert not okx_account_observations.balance_trusted(state.wallet, 'USDT')
+    assert before == (guard.projection.status(), set(guard.terminal_pending), set(state.wallet._pending_fill_checks))
+    if expected:
+        assert now < plan.deadline_ns <= state.wallet.balance_faults['USDT'].retention_deadline_ns
+        use_wallet_clock(monkeypatch, lambda: plan.deadline_ns)
+        assert not c.spot_quote_retention()
 
 
 @pytest.mark.asyncio
@@ -2651,7 +2701,7 @@ async def test_service_keeps_funded_ladder_but_blocks_sends_until_signed_confirm
 @pytest.mark.parametrize('case', [
     'confirmed', 'replay', 'tie', 'too_old', 'native_tie', 'cash', 'available', 'equity_limit', 'excess',
     'fee_short', 'missing_ack', 'pending_ack', 'fill', 'reading_fill', 'changed_frame', 'expired_read',
-    'lagging_rest', 'base_dispute', 'same_frozen', 'late_fill',
+    'lagging_rest', 'base_dispute', 'same_frozen', 'late_fill', 'frozen_only', 'frozen_with_fill',
 ])
 async def test_delayed_usdt_mark_can_only_keep_funded_resting_buys(monkeypatch, case):
     state = await ladder(monkeypatch, buys=5, skew=True)
@@ -2672,6 +2722,8 @@ async def test_delayed_usdt_mark_can_only_keep_funded_resting_buys(monkeypatch, 
     now = wallet.balance_snapshot.read_started_ns + 40_000_000
     use_wallet_clock(monkeypatch, lambda: now)
     private = dict(signed, eq='10000.1', frozenBal='98.2')
+    if case in ('frozen_only', 'frozen_with_fill'):
+        private['eq'] = signed['eq']
     if case == 'cash':
         private['cashBal'] = '10001'
     elif case == 'available':
@@ -2692,7 +2744,7 @@ async def test_delayed_usdt_mark_can_only_keep_funded_resting_buys(monkeypatch, 
     if case == 'base_dispute':
         await state.dispute(frame_offset=210)
     state.sync()
-    state.connector._fill_confirmation_pending = case == 'fill'
+    state.connector._fill_confirmation_pending = case in ('fill', 'frozen_with_fill')
     state.connector._reading_fill_checks = frozenset({('other', None)}) if case == 'reading_fill' else frozenset()
     if case == 'expired_read':
         now += 990_000_000
@@ -2703,7 +2755,7 @@ async def test_delayed_usdt_mark_can_only_keep_funded_resting_buys(monkeypatch, 
     assert state.controller.prepare_entry_order(state.levels[0].executor.config) is None
     assert guard.projection.reserved() == reserved
     buys = {level.executor.config.id for level in state.levels[:5]}
-    if case not in ('confirmed', 'replay', 'changed_frame', 'lagging_rest', 'late_fill'):
+    if case not in ('confirmed', 'replay', 'changed_frame', 'lagging_rest', 'late_fill', 'frozen_only'):
         assert buys <= {a.executor_id for a in actions}
         return
     assert actions == []

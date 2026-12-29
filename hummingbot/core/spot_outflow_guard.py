@@ -833,9 +833,9 @@ class SpotOutflowGuard:
             nonlocal followup_limit, remaining_turns
             if not can_join():
                 return False
-            # Late arrivals can fill the original worker slots. Additional
-            # batches spend the same per-poll turn and ladder budgets, even
-            # when a single proof outlives every other worker.
+            # After the original slots, charge every identity to the ladder
+            # budget. Only starting a new serial batch costs a turn. Sparse
+            # arrivals using idle slots still overlap the outstanding proof.
             spare = max(0, MAX_RECOVERY_WORKERS - len(claimed)) if active else 0
             limit = spare or (min(TERMINAL_BATCH_SIZE, followup_limit) if remaining_turns else 0)
             if not limit:
@@ -846,7 +846,8 @@ class SpotOutflowGuard:
                 claimed.update(ready)
                 if not spare:
                     followup_limit -= len(ready)
-                    remaining_turns -= 1
+                    if not active:
+                        remaining_turns -= 1
             return True
 
         async def worker(_):

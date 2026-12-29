@@ -1,7 +1,7 @@
 """Schedule OKX fill confirmations independently of the regular account poll."""
 import asyncio
 import json
-from collections import Counter
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -228,7 +228,7 @@ class OKXAccountPolling:
         self._clock_generation = 0
         self._cancel_read_slots = asyncio.Semaphore(self._urgent_status_workers)
         self._status_reads = {}
-        self._shutdown_reads = Counter()
+        self._shutdown_reads = defaultdict(set)
         self._fill_reads = {}
 
     @property
@@ -586,16 +586,53 @@ class OKXAccountPolling:
             done.set_result(completed)
 
     @contextmanager
-    def shutdown_status_reads(self, orders):
-        """Let the cancel proof own status GETs for these exact native orders."""
-        identities = [id(order) for order in orders if order.exchange_order_id]
-        self._shutdown_reads.update(identities)
+    def shutdown_status_reads(self, orders, cancellation):
+        """Feed bounded proof workers terminal orders and exact cancel ACKs first.
+
+        An ACK only schedules a fresh status/fills read. Failed cancels and
+        orders without a venue ID still wait for the batch barrier.
+        """
+        ready = asyncio.Queue()
+        waiting = {}
+        registered = {}
+
+        def acknowledge(order):
+            identity = id(order)
+            if registered.get(identity) == order.exchange_order_id and waiting.get(identity) is order:
+                ready.put_nowait(waiting.pop(identity))
+
+        for order in orders:
+            if order.exchange_order_id:
+                registered[id(order)] = order.exchange_order_id
+                self._shutdown_reads[id(order)].add(acknowledge)
+            if order.is_open or not order.exchange_order_id:
+                waiting[id(order)] = order
+            else:
+                ready.put_nowait(order)
+
+        def finish(_):
+            for order in waiting.values():
+                ready.put_nowait(order)
+            waiting.clear()
+            ready.put_nowait(None)
+
+        async def next_ready():
+            order = await ready.get()
+            if cancellation.done():
+                cancellation.result()  # Propagate failure before reading the remaining orders.
+            if order is None:
+                ready.put_nowait(None)  # One end marker shared by all workers.
+            return order
+
+        cancellation.add_done_callback(finish)
         try:
-            yield
+            yield next_ready
         finally:
-            for identity in identities:
-                self._shutdown_reads[identity] -= 1
-                if not self._shutdown_reads[identity]:
+            cancellation.remove_done_callback(finish)
+            for identity in registered:
+                readers = self._shutdown_reads[identity]
+                readers.remove(acknowledge)
+                if not readers:
                     del self._shutdown_reads[identity]
 
     async def _update_orders_with_error_handler(self, orders, error_handler):
@@ -657,8 +694,11 @@ class OKXAccountPolling:
     async def _execute_order_cancel_and_process_update(self, order):
         notifier = self._poll_notifier
         cancelled = await super()._execute_order_cancel_and_process_update(order)
-        if (cancelled and order.exchange_order_id and order.is_open
-                and notifier is self._poll_notifier is self._active_poll_notifier):
+        if cancelled and order.exchange_order_id and id(order) in self._shutdown_reads:
+            for acknowledge in self._shutdown_reads[id(order)]:
+                acknowledge(order)
+        elif (cancelled and order.exchange_order_id and order.is_open
+              and notifier is self._poll_notifier is self._active_poll_notifier):
             # The regular poll plans its urgent reads at the start. Queue an
             # extra turn only when that pass can miss this new ACK.
             notifier.queue_cancel(order)

@@ -44,6 +44,7 @@ class FundingObserver:
     async def collect(self, engine, owner, core):
         from hummingbot.client.config.mm_profiles import MMProfilesConfig
         from hummingbot.client.settings import CONF_DIR_PATH
+        from hummingbot.core.control_errors import ControlConflict
         from hummingbot.core.funding_sync import FundingReader, FundingSync, commit_funding_checkpoint
         from hummingbot.model.funding_bill import FundingBillStore
         try:
@@ -91,6 +92,15 @@ class FundingObserver:
                 self.next_poll = time.monotonic() + 1
         except asyncio.CancelledError:
             raise
+        except ControlConflict as error:
+            # A failed authority check also forbids writing an error
+            # checkpoint. Retry a busy row from durable progress only.
+            self.error = type(error).__name__
+            if error.code == 'funding_checkpoint_deferred':
+                delay = self.availability.fail("funding", error.code, error, retry=True)
+                self.next_poll = time.monotonic() + delay
+            else:
+                self.availability.fail("funding", "funding_observation_unavailable", error)
         except Exception as error:
             self.availability.fail("funding", "funding_observation_unavailable", error)
             self.error = type(error).__name__

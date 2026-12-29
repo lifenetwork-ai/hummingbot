@@ -807,3 +807,56 @@ update leaves one fill and one completion. A deferred tracker write keeps
 the reservation. After deployment compare `proof_apply_us` on verified
 outflow proofs, recurring `recording/not_terminal` waits and replacement
 times under similar fill activity. The replay does not measure Demo speedup.
+
+## 2026-12-29 · Demo 00628-79z with the Spot BUY limit off
+
+The BTC-USDT window ending at 15:34:20 UTC measured 1,748.77 seconds
+of two-sided quoting in 1,800 seconds (97.15%). Coverage within verified
+eligible time was 1,587.84 / 1,593.60 seconds (99.64%). The remaining
+206.40 seconds had unknown eligibility. The two percentages have different
+denominators. All 277 API samples showed the BUY limit off.
+
+Of 103 measured BUY replacements, 23 took longer than one second from
+fill receipt to OPEN. Of those, 21 included terminal reconciliation,
+17 waited on the account balance and 16 had both waits.
+The BUY p95 was 2,137 ms. The SELL sample
+contained only ten replacements. At 15:22:33 three successful proofs spent
+1,138–1,326 ms on their second status GET and 2–9 ms recording the result.
+The timing includes any wait for a venue request slot. It cannot isolate
+network latency. The terminal checks still apply with the BUY limit off.
+
+### Local reproductions against 9024052ab
+
+- With a proven fill, a signed base residual and a USDT valuation dispute,
+  [the controller replay](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py)
+  previously kept zero of 19 peers. It now keeps all 19 when independently
+  covered, excludes the pending proceeds and drops peers without an ACK.
+  An older frozen-only WS update cannot increase the spending limit.
+- When the first GET starts just after a single private update but the
+  signed envelope still trails it, [the follow-up replay](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py)
+  keeps 13 funded, acknowledged peers at +302 ms. A changed book,
+  expired read or two private allocations before that GET still block it.
+- With one proof held open and seven follow-up identities allowed,
+  [the staggered cancellation replay](../../test/hummingbot/core/test_spot_outflow_fairness.py)
+  previously left idle workers after four late arrivals. It now admits
+  nine (two initial spare slots plus seven) and leaves the tenth queued.
+- A [shutdown worker](../../test/hummingbot/connector/test_okx_order_status.py)
+  starts the exact acknowledged order's read while another cancel is
+  outstanding. Every order still needs status and fill history. A synthetic
+  first-pass probe used 20 orders, ten slots, 50 ms per GET and 40 GETs
+  per run. Across five runs per case, median time with one 170 ms cancel
+  and 19 at 5 ms changed from 377.8 to 274.4 ms. With all cancels at 5 ms
+  it changed from 213.0 to 212.7 ms. This omits the recorder and second
+  checkpoint pass.
+- A funding warning at 15:10:37 identified only the exception class.
+  [PostgreSQL tests](../../test/integration/postgres/test_funding_bills.py)
+  distinguish a busy checkpoint from lost authority. A held row now causes
+  two attempts instead of four. The observer reports the deferral and
+  retries from durable progress. An owner conflict stops after one attempt.
+
+Local verification passed 5,182 targeted tests, 313 PostgreSQL cases and
+the offline `shutdown-proof`, `spot-outflow` and `funding` scenarios.
+The observed window predates these changes. Compare replacement p95,
+withdrawals, verification waits, total switch time and both coverage
+denominators on another full window with similar depth and fill activity.
+The synthetic timings do not establish a Demo speedup.

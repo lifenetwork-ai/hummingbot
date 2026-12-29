@@ -3125,9 +3125,12 @@ class BotOwnership:
                 raise TimeoutError('OKX terminal fill evidence is incomplete.')
             return None
 
-        async def refresh():
-            for order in pending:
-                if cancellation is not None and (order.is_open or not order.exchange_order_id):
+        async def refresh(next_ready):
+            while True:
+                order = await next_ready() if next_ready is not None else next(pending, None)
+                if order is None:
+                    return
+                if next_ready is None and cancellation is not None and (order.is_open or not order.exchange_order_id):
                     # Live or unacknowledged orders still need the cancel
                     # barrier. A waiter must not consume a shared read slot.
                     await asyncio.shield(cancellation)
@@ -3144,10 +3147,10 @@ class BotOwnership:
 
         # Only the cancel barrier entails an extra urgent poll on each ACK.
         # Keep both mandatory venue proofs independent of the background loop.
-        scope = (connector.shutdown_status_reads(orders)
+        scope = (connector.shutdown_status_reads(orders, cancellation)
                  if cancellation is not None and isinstance(connector, OKXAccountPolling) else nullcontext())
-        with scope:
-            workers = [asyncio.create_task(refresh()) for _ in range(min(worker_limit, len(orders)))]
+        with scope as next_ready:
+            workers = [asyncio.create_task(refresh(next_ready)) for _ in range(min(worker_limit, len(orders)))]
             try:
                 await asyncio.gather(*workers)
             finally:

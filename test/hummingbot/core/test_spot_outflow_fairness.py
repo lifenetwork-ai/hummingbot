@@ -168,3 +168,35 @@ async def test_live_batch_never_forgets_unverified_or_late_orders(case):
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_staggered_cancels_use_idle_workers_within_one_ladder_budget():
+    guard = guard_with_pending(1)
+    release, seen = asyncio.Event(), asyncio.Queue()
+
+    async def confirm(identity):
+        seen.put_nowait(identity)
+        if identity == 'order-0':
+            await release.wait()
+        return True
+
+    guard._confirm = confirm
+    # Two idle slots in the original batch, then seven additional identities.
+    task = asyncio.create_task(guard.reconcile_terminal(can_join=lambda: True, followup_limit=7))
+    try:
+        assert await asyncio.wait_for(seen.get(), 1) == 'order-0'
+        for index in range(1, 11):
+            identity = f'order-{index}'
+            guard.orders[identity] = (None, SimpleNamespace(is_done=True, current_state=OrderState.CANCELED))
+            guard.mark_terminal_pending(identity)
+            if index < 10:
+                assert await asyncio.wait_for(seen.get(), 1) == identity
+        assert 'order-0' in guard.terminal_pending
+        release.set()
+        assert not await task
+        assert seen.empty()
+        assert set(guard.terminal_pending) == set(guard.orders) == {'order-10'}
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)

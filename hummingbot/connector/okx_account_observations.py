@@ -648,13 +648,13 @@ def _signed_spot_overlap(live, detail, native_ms, snapshot_ms, started_ns, asset
 
 
 def delayed_usdt_mark(connector, faults):
-    """A delayed valuation can constrain resting BUYs, never confirm a freeze or authorize a send."""
+    """A delayed mark or frozen-only change can constrain resting BUYs, never fund a send."""
     if faults.keys() != {'USDT'} or not _spot_only_wallet(connector):
         return False
     fault = faults['USDT']
     frame = fault.private_conflict
     snapshot = connector.balance_snapshot
-    if (not fault.usdt_mark_only or frame is None or frame.signed_through != snapshot.venue_ms
+    if (frame is None or frame.signed_through != snapshot.venue_ms
             or not frame.native_ms < frame.event_ms < snapshot.venue_ms
             or snapshot.venue_ms - frame.event_ms > WALLET_CLOCK_TOLERANCE_MS
             or _spot_fill_checks(connector) != frozenset()):
@@ -662,6 +662,13 @@ def delayed_usdt_mark(connector, faults):
     # The signed and private views must agree on principal and both free
     # limits. A different residual is unavailable in either view.
     row = dict(frame.amounts)
+    if not fault.usdt_mark_only:
+        # Only the original delayed frame may differ solely in frozenBal.
+        # Do not upgrade this evidence to a mark for pending fills or ACKs.
+        signed = connector.account_balance_observations.get('USDT', {})
+        if (fault.retention_started_ns != fault.received_ns or fault.retention_read_ns != snapshot.read_started_ns
+                or _available_change(signed, row) != 'unchanged'):
+            return False
     split = _cash_split_and_gap(connector, 'USDT', row)
     return (_cash_hold_failure(connector, 'USDT', row, split=split) is None
             and _cash_gap_match(snapshot, 'USDT', split[1]) is False)
@@ -1256,9 +1263,9 @@ class WalletReadNeed:
     def resting_deadline_ns(cls, connector, snapshot, faults, now):
         """Bound KEEP for a stable Spot book during the first post-frame GET.
 
-        The GET must overlap the latest disputed frame and corroborate
-        principal on the same currency clocks. A second frame can overtake
-        the first urgent GET. Only the original dispute sets the time budget.
+        The first GET must corroborate principal on the same currency clocks.
+        It can straddle the frame locally or return a lagging venue snapshot
+        after the frame. Only the first follow-up can bridge the dispute.
         """
         evidence = connector.wallet_evidence
         book = snapshot.spot_book
@@ -1274,9 +1281,17 @@ class WalletReadNeed:
         for asset, fault in need.disputes:
             if (faults.get(asset) is not fault or fault.signed_overlap or fault.retention_failure
                     or fault.cash_hold is None or need.last_fill_ns >= fault.retention_read_ns
-                    or not fault.retention_read_ns < snapshot.read_started_ns < fault.received_ns
+                    or snapshot.read_started_ns <= fault.retention_read_ns
                     or snapshot.venue_ms <= fault.private_conflict.signed_through):
                 return None
+            if snapshot.read_started_ns >= fault.received_ns:
+                # A GET started after multiple allocations cannot prove
+                # which intermediate frame it observed.
+                if not (fault.retention_started_ns == fault.received_ns and fault.lagging_retries == 1
+                        and snapshot.read_started_ns == evidence.first_read_ns
+                        and fault.received_ns < snapshot.read_started_ns < need.started_ns
+                        and snapshot.venue_ms < fault.account_ms):
+                    return None
             deadline = min(deadline, fault.retention_read_ns + MAX_RETENTION_READ_AGE_NS)
         if now < deadline and connector.spot_wallet_book() == book:
             return deadline
