@@ -45,6 +45,53 @@ def test_unknown_gaps_and_overlapping_waits_are_not_charged_twice():
                                   permission_to_headers=10, venue_or_network=20, ack_publication=10, unknown=20)
 
 
+def test_retry_partitions_observed_waits_separately_from_the_unsampled_intervals():
+    row = dict(fill_at_ns=0, at_ns=150, proposal_at_ns=140, intent_committed_at_ns=150, retry_waits=[
+        dict(reason_code='rejected', proposal_at_ns=20, submitted_at_ns=30, at_ns=50),
+        dict(reason_code='resubmitted', at_ns=60),
+        dict(reason_code='rejected', submitted_at_ns=60, at_ns=70),
+        dict(reason_code='level_price_occupied', at_ns=80, last_observed_at_ns=120),
+        dict(reason_code='entry_fill_pending', at_ns=130),
+        dict(reason_code='proposed', at_ns=140),
+    ])
+    assert partition(row) == dict(unknown=20, rejected_proposal_to_submit=10, submit_to_rejection=30,
+                                  retry_between_observations=40, level_price_occupied=40, proposal_to_intent=10)
+    # The retained first sample cannot bridge an evicted prefix of retry history.
+    row['retry_waits_dropped'] = 2
+    assert partition(row)['unknown'] == 30
+    assert partition(row)['retry_between_observations'] == 30
+
+
+def test_resubmission_does_not_charge_the_original_proposal_twice():
+    row = dict(fill_at_ns=0, at_ns=100, proposal_at_ns=10, intent_committed_at_ns=100,
+               replacement_submit_at_ns=80, retry_waits=[
+                   dict(reason_code='rejected', proposal_at_ns=10, submitted_at_ns=30, at_ns=50),
+                   dict(reason_code='resubmitted', at_ns=80)])
+    assert partition(row) == dict(unknown=10, rejected_proposal_to_submit=20, submit_to_rejection=20,
+                                  retry_between_observations=30, resubmit_to_intent=20)
+
+
+def test_retry_without_contiguous_evidence_does_not_impute_a_price_wait():
+    row = dict(fill_at_ns=0, at_ns=100, retry_waits=[
+        dict(reason_code='rejected', at_ns=10),
+        dict(reason_code='level_price_occupied', at_ns=30),
+        dict(reason_code='proposed', at_ns=50)])
+    assert partition(row) == dict(unknown=60, retry_between_observations=40)
+    row['retry_waits'].pop()
+    assert partition(row) == dict(unknown=80, retry_between_observations=20)
+
+
+def test_legacy_trace_links_only_the_exact_rejected_executor_before_reproposal():
+    row = dict(fill_at_ns=0, at_ns=100, first_proposal_at_ns=10, first_proposal_executor='first',
+               proposal_at_ns=90, proposal_executor='next', submit_count=2, proposal_count=2,
+               last_rejection=dict(at_ns=40, executor='first'),
+               retry_waits=[dict(reason_code='rejected', at_ns=40), dict(reason_code='proposed', at_ns=90)])
+    assert partition(row) == dict(unknown=20, rejected_proposal_to_rejection=30, retry_between_observations=50)
+    for change in (dict(first_proposal_executor='different'), dict(submit_count=3),
+                   dict(last_rejection=dict(at_ns=25, executor='first'))):
+        assert partition({**row, **change}) == dict(unknown=50, retry_between_observations=50)
+
+
 def test_warning_and_batch_deduplicate_and_validate_against_both_ledger_legs():
     row = opened(replaces='filled', fill_at_ns=1, fill_to_open_ms=20)
     warning = event(replacements=[row], pending=[dict(side='buy', order='filled', lane='lane', fill_at_ns=1)])

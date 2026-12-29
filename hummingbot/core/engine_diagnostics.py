@@ -446,7 +446,8 @@ def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=No
 
 _WITHDRAWAL_POLICY = frozenset(('not_ready', 'candles_unavailable', 'defense_level', 'defense_limit', 'price_bounds',
                                 'spread_floor', 'fee_floor'))
-_WITHDRAWAL_CAUSES = frozenset(('quote_balance_unverified', 'base_balance_unverified', 'unverified_executor', 'quote_policy',
+_WITHDRAWAL_CAUSES = frozenset(('quote_balance_unverified', 'base_balance_unverified', 'collateral_unverified',
+                                'unverified_executor', 'quote_policy',
                                 'quote_refresh', 'ack_unverified', 'fill_pending', 'pending_create', 'pending_cancel', 'partially_filled',
                                 'entry_not_submitted', 'no_verified_quotes', 'entry_unverified', 'terminal_unverified'))
 
@@ -885,7 +886,7 @@ class EngineDiagnostics:
         self._submission_pending.append(row)
 
     @staticmethod
-    def _record_proposal_wait(timings, now, reason, *, field='proposal_waits'):
+    def _record_proposal_wait(timings, now, reason, *, field='proposal_waits', **milestones):
         history = timings.get(field, ())
         if history and history[-1]['reason_code'] == reason:
             timings[field] = (*history[:-1], dict(history[-1], last_observed_at_ns=now))
@@ -894,7 +895,7 @@ class EngineDiagnostics:
             history = (*history[:1], *history[2:])
             dropped = field + '_dropped'
             timings[dropped] = timings.get(dropped, 0) + 1
-        timings[field] = (*history, dict(at_ns=now, reason_code=reason))
+        timings[field] = (*history, dict(at_ns=now, reason_code=reason, **milestones))
 
     def record_quote_controller(self, controller, stage, *, lane=None, reason=None):
         if reason is not None and not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', reason):
@@ -911,6 +912,10 @@ class EngineDiagnostics:
                 released = timings.get('release_report_at_ns')
                 if 'retry_pending_at_ns' in timings:
                     if stage == 'cycle':
+                        previous = timings.get('retry_last_cycle_at_ns', timings['retry_pending_at_ns'])
+                        timings.setdefault('retry_first_cycle_at_ns', now)
+                        timings['max_retry_cycle_gap_ms'] = max(timings.get('max_retry_cycle_gap_ms', 0),
+                                                                (now - previous) / 1e6)
                         timings['retry_last_cycle_at_ns'] = now
                     elif stage == 'evaluate':
                         timings['retry_last_evaluation_at_ns'] = now
@@ -992,14 +997,21 @@ class EngineDiagnostics:
                     if timings.pop('retry_pending_at_ns', None) is not None:
                         self._record_proposal_wait(timings, now, 'resubmitted', field='retry_waits')
             elif stage == 'rejected' and order and order == attempt.get('order') and order != attempt.get('rejected_order'):
+                # The next executor replaces these timestamps. Keep them on
+                # the bounded rejection record, once per physical submission.
+                milestones = dict(submitted_at_ns=attempt['replacement_submit_at_ns'])
+                if 'rejected_order' not in attempt:
+                    milestones['proposal_at_ns'] = attempt['proposal_at_ns']
                 attempt['rejected_order'] = order
                 if timings.get('last_proposal_executor') == executor:
                     timings['last_rejection'] = dict(executor=executor, order=order, at_ns=now,
                                                      reason_code=_QUOTE_REJECTION_CODES.get(reason, 'order_failure'))
                     timings['retry_pending_at_ns'] = now
+                    timings.pop('retry_first_cycle_at_ns', None)
                     timings.pop('retry_last_cycle_at_ns', None)
                     timings.pop('retry_last_evaluation_at_ns', None)
-                    self._record_proposal_wait(timings, now, 'rejected', field='retry_waits')
+                    timings.pop('max_retry_cycle_gap_ms', None)
+                    self._record_proposal_wait(timings, now, 'rejected', field='retry_waits', **milestones)
 
     def record_spot_buy_outflow(self, lane, reason, *, used=None, cap=None, required=None):
         if reason is not None and not re.fullmatch(r'spot_outflow_[a-z0-9_]{1,51}', reason):

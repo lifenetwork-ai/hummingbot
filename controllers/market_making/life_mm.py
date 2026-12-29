@@ -2750,22 +2750,31 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return False
 
     def entry_tick_occupied(self, connector, level_id, side, price, *, order_id=None):
+        return self._entry_tick_blocker(connector, level_id, side, price, order_id=order_id) is not None
+
+    def _entry_tick_blocker(self, connector, level_id, side, price, *, order_id=None):
         spreads = self.config.buy_spreads if side == TradeType.BUY else self.config.sell_spreads
         if len(spreads) < 2 or level_id is None:
-            return False
+            return None
         for order in connector.in_flight_orders.values():
             if (order.client_order_id != order_id and order.trading_pair == self.config.trading_pair
                     and order.trade_type == side and order.price == price
                     and order.current_state not in (OrderState.CANCELED, OrderState.FILLED, OrderState.FAILED)):
-                return True
+                if order.current_state == OrderState.PENDING_CANCEL:
+                    return 'pending_cancel'
+                if order.current_state == OrderState.PENDING_CREATE:
+                    return 'pending_create'
+                return 'live'
         # A queued peer can own the tick before the connector has its order ID.
         if any(config.level_id != level_id and config.side == side and quote_price(config) == price
                for config in self._reduction_queued.values()):
-            return True
-        return any(executor.is_active and not executor.is_trading and executor.config.side == side
-                   and quote_price(executor.config) == price and not executor.custom_info.get('order_ids')
-                   and executor.custom_info.get('level_id', getattr(executor.config, 'level_id', None)) != level_id
-                   for executor in self.executors_info)
+            return 'queued'
+        if any(executor.is_active and not executor.is_trading and executor.config.side == side
+               and quote_price(executor.config) == price and not executor.custom_info.get('order_ids')
+               and executor.custom_info.get('level_id', getattr(executor.config, 'level_id', None)) != level_id
+               for executor in self.executors_info):
+            return 'executor'
+        return None
 
     def _maker_entry_config(self, level_id, price, amount, *, original=None):
         side = self.get_trade_type_from_level_id(level_id)
@@ -2785,8 +2794,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if not self.quote_price_valid(price) or price <= 0:
             self._quote_reason('quote_price_rejected', side, level_id=level_id)
             return None
-        if managed and self.entry_tick_occupied(connector, level_id, side, price):
-            self._quote_reason('level_price_occupied', side, level_id=level_id)
+        if managed and (blocker := self._entry_tick_blocker(connector, level_id, side, price)):
+            self._quote_reason('level_price_occupied', side, level_id=level_id, trace_reason=f'level_price_occupied_{blocker}')
             return None
         if self._price_limit_wait(connector, level_id, side, price):
             return None

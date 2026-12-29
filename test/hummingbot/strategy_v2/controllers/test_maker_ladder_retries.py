@@ -445,16 +445,30 @@ async def test_full_fill_releases_level_when_complete_wallet_proves_spent_asset_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side,kind', [(TradeType.BUY, PriceType.BestBid), (TradeType.SELL, PriceType.BestAsk)])
-async def test_rolling_inner_quote_waits_for_occupied_peer_tick(monkeypatch, side, kind):
+@pytest.mark.parametrize('source', ['live', 'pending_cancel', 'pending_create', 'queued', 'executor'])
+async def test_rolling_inner_quote_waits_for_occupied_peer_tick(monkeypatch, side, kind, source):
     state, books = await ladder(monkeypatch, side)
     controller = state.controller
     inner, outer = [prepare(controller, side, index) for index in (0, 1)]
     resident = seed_lifecycle(monkeypatch, controller, outer)
     resident.connector.in_flight_orders = {resident.order.client_order_id: resident.order}
     controller.executors_info = [resident.executor.executor_info]
+    if source in ('pending_cancel', 'pending_create'):
+        resident.order.current_state = OrderState[source.upper()]
+    if source in ('queued', 'executor'):
+        resident.connector.in_flight_orders.clear()
+        if source == 'queued':
+            controller._reduction_queued[outer.id] = outer
+        else:
+            controller.executors_info[0].custom_info['order_ids'] = []
+    traces = []
+    monkeypatch.setattr('controllers.market_making.life_mm.observe_spot_quote_controller',
+                        lambda *args, **kwargs: traces.append(kwargs))
     books[kind] = outer.entry_price
     assert inner.level_id not in {a.executor_config.level_id for a in controller.create_actions_proposal()}
     assert controller.prepare_entry_order(inner) is None
+    assert 'level_price_occupied' in controller.quote_diagnostics['reasons'][side.name]
+    assert dict(level_id=inner.level_id, reason=f'level_price_occupied_{source}') in traces
     books[kind] = inner.entry_price
     assert controller.prepare_entry_order(inner).entry_price == inner.entry_price
 

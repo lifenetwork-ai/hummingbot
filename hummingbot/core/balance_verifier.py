@@ -467,20 +467,38 @@ class BalanceVerifier:
         if base_overlap is not None:
             # A disputed base is never spendable. Only existing, individually
             # acknowledged peers can rely on both full debit floors.
-            if (pending_fill or handoff or free is None
-                    or (quote.trusted and quote.signed_through_ms is None)):
+            if pending_fill or handoff:
                 raise SpotRetentionDenied('fill_cover_unverified')
+            if free is None or (quote.trusted and quote.signed_through_ms is None):
+                raise SpotRetentionDenied('quote_cover_unverified')
             sells_funded = free_base_covers_sells
         elif pending_fill or require_peer_ack:
             # Even a fill verified during this read needs independent base
             # cover. Never count proceeds from an outstanding handoff.
-            if (not self.trusted or not sell_costs_known or free is None
-                    or self.signed_through_ms is None or self.snapshot.spot_cash_gaps.get(self.asset) != 0):
-                raise SpotRetentionDenied('fill_cover_unverified')
-            base_free = min(self.spendable(spot=True, require_cash=True), _amount(self.available_equity))
+            if not self.trusted or self.signed_through_ms is None:
+                raise SpotRetentionDenied('base_not_signed')
+            if not sell_costs_known:
+                raise SpotRetentionDenied('sell_cost_unverified')
+            if free is None:
+                raise SpotRetentionDenied('quote_cover_unverified')
+            base_hold = self.snapshot.spot_cash_hold(self.asset, dict(
+                cash_balance=cash, equity=equity, available_cash=_amount(self.available_cash),
+                available_equity=_amount(self.available_equity)))
+            if base_hold is None:
+                raise SpotRetentionDenied('base_cash_split_unverified')
+            # A delayed USDT valuation alone cannot invalidate a signed base
+            # floor. Limit this exception to already acknowledged peers, with
+            # no fill in progress and no credit for any base discrepancy.
+            if not base_hold.exact:
+                if pending_fill or handoff:
+                    raise SpotRetentionDenied('fill_cover_unverified')
+                if not overlap or not overlap.delayed_mark:
+                    raise SpotRetentionDenied('base_cash_split_unverified')
+            base_free = min(self.spendable(spot=True, require_cash=True), base_hold.free_floor)
             with localcontext() as context:
                 context.traps[Inexact] = True
-                sells_funded = reserved_base <= base_free - (handoff.base_credit if pending_fill else 0)
+                sells_funded = (reserved_base <= base_free - (handoff.base_credit if pending_fill else 0)
+                                and base_hold.covers_sells(connector, self.asset, reserved_base))
                 if pending_fill:
                     free -= handoff.quote_credit
         funded = False

@@ -369,8 +369,9 @@ apply to Demo and Live.
 For `mm_spot_withdrawal`, match `withdrawal_policy` to `withdrawal_reasons`
 in executor order. A `quote_policy` withdrawal distinguishes price bounds,
 the configured spread floor, volatility defense and the actual maker fee.
-Only fully acknowledged and independently funded Spot cash SELLs can bridge
-a USDT mark dispute with unchanged cash principal and effective availability.
+Only fully acknowledged and independently funded Spot cash SELLs qualify
+for the extended read age during a USDT mark dispute with unchanged cash
+principal and effective availability.
 The recheck ends at the earlier of 300 ms from the first dispute and 1.3 s
 from the signed read. BUYs and other disputes retain the 1 s signed-read
 bound. No new quote can use the disputed balance.
@@ -825,6 +826,15 @@ when the signed base row remains verified, its cash split is exact, and
 free base alone covers all SELL debits including fees. The original
 deadline still applies. This exception grants no permission to send.
 
+When a delayed USDT valuation overlaps an unchanged cash update, the
+controller checks already acknowledged quotes on each side independently.
+With no pending fill or handoff, a signed base residual can use the same
+conservative cash test described above. A shortfall on one side withdraws
+that side while verified peers can stay until the original deadline.
+For a controller-wide `collateral_unverified` stop, inspect `retention_detail`.
+`base_not_signed`, `base_cash_split_unverified`, `sell_cost_unverified` and
+`quote_cover_unverified` distinguish missing evidence from a pending fill.
+
 In `mm_spot_withdrawal`, `reason_code` identifies the trigger for the
 evaluation. Read `withdrawal_reasons` in the same order as the executor
 references in the message. A controller-wide withdrawal can include
@@ -838,6 +848,15 @@ report could not be matched safely. An executor that retired before any
 preparation can be excluded from this check only after the owner confirms
 its identity and absence of any order attempt or exposure. All native
 orders must still reconcile.
+
+For a slow replacement, inspect `retry_waits` in the submission diagnostics.
+The [timing report](../test/e2e/offline/quote_timing.py) separates a rejected
+attempt from its retry. A `level_price_occupied_*` suffix identifies a live
+order, pending create, pending cancel, queued proposal or active executor.
+Only repeated observations measure time waiting for that reason.
+`retry_between_observations` measures the gap between samples without
+assigning it to an order, the exchange or an engine stall. Compare
+`max_retry_cycle_gap_ms` with the first and last cycle of the latest retry.
 
 During a wallet recheck, a Spot level that reaches `executor_refresh_time`
 is withdrawn with reason `quote_refresh`. The controller keeps its full

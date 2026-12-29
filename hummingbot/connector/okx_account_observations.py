@@ -177,6 +177,10 @@ class BalanceSnapshot:
             return _CurrencyGuard(self.confirmed_times[asset], self.venue_ms)
         return self.retained_guards.get(asset)
 
+    def spot_cash_hold(self, asset, row):
+        """Bound retention by the cash split of this signed row. Missing splits grant no cover."""
+        return _SpotCashHold.from_row(row, self.spot_cash_gaps.get(asset))
+
     def ties_omission(self, asset, currency_ms):
         return currency_ms is not None and currency_ms == self.venue_ms and asset not in self.currencies
 
@@ -282,6 +286,7 @@ class _SignedOverlap:
     require_peer_ack: bool
     assets: frozenset[str]
     read_ns: int
+    delayed_mark: bool
 
 
 class _OverlapReview(NamedTuple):
@@ -638,7 +643,7 @@ def _signed_spot_overlap(live, detail, native_ms, snapshot_ms, started_ns, asset
     require_peer_ack = (assets != {'USDT'} or bool(delayed_mark or resolved)
                         or bool(checks and diagnostics['wallet_available_change'] == 'available_equity'))
     proof = _SignedOverlap(native_ms, tuple(signed.items()), hold, frame, checks, consumed, resolved, require_peer_ack,
-                           assets, snapshot.read_started_ns if delayed_mark else started_ns)
+                           assets, snapshot.read_started_ns if delayed_mark else started_ns, delayed_mark=delayed_mark)
     return _OverlapReview(proof, None, diagnostics)
 
 
@@ -943,7 +948,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                 cash_split_since_ns = previous.cash_split_since_ns
         if previous is None and asset in snapshot.spot_cash_gaps:
             signed = connector.account_balance_observations.get(asset, {})
-            cash_hold = _SpotCashHold.from_row(signed, snapshot.spot_cash_gaps[asset])
+            cash_hold = snapshot.spot_cash_hold(asset, signed)
         elif previous is not None:
             cash_hold = previous.cash_hold
         if cash_hold is not None:

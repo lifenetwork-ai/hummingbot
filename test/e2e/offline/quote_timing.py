@@ -23,13 +23,41 @@ def partition(row):
         if left is not None and right is not None and start <= left < right <= end:
             spans.append((left, right, label))
 
+    retries = row.get('retry_waits', ())
+    previous = None
+    for index, wait in enumerate(retries):
+        at = wait['at_ns']
+        if wait['reason_code'] == 'rejected':
+            submitted = wait.get('submitted_at_ns')
+            add('rejected_proposal_to_submit', wait.get('proposal_at_ns'), submitted)
+            add('submit_to_rejection', submitted, at)
+            # Older traces retained only the first proposal and last rejection.
+            # They prove one interval only when the two attempts are distinct.
+            rejection = row.get('last_rejection') or {}
+            if (submitted is None and index == 0 and row.get('submit_count') == row.get('proposal_count') == 2
+                    and rejection.get('at_ns') == at and rejection.get('executor') and row.get('proposal_executor')
+                    and rejection['executor'] == row.get('first_proposal_executor') != row['proposal_executor']
+                    and at <= row.get('proposal_at_ns', 0)):
+                add('rejected_proposal_to_rejection', row.get('first_proposal_at_ns'), at)
+        elif previous is not None and not (index == 1 and row.get('retry_waits_dropped')):
+            # A change in reason bounds an interval, not its cause. An
+            # evicted history keeps the first point and a contiguous tail.
+            add('retry_between_observations', previous, at)
+        previous = (None if wait['reason_code'] in ('proposed', 'resubmitted')
+                    else wait.get('last_observed_at_ns', at))
+
+    # Resubmitting on the same executor reuses its original proposal time.
+    # The earlier submission and retry already account for that interval.
+    if retries and retries[-1]['reason_code'] == 'resubmitted':
+        add('resubmit_to_intent', row.get('replacement_submit_at_ns'), row.get('intent_committed_at_ns'))
+    else:
+        add('proposal_to_intent', row.get('proposal_at_ns'), row.get('intent_committed_at_ns'))
     for label, begin, finish in (
         ('fill_persistence', 'fill_received_at_ns', 'fill_committed_at_ns'),
         ('account_evidence', 'account_wait_at_ns', 'account_ready_at_ns'),
         ('shutdown_account_recheck', 'shutdown_account_wait_at_ns', 'shutdown_account_ready_at_ns'),
         ('checkpoint', 'checkpoint_started_at_ns', 'checkpoint_committed_at_ns'),
         ('release_to_cycle', 'release_report_at_ns', 'first_controller_cycle_at_ns'),
-        ('proposal_to_intent', 'proposal_at_ns', 'intent_committed_at_ns'),
         ('intent_to_permission', 'intent_committed_at_ns', 'sent_at_ns'),
         ('permission_to_headers', 'sent_at_ns', 'headers_sent_at_ns'),
         ('venue_or_network', 'headers_sent_at_ns', 'ack_observed_at_ns'),

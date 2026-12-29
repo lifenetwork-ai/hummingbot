@@ -51,14 +51,14 @@ def acknowledge(entry):
     entry.executor._open_order.order = entry.order
 
 
-async def ladder(monkeypatch, *, buys=0, skew=False, full_ladder=False):
+async def ladder(monkeypatch, *, buys=0, skew=False, full_ladder=False, depth=10):
     if skew:
         monkeypatch.setattr(time, 'time', lambda: 1000.)  # Match the provider clock.
     state = await setup_lifecycle(
         monkeypatch, 'okx', TradeType.SELL, runtime_config_managed=True, mm_session_id='session',
         mm_generation=3, trading_pair='BTC-USDT', max_price='200', initial_anchor='100',
         buy_spreads=[.001 * (i + 1) for i in range(buys)] if buys > 1 else [.01],
-        sell_spreads=[.001 * (i + 1) for i in range(10)])
+        sell_spreads=[.001 * (i + 1) for i in range(depth)])
     controller, connector = state.controller, state.connector
     if skew:
         controller.config.inventory_skew = type(controller.config.inventory_skew)(
@@ -66,9 +66,9 @@ async def ladder(monkeypatch, *, buys=0, skew=False, full_ladder=False):
     connector.name = 'okx'
     controller.market_data_provider.connectors = {'okx': connector}
     levels = []
-    for i in range(20 if full_ladder else 10):
+    for i in range(2 * depth if full_ladder else depth):
         buy = i < buys
-        index = i % 10
+        index = i % depth
         price = Decimal(100) + Decimal(index + 1) / 10 * (-1 if buy else 1)
         config = controller.get_executor_config(f'buy_{i}' if buy else f'sell_{index}', price, Decimal('.1'))
         config.controller_id = controller.config.id
@@ -4654,6 +4654,84 @@ async def test_spot_pair_overlap_preserves_only_funded_acknowledged_orders(monke
         assert {a.executor_id for a in stops} == {level.executor.config.id for level in expected}
     else:
         assert len(stops) == 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'residual', 'sub_lot', 'short', 'quote_short', 'discount', 'fee', 'unknown_fee', 'missing_ack', 'missing_frozen',
+    'excess', 'expiry', 'fill', 'stale_base',
+])
+async def test_delayed_usdt_valuation_checks_signed_base_cover_per_side(monkeypatch, caplog, case):
+    state = await ladder(monkeypatch, buys=3, skew=True, full_ladder=True, depth=3)
+    guard = committed_buy_guard(state, monkeypatch)
+    acknowledge_ladder(state, guard)
+    set_base_lot(state)
+    wallet, c = state.wallet, state.controller
+    base = dict(state.rows[0], availBal='998', availEq='998', frozenBal='1.99999999')
+    if case == 'sub_lot':
+        base.update(frozenBal='2.000000001')
+    if case == 'short':
+        base.update(availBal='.29', availEq='.29', frozenBal='999.7')
+    if case == 'discount':
+        base.update(availBal='.3', availEq='.3', frozenBal='999.700000001')
+    if case == 'fee':
+        base.update(availBal='.3', availEq='.3', frozenBal='999.69')
+        state.levels[-1].order._cash_sell_reserved_base = Decimal('.101')
+    if case == 'unknown_fee':
+        del state.levels[-1].order._cash_sell_reserved_base
+    if case == 'missing_frozen':
+        del base['frozenBal']
+    if case == 'excess':
+        base.update(frozenBal='2.00000001')
+    if case == 'missing_ack':
+        del state.levels[0].order._spot_wallet_ack
+    available = 25 if case == 'quote_short' else 9900
+    frozen = 9990 - available
+    prior = dict(state.rows[1], availBal=str(available), availEq=str(available - 1), eq='9989', frozenBal=str(frozen))
+    await read_wallet(wallet, state.stamp + 110, base, prior)
+    signed = dict(prior, eq='9989.5', frozenBal=f'{frozen}.5')
+
+    async def request(**kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(guard.owner, 'connectors', {'okx': wallet})
+            await private_account_update(wallet, dict(uTime=str(state.stamp + 304),
+                                                      details=[dict(prior, eq='9990', frozenBal=str(frozen + 1))]))
+        return dict(code='0', data=[dict(uTime=str(state.stamp + 298), details=[base, signed])])
+
+    wallet._api_get = request
+    await wallet._update_balances()
+    fault = wallet.balance_faults['USDT']
+    assert fault.signed_overlap.require_peer_ack and not fault.signed_overlap.fill_checks
+    if case == 'expiry':
+        use_wallet_clock(monkeypatch, lambda: fault.retention_deadline_ns)
+    if case == 'fill':
+        wallet.request_fill_confirmation(1)
+    if case == 'stale_base':
+        await private_account_update(wallet, dict(uTime=str(state.stamp + 312),
+                                                  details=[dict(base, uTime=str(state.stamp + 310))]))
+    state.sync()
+    state.connector._fill_confirmation_pending = wallet._fill_confirmation_pending
+    state.connector._pending_fill_checks = wallet._pending_fill_checks
+    state.connector._mm_entry_fills = getattr(wallet, '_mm_entry_fills', None)
+    before = guard.projection.status()
+    stops = await state.run()
+    expected = {
+        'residual': [], 'sub_lot': [], 'short': state.levels[3:], 'discount': state.levels[3:],
+        'fee': state.levels[3:], 'quote_short': state.levels[:3], 'missing_ack': state.levels[:1],
+    }.get(case, state.levels)
+    assert all(isinstance(a, StopExecutorAction) for a in stops)
+    assert {a.executor_id for a in stops} == {level.executor.config.id for level in expected}, c.processed_data
+    assert not c.create_actions_proposal()
+    assert c.prepare_entry_order(state.levels[0].executor.config) is None
+    assert c.prepare_entry_order(state.levels[-1].executor.config) is None
+    assert not fault.signed_confirmation.is_set()
+    assert guard.projection.status() == before
+    detail = {'missing_frozen': 'base_cash_split_unverified', 'excess': 'base_cash_split_unverified',
+              'unknown_fee': 'sell_cost_unverified', 'stale_base': 'base_not_signed'}.get(case)
+    if detail:
+        record = next(r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal')
+        assert record.retention_detail == detail
+        assert record.withdrawal_decisions.split(',') == ['collateral_unverified'] * 6
 
 
 @pytest.mark.asyncio

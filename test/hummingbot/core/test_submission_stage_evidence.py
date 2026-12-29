@@ -327,6 +327,42 @@ def test_quote_trace_resumes_controller_observations_after_a_rejection():
     assert len(pending['retry_waits']) == 3
 
 
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_retry_records_rejected_attempt_and_cycle_gaps_without_reusing_submission(side):
+    now = [10]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    tracer.record_quote_marker(f'quote.{side}_fill', 'filled', lane='level', controller='controller')
+    now[0] = 20
+    tracer.record_quote_handoff('level', 'first_proposal_at_ns', None, executor='first')
+    now[0] = 30
+    tracer.record_quote_attempt('first', 'submitted', 'one')
+    now[0] = 50
+    tracer.record_quote_attempt('first', 'rejected', 'one')
+    now[0] = 60
+    tracer.record_quote_attempt('first', 'submitted', 'two')
+    now[0] = 65
+    tracer.record_quote_attempt('first', 'rejected', 'one')  # Late duplicate.
+    now[0] = 70
+    tracer.record_quote_attempt('first', 'rejected', 'two')
+    for tick in (80, 110, 120):
+        now[0] = tick
+        tracer.record_quote_controller('controller', 'cycle')
+        tracer.record_quote_controller('controller', 'wait', lane='level', reason='level_price_occupied')
+    now[0] = 140
+    tracer.record_quote_handoff('level', 'first_proposal_at_ns', None, executor='second')
+    tracer.record_quote_attempt('second', 'submitted', 'three')
+    tracer.record_quote_marker(f'quote.{side}_send', 'three', lane='level', executor='second')
+    now[0] = 150
+    opened = tracer.record_quote_marker(f'quote.{side}_open', 'three')
+    first, second = [w for w in opened['retry_waits'] if w['reason_code'] == 'rejected']
+    assert (first['proposal_at_ns'], first['submitted_at_ns'], first['at_ns']) == (20, 30, 50)
+    assert 'proposal_at_ns' not in second
+    assert (second['submitted_at_ns'], second['at_ns']) == (60, 70)
+    assert opened['retry_first_cycle_at_ns'] == 80
+    assert opened['retry_last_cycle_at_ns'] == 120
+    assert opened['max_retry_cycle_gap_ms'] == 30 / 1e6
+
+
 @pytest.mark.parametrize('next_attempt', ['reproposal', 'resubmission', 'overlapping_proposal'])
 def test_quote_trace_reports_dispatch_for_the_new_attempt_after_a_prior_send(next_attempt):
     now, records = [10_000_000_000], []
