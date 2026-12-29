@@ -24,6 +24,36 @@ from hummingbot.strategy_v2.utils.perpetual_reduction import HedgeCostBasis
 
 
 @pytest_asyncio.fixture
+async def report_timer(monkeypatch):
+    """Drive only the strategy's coalescing timer, preserving cancellation and callback context."""
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    timers = []
+
+    def schedule(delay, callback, *args, **kwargs):
+        if getattr(callback, '__func__', None) is not StrategyV2Base._publish_managed_terminal_reports:
+            return call_later(delay, callback, *args, **kwargs)
+        handle = asyncio.Handle(callback, args, loop, **kwargs)
+        timers.append((delay, handle, callback, args, kwargs['context']))
+        return handle
+
+    def fire(strategy, *, cancelled=False):
+        # A busy loop can run the report and a wait_for timeout in the same turn.
+        # Check the requested delay and the actual publication independently.
+        (delay, handle, callback, args, context), = timers
+        assert callback == strategy._publish_managed_terminal_reports
+        assert delay == strategy.MANAGED_REPORT_COALESCE_SECONDS
+        assert handle.cancelled() is cancelled
+        if not cancelled:
+            assert strategy._managed_report_handle is handle
+            context.run(callback, *args)
+        assert strategy._managed_report_handle is None
+
+    monkeypatch.setattr(loop, 'call_later', schedule)
+    return fire
+
+
+@pytest_asyncio.fixture
 async def native_publication(monkeypatch):
     made = []
 
@@ -140,7 +170,7 @@ async def test_reprice_after_an_earlier_rejection_only_uses_fast_path_with_both_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-async def test_native_cancel_applies_partial_then_publishes_without_clock_tick(native_publication, side):
+async def test_native_cancel_applies_partial_then_publishes_without_clock_tick(native_publication, report_timer, side):
     strategy, orchestrator, executor, order, recorder, controller = native_publication(side)
     fill(order, 'partial', '.2')
     order.current_state = OrderState.CANCELED
@@ -153,7 +183,8 @@ async def test_native_cancel_applies_partial_then_publishes_without_clock_tick(n
     executor.process_order_canceled_event(None, None, SimpleNamespace(order_id=order.client_order_id))
     await executor.control_shutdown_process()
     assert not controller.executors_update_event.is_set()  # Never publish inside a native callback.
-    await asyncio.wait_for(controller.executors_update_event.wait(), .25)
+    report_timer(strategy)
+    assert controller.executors_update_event.is_set()
     recorder.checkpoint_held_positions.assert_called_once()
     assert executor.config.id in orchestrator.executors_ids_position_held
     assert abs(orchestrator.positions_held['maker'][0].net_amount_base) == Decimal('.8')
@@ -163,14 +194,14 @@ async def test_native_cancel_applies_partial_then_publishes_without_clock_tick(n
 
 
 @pytest.mark.asyncio
-async def test_failed_commit_does_not_publish_or_release_and_periodic_retry_remains(native_publication):
+async def test_failed_commit_does_not_publish_or_release_and_periodic_retry_remains(native_publication, report_timer):
     strategy, orchestrator, executor, order, recorder, controller = native_publication()
     fill(order, 'partial', '.2')
     order.current_state = OrderState.CANCELED
     recorder.checkpoint_held_positions.side_effect = RuntimeError('commit unavailable')
     executor.process_order_canceled_event(None, None, SimpleNamespace(order_id=order.client_order_id))
     await executor.control_shutdown_process()
-    await asyncio.sleep(.07)
+    report_timer(strategy)
     assert strategy.controller_reports_error == 'RuntimeError'
     assert not controller.executors_update_event.is_set()
     assert abs(orchestrator.positions_held['maker'][0].net_amount_base) == 1
@@ -203,26 +234,21 @@ async def test_immediate_burst_promotes_one_timer_without_requeueing_or_delaying
 
 
 @pytest.mark.asyncio
-async def test_burst_coalesces_and_foreign_generation_does_not_publish(native_publication):
+async def test_burst_coalesces_and_foreign_generation_does_not_publish(native_publication, report_timer):
     strategy, _, executor, _, _, controller = native_publication()
     strategy.update_executors_info = MagicMock()
-    # Drive the coalescing timer explicitly across adjacent loop turns.
-    with patch.object(asyncio.get_running_loop(), 'call_later', return_value=MagicMock()) as schedule:
-        executor.stop()
-        for _ in range(100):
-            strategy.notify_executor_terminated(executor)
-            await asyncio.sleep(0)
-        strategy.update_executors_info.assert_not_called()
-        schedule.assert_called_once()
-        delay, publish = schedule.call_args.args
-        assert delay == strategy.MANAGED_REPORT_COALESCE_SECONDS
-        schedule.call_args.kwargs['context'].run(publish)
-        strategy.update_executors_info.assert_called_once()
-
-        controller.config = controller.config.model_copy(update={'mm_generation': 2})
+    executor.stop()
+    for _ in range(100):
         strategy.notify_executor_terminated(executor)
-        schedule.assert_called_once()
-        strategy.update_executors_info.assert_called_once()
+        await asyncio.sleep(0)
+    strategy.update_executors_info.assert_not_called()
+    report_timer(strategy)
+    strategy.update_executors_info.assert_called_once()
+
+    controller.config = controller.config.model_copy(update={'mm_generation': 2})
+    strategy.notify_executor_terminated(executor)
+    assert strategy._managed_report_handle is None
+    strategy.update_executors_info.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -241,7 +267,7 @@ async def test_shutdown_discards_a_queued_publication(native_publication):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', ['live', 'unmanaged', 'removed', 'superseded'])
-async def test_only_resident_terminal_current_managed_scope_can_wake(native_publication, change):
+async def test_only_resident_terminal_current_managed_scope_can_wake(native_publication, report_timer, change):
     strategy, orchestrator, executor, _, _, controller = native_publication()
     strategy.update_executors_info = MagicMock()
     if change == 'unmanaged':
@@ -253,12 +279,15 @@ async def test_only_resident_terminal_current_managed_scope_can_wake(native_publ
     if change == 'superseded':
         controller.config = controller.config.model_copy(update={'mm_generation': 2})
     strategy.notify_executor_terminated(executor)
-    await asyncio.sleep(.07)
+    if change == 'superseded':
+        report_timer(strategy)
+    else:
+        assert strategy._managed_report_handle is None
     strategy.update_executors_info.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_regular_report_consumes_pending_terminal_notification(native_publication):
+async def test_regular_report_consumes_pending_terminal_notification(native_publication, report_timer):
     strategy, orchestrator, executor, order, recorder, controller = native_publication()
     original = orchestrator.get_all_reports
     orchestrator.get_all_reports = MagicMock(wraps=original)
@@ -267,26 +296,26 @@ async def test_regular_report_consumes_pending_terminal_notification(native_publ
     executor.process_order_canceled_event(None, None, SimpleNamespace(order_id=order.client_order_id))
     await executor.control_shutdown_process()
     strategy.update_executors_info()
-    await asyncio.sleep(.07)
+    report_timer(strategy, cancelled=True)
     orchestrator.get_all_reports.assert_called_once()
     recorder.checkpoint_held_positions.assert_called_once()
     assert controller.executors_update_event.is_set()
 
 
 @pytest.mark.asyncio
-async def test_deferred_publication_cannot_inherit_a_retired_order_authority(native_publication):
+async def test_deferred_publication_cannot_inherit_a_retired_order_authority(native_publication, report_timer):
     strategy, _, executor, _, _, _ = native_publication()
     seen = []
     strategy.update_executors_info = lambda: seen.append((current_session_scope(), current_executor_scope()))
     with session_order_scope('retiring-session', 1, executor=executor):
         executor.stop()
-    await asyncio.sleep(.07)
+    report_timer(strategy)
     assert seen == [(None, None)]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
-async def test_completed_entry_publishes_fill_without_clock_or_releasing_its_level(native_publication, side):
+async def test_completed_entry_publishes_fill_without_clock_or_releasing_its_level(native_publication, report_timer, side):
     strategy, orchestrator, executor, order, recorder, controller = native_publication(side, entry=True)
     fill(order, 'full', '1')
     order.current_state = OrderState.FILLED
@@ -294,7 +323,8 @@ async def test_completed_entry_publishes_fill_without_clock_or_releasing_its_lev
         order_id=order.client_order_id, base_asset_amount=order.amount))
     assert strategy._managed_report_handle is not None
     assert not controller.executors_update_event.is_set()
-    await asyncio.wait_for(controller.executors_update_event.wait(), .25)
+    report_timer(strategy)
+    assert controller.executors_update_event.is_set()
     assert controller.executors_info[0].custom_info['entry_order_filled'] is True
     # Reporting is not a handoff: fresh-account and financial gates still own it.
     assert executor.is_active and not executor.is_closed
@@ -325,7 +355,7 @@ async def test_entry_notification_cannot_publish_unproven_or_retired_scope(nativ
 
 
 @pytest.mark.asyncio
-async def test_entry_notifications_coalesce_and_do_not_inherit_order_authority(native_publication):
+async def test_entry_notifications_coalesce_and_do_not_inherit_order_authority(native_publication, report_timer):
     strategy, _, executor, order, _, _ = native_publication(entry=True)
     fill(order, 'full', '1')
     order.current_state = OrderState.FILLED
@@ -336,13 +366,13 @@ async def test_entry_notifications_coalesce_and_do_not_inherit_order_authority(n
             executor.process_order_completed_event(None, None, SimpleNamespace(
                 order_id=order.client_order_id, base_asset_amount=order.amount))
     assert strategy._managed_report_handle is not None
-    await asyncio.sleep(.07)
+    report_timer(strategy)
     assert seen == [(None, None)]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('intervention', ['periodic', 'stopping', 'superseded'])
-async def test_queued_entry_publication_respects_periodic_report_and_scope_change(native_publication, intervention):
+async def test_queued_entry_publication_respects_periodic_report_and_scope_change(native_publication, report_timer, intervention):
     strategy, orchestrator, executor, order, _, controller = native_publication(entry=True)
     original = orchestrator.get_all_reports
     orchestrator.get_all_reports = MagicMock(wraps=original)
@@ -357,14 +387,14 @@ async def test_queued_entry_publication_respects_periodic_report_and_scope_chang
         strategy._is_stop_triggered = True
     else:
         controller.config = controller.config.model_copy(update={'mm_generation': 2})
-    await asyncio.sleep(.07)
+    report_timer(strategy, cancelled=intervention == 'periodic')
     assert orchestrator.get_all_reports.call_count == (1 if intervention == 'periodic' else 0)
     assert controller.executors_update_event.is_set() == (intervention == 'periodic')
     assert executor.is_active and not orchestrator.positions_held['maker']
 
 
 @pytest.mark.asyncio
-async def test_entry_report_failure_reserves_level_and_recovers_on_regular_clock(native_publication):
+async def test_entry_report_failure_reserves_level_and_recovers_on_regular_clock(native_publication, report_timer):
     strategy, orchestrator, executor, order, _, controller = native_publication(entry=True)
     original = orchestrator.get_all_reports
     orchestrator.get_all_reports = MagicMock(side_effect=RuntimeError('report unavailable'))
@@ -372,7 +402,7 @@ async def test_entry_report_failure_reserves_level_and_recovers_on_regular_clock
     order.current_state = OrderState.FILLED
     executor.process_order_completed_event(None, None, SimpleNamespace(
         order_id=order.client_order_id, base_asset_amount=order.amount))
-    await asyncio.sleep(.07)
+    report_timer(strategy)
     orchestrator.get_all_reports.assert_called_once()
     assert strategy.controller_reports_error == 'RuntimeError'
     assert not controller.executors_update_event.is_set()
