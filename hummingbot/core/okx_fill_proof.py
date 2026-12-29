@@ -395,6 +395,23 @@ def spot_fill_handoff_deadline(order):
     return deadline if _covered_spot_fill(order, evidence) else None
 
 
+def pending_spot_full_fill_ms(order):
+    """A visibility hint for the public book only. Never settles a fill or releases a hold."""
+    if (getattr(order, '_terminal_proof_active', False) is not True
+            and getattr(order, '_terminal_proof_pending', False) is not True):
+        return None
+    evidence = getattr(order, '_recovery_evidence', None)
+    if not isinstance(evidence, OrderEvidence) or evidence.conflicts or evidence.unresolved_ids:
+        return None
+    latest = evidence.latest
+    if (latest and latest.state == OrderState.FILLED and order.order_type == OrderType.LIMIT_MAKER
+            and latest.exchange_id == order.exchange_order_id and latest.exchange_id
+            and latest.filled == evidence.minimum == order.amount and evidence.observed_total <= order.amount
+            and latest.updated_ms >= max(order.last_venue_update_ms, int(order.creation_timestamp * 1000))):
+        return latest.updated_ms
+    return None
+
+
 def order_evidence(order):
     # A reused client ID on a new InFlightOrder must start with a clean history.
     evidence = getattr(order, '_recovery_evidence', None)

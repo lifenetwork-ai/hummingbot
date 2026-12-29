@@ -4424,3 +4424,87 @@ async def test_spot_mark_during_signed_read_still_fences_old_or_tied_cash(respon
         assert len(reads) == (1 if response_ms > 1200 else 2)
         assert available_quote(market) == (75 if response_ms > 1200 else 74)
         assert not market.balance_faults
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['debit', 'release', 'stale', 'overdue', 'principal', 'freeze', 'pending_fill',
+                                  'lost_order', 'scheduled', 'shared', 'other_pair', 'recovery', 'expired_read',
+                                  'pending_cancel', 'terminal', 'unconfirmed', 'conflict'])
+async def test_base_availability_rechecks_signed_cash_without_advancing_order_sweep(monkeypatch, case):
+    from hummingbot.core import order_submission_guard as guard
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    connector = OkxExchange('', '', '', trading_pairs=['BTC-USDT'], trading_required=False)
+    markets = {'okx': connector}
+    if case == 'shared':
+        markets['okx_perpetual'] = object()
+    owner = SimpleNamespace(connectors=markets, lost=False, allow_new_orders=True, sent_intents=set(),
+                            automatic_recovery=SimpleNamespace(active=case == 'recovery', quarantined={}),
+                            spot_outflow=SimpleNamespace(policy={'trading_pair': 'ETH-USDT' if case == 'other_pair' else 'BTC-USDT'}))
+    monkeypatch.setattr(guard, '_guard', owner)
+    monkeypatch.setattr(guard, 'postgres_requested', lambda: True)
+    now = 1000.
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.time', lambda: now)
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic', lambda: now)
+    connector._time_synchronizer.add_time_offset_ms_sample(100)
+    connector._set_current_timestamp(now)
+    connector._user_stream_tracker = SimpleNamespace(last_recv_time=1. if case == 'stale' else now)
+    old = dict(cash('BTC', 10, 1100), availBal='8', availEq='8', frozenBal='1')
+    await read_wallet(connector, 1200, old)
+    poll = connector._poll_notifier
+    poll.last_full_started = now - (connector.LONG_POLL_INTERVAL if case == 'overdue' else 6.)
+    for i in range(20):
+        side = TradeType.BUY if i < 10 else TradeType.SELL
+        order = InFlightOrder(str(i), 'BTC-USDT', OrderType.LIMIT_MAKER, side, Decimal('.01'), now - 10, Decimal(2),
+                              exchange_order_id=f'venue-{i}', initial_state=OrderState.OPEN)
+        order._managed_recovery_order = True
+        connector._order_tracker.start_tracking_order(order)
+    if case == 'terminal':
+        order._terminal_proof_pending = True
+    elif case == 'pending_cancel':
+        order.current_state = OrderState.PENDING_CANCEL
+    elif case == 'unconfirmed':
+        owner.sent_intents.add(order.client_order_id)
+    elif case == 'conflict':
+        order_evidence(order).conflicts += 1
+    available = '9' if case == 'release' else '7'
+    changed = dict(old, availBal=available, availEq=available)
+    if case == 'principal':
+        changed.update(cashBal='9', eq='9')
+    elif case == 'freeze':
+        changed['frozenBal'] = '2'
+    elif case == 'pending_fill':
+        connector.request_fill_confirmation(1)
+    elif case == 'lost_order':
+        connector._order_tracker._lost_orders['lost'] = object()
+    elif case == 'scheduled':
+        poll.set()
+    elif case == 'expired_read':
+        expired = connector.balance_snapshot.read_started_ns + okx_account_observations.MAX_RETENTION_READ_AGE_NS
+        monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: expired)
+    await private_account_update(connector, dict(uTime='1300', details=[changed]))
+    assert 'BTC' in connector.balance_faults
+    if case != 'shared':
+        assert not admission_balance(connector, 'BTC').trusted
+    assert poll.is_set()
+    if case not in ('debit', 'release'):
+        assert poll.full_poll
+        if case not in ('terminal', 'pending_cancel', 'unconfirmed', 'conflict', 'overdue'):
+            return
+    else:
+        assert not poll.full_poll
+    connector._poll_order_fills = AsyncMock()
+    connector._request_order_status = AsyncMock()
+    connector._order_tracker.process_order_update = Mock()
+    connector._api_get = AsyncMock(return_value=dict(code='0', data=[dict(uTime='1400', details=[changed])]))
+    await connector._run_status_poll(poll)
+    connector._api_get.assert_awaited_once()
+    if case in ('debit', 'release'):
+        connector._poll_order_fills.assert_not_awaited()
+        connector._request_order_status.assert_not_awaited()
+        assert poll.last_full_started == now - 6
+    else:
+        assert connector._poll_order_fills.await_count == connector._request_order_status.await_count == 20
+        assert poll.last_full_started == now
+    assert admission_balance(connector, 'BTC').spendable(spot=True) == Decimal(available)

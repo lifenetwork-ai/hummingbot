@@ -19,7 +19,7 @@ from hummingbot.strategy_v2.models.executors import CloseType
 owned = owned_fixture
 
 
-@pytest.mark.parametrize('stage', ['select', 'commit'])
+@pytest.mark.parametrize('stage', ['insert', 'commit'])
 def test_slow_executor_archive_keeps_probe_live_and_publishes_only_after_commit(owned, stage, run_test_worker):
     runtime = orchestrator()
     infos = [executor_info(f'slow-archive-{number}') for number in range(2)]
@@ -30,7 +30,7 @@ def test_slow_executor_archive_keeps_probe_live_and_publishes_only_after_commit(
     runtime.active_executors['maker'] = list(executors)
     actions = [StoreExecutorAction(controller_id='maker', executor_id=info.id) for info in infos]
     delayed, release = threading.Event(), threading.Event()
-    archive_reads = []
+    archive_reads, archive_writes = [], []
 
     def hold():
         delayed.set()
@@ -40,7 +40,9 @@ def test_slow_executor_archive_keeps_probe_live_and_publishes_only_after_commit(
     def on_query(connection, cursor, statement, parameters, context, executemany):
         if 'FROM executors' in statement and 'executors.id IN' in statement:
             archive_reads.append(statement)
-            if stage == 'select':
+        if statement.startswith('INSERT INTO executors'):
+            archive_writes.append(statement)
+            if stage == 'insert':
                 hold()
         if stage == 'commit' and statement.startswith('INSERT INTO executors'):
             connection.info['test_slow_archive_commit'] = True
@@ -100,7 +102,7 @@ def test_slow_executor_archive_keeps_probe_live_and_publishes_only_after_commit(
     finally:
         event.remove(owned.engine, 'before_cursor_execute', on_query)
         event.remove(owned.engine, 'commit', on_commit)
-    assert len(archive_reads) == 1
+    assert not archive_reads and len(archive_writes) == 1
     with owned.engine.connect() as connection:
         assert connection.scalar(text("SELECT count(*) FROM executors")) == 2
 

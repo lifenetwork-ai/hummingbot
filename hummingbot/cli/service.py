@@ -1896,7 +1896,9 @@ class ServiceHost:
         # Normalize only the detached payload on the existing publication worker.
         # Keep the actual written dictionary in context: publish annotates it
         # with optional daily-snapshot errors used by the loop's retry cadence.
-        fields['status'] = json.loads(json.dumps(fields['status'], default=str))
+        from hummingbot.model.bot_state_store import normalize_publication_status
+
+        fields['status'] = normalize_publication_status(fields['status'])
         return self.owner.store.publish(**fields)
 
     def _complete_status_publication(self, published, context):
@@ -2250,9 +2252,9 @@ class ServiceHost:
                 if not await self.stop_core(deadline=deadline):
                     return False
                 row = self.owner.check_owner()
-                self.owner.store.publish(owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
-                                         version=row["control_version"], status=json.loads(json.dumps(self.snapshot(), default=str)),
-                                         revision=self.revision, preserve_liquidity=True)
+                self._write_status_publication(dict(owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
+                                                    version=row["control_version"], status=self.snapshot(),
+                                                    revision=self.revision, preserve_liquidity=True))
                 self.owner.release()
             except Exception:
                 self.log.error("Service cleanup incomplete; ownership retained until process exit.")

@@ -361,6 +361,7 @@ def test_managed_cancel_waits_for_postgres_commit_without_blocking_live(owned, c
 
     owned.market.trigger_event.side_effect = dispatch
     committing = threading.Event()
+    commit_ready = owned.loop.create_future()
     release_commit = threading.Event()
     engine_thread = threading.get_ident()
 
@@ -370,6 +371,7 @@ def test_managed_cancel_waits_for_postgres_commit_without_blocking_live(owned, c
         if session.info.get('worker_order_owner') is owned.owner and not committing.is_set():
             assert threading.get_ident() != engine_thread
             committing.set()
+            owned.loop.call_soon_threadsafe(commit_ready.set_result, None)
             assert release_commit.wait(5), 'Probe did not release the cancellation commit'
 
     event.listen(owned.manager._session_cls, 'before_commit', hold_cancel_commit)
@@ -397,7 +399,13 @@ def test_managed_cancel_waits_for_postgres_commit_without_blocking_live(owned, c
             update = OrderUpdate('BTC-USDT', 1700000001, OrderState.CANCELED, 'order-1', 'exchange-1')
             cancel = tracker.process_order_update(update)
             tasks.append(cancel)
-            assert await run_test_worker(committing.wait, 2), 'Cancellation did not reach commit'
+            # Worker startup and SQL precede the measured liveness probe.
+            # Race the barrier against the task so an early failure is visible.
+            done, _ = await asyncio.wait((commit_ready, cancel), timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            if cancel in done:
+                await cancel
+                pytest.fail('Cancellation finished without waiting at the commit barrier')
+            assert commit_ready in done, 'Cancellation did not reach the PostgreSQL commit barrier'
             if concurrent == 'cancelled-waiter':
                 cancel.cancel()
             fill_task = asyncio.create_task(apply_fill())

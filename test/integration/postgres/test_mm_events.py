@@ -536,3 +536,28 @@ def test_guard_reason_is_recorded_after_controllers_have_stopped(history):
         assert events[0]['payload']['current']['runtime_reason'] == 'recovery_required'
     finally:
         owner.release()
+
+
+def test_guard_group_is_one_insert_and_replay_keeps_event_identity(history):
+    from hummingbot.model.mm_event import record_guards
+
+    store, _, _ = history
+    start(history)
+    session = store.read()['mm_session']
+    status = dict(mm_session=session, phase="running", mm_markets=[
+        dict(market="spot", ready=True), dict(market="perpetual", ready=False)])
+    writes = []
+
+    def capture(connection, cursor, statement, *args):
+        if statement.startswith("INSERT INTO mm_events"):
+            writes.append(statement)
+
+    with store.engine.begin() as connection:
+        event.listen(connection, 'before_cursor_execute', capture)
+        record_guards(connection, store.bot_id, session, {}, status, 1)
+        assert len(writes) == 1
+        record_guards(connection, store.bot_id, session, {}, status, 1)
+        record_guards(connection, store.bot_id, session, status, dict(status), 1)
+        assert len(writes) == 2
+    events = session_events(store, session['id'], event_type='guard_changed')['items']
+    assert [item["payload"]["market"] for item in events] == ["perpetual", "spot", "all"]

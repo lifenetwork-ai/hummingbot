@@ -4,9 +4,8 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.mm_liquidity import own_quotes
-from hummingbot.strategy_v2.utils.quote_guard import _orders, observe_market
+from hummingbot.strategy_v2.utils.quote_guard import observe_market
 
 _DEPTH_OFFSETS_BPS = (25, 50, 100)
 _SLIPPAGE_NOTIONALS_USDT = (Decimal("100"), Decimal("1000"), Decimal("10000"))
@@ -58,7 +57,7 @@ def _market_observation(controller, now):
     max_levels = config.quote_guards.max_book_levels
     max_orders = config.quote_guards.max_own_orders
     qualified = observe_market(connector, book, pair, now=now, max_age_seconds=max_age,
-                               max_levels=max_levels, max_orders=max_orders)
+                               max_levels=max_levels, max_orders=max_orders, include_external_levels=True)
     if qualified.market_mid is None:
         raise ValueError(qualified.detail or "market_price_unavailable")
     # Reuse the established conservative own-order filter for bot depth. This
@@ -76,25 +75,15 @@ def _market_observation(controller, now):
         ask = sum((Decimal(row["remaining_notional"]) for row in own["working_orders"]
                    if row["side"] == "SELL" and ask_floor <= Decimal(row["price"]) <= ask_ceiling), Decimal("0"))
         levels.append(dict(offset_bps=offset, bid_usdt=_decimal_string(bid), ask_usdt=_decimal_string(ask)))
-    raw_bids, raw_asks = qualified.token[1]
-    known_own = {TradeType.BUY: {}, TradeType.SELL: {}}
-    for _, _, side, _, price, amount, _, _ in _orders(connector, pair, max_orders):
-        projected = Decimal(str(float(price)))
-        known_own[side][projected] = known_own[side].get(projected, Decimal('0')) + amount
+    bids, asks = qualified.external_levels
     estimates = []
-    for side, rows in (("BUY", raw_asks), ("SELL", raw_bids)):
+    for side, rows in (("BUY", asks), ("SELL", bids)):
         for notional in _SLIPPAGE_NOTIONALS_USDT:
             target_base = notional / midpoint
             remaining = target_base
             executed = Decimal("0")
             quote = Decimal("0")
-            for price, quantity in rows:
-                order_side = TradeType.SELL if side == 'BUY' else TradeType.BUY
-                # Full known own size is a conservative bound for pending,
-                # partially filled and cached terminal orders as in observe_market.
-                available = max(Decimal('0'), quantity - known_own[order_side].get(price, Decimal('0')))
-                if available <= Decimal(str(math.ulp(float(quantity)))) * 2:
-                    continue
+            for price, available in rows:
                 take = min(available, remaining)
                 if take > 0:
                     executed += take

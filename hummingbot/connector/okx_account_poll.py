@@ -436,7 +436,7 @@ class OKXAccountPolling:
         return bool(self.balance_faults or self._fill_confirmation_pending or getattr(self, '_reading_fill_checks', None)
                     or self._poll_notifier.pending_cancels)
 
-    def can_refresh_wallet_only(self, *, valuation_update=False):
+    def can_refresh_wallet_only(self, *, valuation_update=False, base_availability_update=False):
         """A dated Spot dispute needs fresh cash, even just after a full sweep."""
         notifier = self._poll_notifier
         elapsed = self._spot_sweep_age(notifier)
@@ -447,10 +447,10 @@ class OKXAccountPolling:
             return False
         if elapsed < self.SHORT_POLL_INTERVAL:
             return True
-        # A USDT valuation update still needs a signed read. Use the normal
-        # stream/urgent-order cadence for order history, without moving it.
+        # USDT valuations and isolated base availability changes still need a
+        # signed read. Neither moves the regular or urgent order sweep clock.
         now = time()
-        return (valuation_update and not self._fill_confirmation_pending and self._wallet_stream_fresh(now)
+        return ((valuation_update or base_availability_update) and not self._fill_confirmation_pending and self._wallet_stream_fresh(now)
                 and elapsed < super()._get_poll_interval(now))
 
     def _can_limit_wallet_poll(self, notifier):

@@ -782,8 +782,8 @@ def _spot_only_wallet(connector):
     return connector.name == 'okx' and bool(markets) and 'okx_perpetual' not in markets
 
 
-def _signed_frozen(snapshot, signed):
-    gap = snapshot.spot_cash_gaps.get('USDT')
+def _signed_frozen(snapshot, signed, asset='USDT'):
+    gap = snapshot.spot_cash_gaps.get(asset)
     if gap is None or gap < 0 or signed.get('cash_balance') is None or signed.get('available_cash') is None:
         return None
     try:
@@ -1006,6 +1006,21 @@ def _cash_change(previous, current, gap_match):
     return 'freeze' if after < before else 'release'
 
 
+def _base_availability_only(connector, asset, fault, amounts, gap):
+    """The signed read is mandatory. Only decide if order history is also due."""
+    from hummingbot.core.order_submission_guard import spot_wallet_scope
+
+    snapshot = connector.balance_snapshot
+    signed = connector.account_balance_observations[asset]
+    # _freeze_failure already checked unchanged principal and base equity.
+    return (gap is not None and gap >= 0 and amounts['available_cash'] != signed.get('available_cash')
+            and _signed_frozen(snapshot, signed, asset) == amounts['frozenBal']
+            and 0 <= fault.received_ns - snapshot.read_started_ns < MAX_RETENTION_READ_AGE_NS
+            and 0 < fault.private_conflict.event_ms - snapshot.venue_ms <= WALLET_CLOCK_TOLERANCE_MS
+            and _spot_only_wallet(connector) and spot_wallet_scope(connector, disputed_assets=(asset,)) is not None
+            and connector.spot_wallet_book() is not None)
+
+
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
                                   reason='wallet_invalid_row', private_conflict=None, signed_dispute=False,
                                   changed_fields=None, mark_recheck_reason=None, review=None):
@@ -1031,7 +1046,7 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
     # A dated local dispute can use the serial reader while order GETs drain,
     # or just after a full sweep if no urgent order status needs a new sweep.
     local_wallet = signed_dispute and reason in ('wallet_signed_conflict', 'wallet_signed_dispute')
-    valuation_update = False
+    valuation_update = base_availability_update = False
     split = signed_split = gap_match = change = None
     routine = False
     if amounts is not None:
@@ -1050,13 +1065,16 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                 # admission, but it does not itself require order history.
                 valuation_update = (amounts['equity'] != signed.get('equity')
                                     and available_change in ('equity', 'available_equity'))
+            elif first_dispute and verified and asset != 'USDT':
+                base_availability_update = _base_availability_only(connector, asset, fault, amounts, gap)
             routine = (verified and fault.cash_hold is not None and fault.cash_hold.exact
                        and fault.retention_deadline_ns is not None
                        and fault.retention_read_ns <= fault.received_ns < fault.retention_deadline_ns
                        and None not in connector.balance_faults and changed_fields != 'balance_projection'
                        and (change in ('freeze', 'release') or (asset == 'USDT' and change == 'equity_only')))
     if ((private_conflict or signed_dispute) and active
-            or local_wallet and connector.can_refresh_wallet_only(valuation_update=valuation_update)):
+            or local_wallet and connector.can_refresh_wallet_only(valuation_update=valuation_update,
+                                                                  base_availability_update=base_availability_update)):
         queued = notifier.request_refresh(active=active, wallet=True)
         action = 'wallet' if queued else 'coalesced'
     else:

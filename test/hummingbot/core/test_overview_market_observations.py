@@ -268,11 +268,23 @@ def test_perpetual_only_controller_uses_cached_spot_life_reference_for_valuation
     }]
 
 
-def test_slippage_never_treats_known_own_orders_as_executable_external_depth():
+@pytest.mark.parametrize('retired_after_scan', [False, True])
+def test_slippage_never_treats_known_own_orders_as_executable_external_depth(monkeypatch, retired_after_scan):
+    from hummingbot.core import overview_market_observations as overview
+
     host, provider, _ = setup_host(spot_book=Book([(99, 100)], [(101, 1000), (102, .5)]), include_perp=False)
     own = _own_order(TradeType.SELL, '101', identity='own-ask')
     own.amount = Decimal('999')
     provider.connectors['okx'].in_flight_orders['own-ask'] = own
+    if retired_after_scan:
+        read = overview.own_quotes
+
+        def retire(connector, *args, **kwargs):
+            result = read(connector, *args, **kwargs)
+            connector.in_flight_orders.clear()
+            return result
+
+        monkeypatch.setattr(overview, 'own_quotes', retire)
     result = capture_overview_markets(host, now=100)
     estimates = result['markets'][0]['slippage_estimate']['value']['estimates']
     large_buy = next(item for item in estimates if item['side'] == 'BUY' and item['notional_usdt'] == '1000')

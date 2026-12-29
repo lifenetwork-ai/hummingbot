@@ -349,7 +349,9 @@ def test_publication_keeps_large_catalogue_off_the_wire_before_locking_authority
         work = dict(decoded_json_bytes=max(decoded_bytes), final_sql_bytes=final_bytes,
                     receipt_round_trips=len(receipt_statements))
         assert work['decoded_json_bytes'] < 8_000 and len(final_bytes) == 1 and final_bytes[0] < 8_000, work
+        # The idle receipt probe rides with the existing authority read.
         assert work['receipt_round_trips'] == 1, work
+        assert ' AS checkpoint_ref' in receipt_statements[0] and 'UPDATE admin_commands' not in receipt_statements[0]
         assert owned.store.read()['mm_session'] == large
     finally:
         release.set()

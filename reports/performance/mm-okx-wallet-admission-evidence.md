@@ -624,3 +624,73 @@ They covered `quote-timing`, `quote-guards`, `rolling-refresh` and
 `inventory-skew`. After deployment, compare withdrawals by trigger,
 two-sided coverage and fill-to-OPEN latency over a matching 30-minute
 window. Keep the live performance check open until then.
+
+## 2026-12-29 · Spot depth and wallet reads on Demo revision 00620-mjc
+
+The 08:30–09:00 UTC sample predates this patch. At 08:43:59.655 and
+08:44:01.075 UTC the controller requested withdrawal of 10 and 4 orders
+with `inconsistent_own_depth`. A SELL was waiting for terminal proof
+during the first withdrawal. The export lacks the original book rows
+and cumulative execution messages, so the overlap cannot establish
+the cause of both incidents.
+
+The [depth replay](../../test/hummingbot/strategy_v2/controllers/test_quote_guard.py)
+reproduces the gap between a native full execution and local settlement
+for BUY and SELL. Only the correlated order can be absent while proof
+is pending. The filter still removes its full size, requires stable
+peers at the same tick and rejects own-only books. Slippage now uses
+the external levels from the same scan. Retiring an order after that
+scan cannot make its old public size executable in the estimate.
+
+Of 387 wallet recheck events, 46 requested a full sweep, including 30
+BTC residual changes with only available cash and available equity
+changed. These counts describe scheduling decisions, not completed
+HTTP requests. The [poll tests](../../test/hummingbot/connector/test_okx_account_observations.py)
+use 20 acknowledged maker orders. A fresh managed Spot base availability
+change with unchanged principal, equity and frozen amount requires one
+signed balance GET and zero order or fill polls. The same test with a
+pending cancel, uncertain submission, terminal proof, conflicting fill
+evidence or overdue sweep still checks all 20 orders and fills. The
+new path never credits an unconfirmed balance or moves the sweep clock.
+
+The replay covered the 384 signed conflicts using logged clocks and
+synthetic amounts. The two signed disputes and one private tie fall
+outside that replay. The 147 PnL conflicts still require verification
+when a basis falls below cash. Another 2,048 generated order and wallet
+sequences passed.
+
+### Local database work
+
+| Operation | Before | After |
+| --- | --- | --- |
+| Archive 32 complete executors | SELECT and INSERT | One fenced upsert |
+| Record three simultaneous guard changes | Three INSERTs | One INSERT, three event keys |
+| Check for outstanding control receipts while idle | Separate SQL statement | Included in the authority read |
+| Encode private checkpoint history | Twice with an intermediate decode | Once |
+
+A local paired benchmark used 40 iterations per version with the
+[large publication fixture](../../test/integration/postgres/test_publication_payload.py).
+For 661,304 bytes of JSON, median normalization, encoding and compression
+time fell from 26.69 ms to 9.95 ms. The packed checkpoint was byte-identical
+at 62,326 bytes. The benchmark excludes PostgreSQL, transport and shutdown
+proofs. The 1,017 ms observer cycle overlapped a 128 ms executor archive.
+The 528 ms publication included 211 ms of checkpoint writing. Compare both
+on the next deployed revision before drawing a conclusion about end-to-end
+latency.
+
+### Regression checks
+
+The selected unit suites passed 8,914 tests. Two PostgreSQL runs passed
+230 and 47 cases, with 14 recorder liveness cases in both runs. On the
+failing Stop variant, delaying the cancellation worker by 2.2 seconds
+reproduced the old setup timeout before Stop. The test now waits for
+either the actual commit barrier or completion of the cancellation task.
+It still holds the transaction open while probing `/live` and requires a
+response below 300 ms.
+
+The final offline image (`sha256:273225c3cf0f…` manifest) passed
+`quote-guards` and `quote-timing`. The timing export contained 25 batches
+with no missing sequences or dropped batches. One BUY replacement took
+833 ms and one SELL replacement took 615 ms from fill receipt to OPEN.
+One sample per side cannot establish a latency trend. These targeted
+runs do not cover the full release suite.

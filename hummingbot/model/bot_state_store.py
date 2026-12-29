@@ -35,10 +35,23 @@ _MM_START_REQUIRES_ORDER_REVIEW = """CASE WHEN b.desired_state = 'stopped' AND b
     ELSE false END"""
 
 
+def normalize_publication_status(status):
+    """Normalize the worker's detached public fields without decoding private history."""
+    frame = status.get('mm_liquidity')
+    if not isinstance(frame, dict):
+        return json.loads(json.dumps(status, default=str))
+    history = {key: value for key, value in frame.items() if key in _CHECKPOINT_FIELDS}
+    public = {key: value for key, value in frame.items() if key not in _CHECKPOINT_FIELDS}
+    normalized = json.loads(json.dumps({**status, 'mm_liquidity': public}, default=str))
+    normalized['mm_liquidity'].update(history)
+    return normalized
+
+
 def _serialize_checkpoint(checkpoint, serialize, *, pack):
-    payload = serialize(checkpoint)
     if not pack:
-        return payload
+        # Preserve the normalized input expected by custom dialect serializers.
+        return serialize(json.loads(json.dumps(checkpoint, default=str)))
+    payload = serialize(checkpoint, default=str)
     raw = payload.encode('utf-8')
     packed = base64.b64encode(zlib.compress(raw, level=1)).decode('ascii')
     encoded = serialize({_PACKED_HISTORY: packed})
@@ -326,8 +339,11 @@ class BotStateStore:
                 BotState.acknowledged_version <= version)
             halt_basis = BotState.recovery_state['halt']
             reference = BotState.status[_CHECKPOINT_REF].astext
+            # Probe pending receipts in the same snapshot as authority. A new
+            # command changing the version still invalidates the final fence.
             statement = select(guard_status, session_status, session_basis.label('session_basis'), BotState.desired_state,
-                               halt_basis.label('halt_basis'), reference.label('checkpoint_ref')).where(*authority)
+                               halt_basis.label('halt_basis'), reference.label('checkpoint_ref'),
+                               AdminStore.observation_pending(self.bot_id, version).label('observation_pending')).where(*authority)
             if payload is not None:
                 checkpoint_exists = select(BotLiquidityCheckpoint.bot_id).where(
                     BotLiquidityCheckpoint.bot_id == BotState.bot_id, BotLiquidityCheckpoint.token == reference).exists()

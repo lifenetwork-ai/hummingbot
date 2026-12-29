@@ -405,10 +405,21 @@ class AdminStore:
             return True
 
     @staticmethod
+    def _pending_observations(bot_id):
+        return (AdminCommand.bot_id == bot_id, AdminCommand.status.in_(("accepted", "applying")),
+                AdminCommand.action.in_(("start", "switch", "stop")))
+
+    @staticmethod
+    def observation_pending(bot_id, version):
+        return select(AdminCommand.id).where(*AdminStore._pending_observations(bot_id),
+                                             AdminCommand.effective_version <= version).exists()
+
+    @staticmethod
     def record_observation(connection, bot_id, version, status, state):
         """Persist outcome with the owner's status; acknowledgement alone is not success."""
-        pending = (AdminCommand.bot_id == bot_id, AdminCommand.status.in_(("accepted", "applying")),
-                   AdminCommand.action.in_(("start", "switch", "stop")))
+        if state.get("observation_pending") is False:
+            return
+        pending = AdminStore._pending_observations(bot_id)
         # A new Start can follow the committed terminal transition before the
         # owner publishes Stop. The matching event proves that Stop completed.
         completed_stop = ((AdminCommand.action == "stop") & select(MMEvent.id).where(

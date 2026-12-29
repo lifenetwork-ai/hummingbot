@@ -54,13 +54,26 @@ def test_service_publication_worker_retains_full_restart_checkpoint(owned, monke
 
     status = large_status()
     status['mm_liquidity']['markets'] = {'spot': {'best_bid': Decimal('123.4500')}}
+    status['mm_liquidity']['_overview_recovery']['sample'] = Decimal('7.500')
     expected = json.loads(json.dumps(status, default=str))
     host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
                        asyncio.Event(), MagicMock())
     host.owner = owned.owner
     host.snapshot = lambda: status
-    owned.loop.run_until_complete(host.publish_status(1))
+    # The detached worker must not encode, decode and encode the same
+    # private histories again before submitting the compressed checkpoint.
+    encodes = []
+    dumps = json.dumps
 
+    def count_checkpoint(value, *args, **kwargs):
+        if isinstance(value, dict) and ('_coverage_buckets' in value or '_coverage_buckets' in value.get('mm_liquidity', {})):
+            encodes.append(threading.get_ident())
+        return dumps(value, *args, **kwargs)
+
+    with monkeypatch.context() as spy:
+        spy.setattr(json, 'dumps', count_checkpoint)
+        owned.loop.run_until_complete(host.publish_status(1))
+    assert len(encodes) == 1 and encodes[0] != threading.get_ident()
     stored = owned.store.read()
     assert stored['acknowledged_version'] == 1
     assert stored['status']['mm_liquidity'] == expected['mm_liquidity']

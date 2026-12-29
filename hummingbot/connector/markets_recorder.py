@@ -15,6 +15,7 @@ from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import pandas as pd
 from sqlalchemy import and_, bindparam, case, column, func, or_, select, text, true, tuple_, union_all, update, values
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import OperationalError
@@ -609,7 +610,7 @@ class MarketsRecorder:
         self.store_or_update_executors([executor], defer_ownership_contention=self.durable_position_checkpoints)
 
     def store_or_update_executors(self, executors, *, defer_ownership_contention=False):
-        """Persist a shutdown group with one lookup and fenced transaction."""
+        """Persist a shutdown group in one fenced transaction."""
         from hummingbot.core.operational_warnings import ExecutorArchiveBusy
         from hummingbot.model.intent_admission import deferred_recorder_transaction
 
@@ -643,15 +644,36 @@ class MarketsRecorder:
 
     @staticmethod
     def _write_executor_snapshots(session, snapshots):
-        existing = {row.id: row for row in session.query(Executors).filter(
-            Executors.id.in_([identity for identity, _ in snapshots])).all()}
+        # PostgreSQL cannot target one row twice in an upsert. Combine in
+        # input order, preserving the distinction between absent and null.
+        rows = {}
         for identity, snapshot in snapshots:
             data = json.loads(snapshot)
+            if data.get("id") != identity:
+                raise ValueError("Executor snapshot identity mismatch")
+            rows.setdefault(identity, {}).update(data)
+        if not rows:
+            return
+        table = Executors.__table__
+        fields = next(iter(rows.values())).keys()
+        if (session.get_bind().dialect.name == "postgresql"
+                and all(column.nullable or column.name in fields for column in table.columns)
+                and all(row.keys() == fields for row in rows.values())):
+            # Session.execute keeps the recorder's bulk-write ownership fence.
+            # Bound the parameter count even for a large shutdown batch.
+            pending = iter(rows.values())
+            while batch := list(islice(pending, 250)):
+                statement = pg_insert(table).values(batch)
+                session.execute(statement.on_conflict_do_update(
+                    index_elements=[table.c.id], set_={key: statement.excluded[key] for key in fields if key != "id"}))
+            return
+
+        # Legacy partial updates may omit fields required for an INSERT.
+        existing = {row.id: row for row in session.query(Executors).filter(Executors.id.in_(list(rows))).all()}
+        for identity, data in rows.items():
             row = existing.get(identity)
             if row is None:
-                row = Executors(**data)
-                session.add(row)
-                existing[identity] = row
+                session.add(Executors(**data))
             else:
                 for attr, value in data.items():
                     setattr(row, attr, value)

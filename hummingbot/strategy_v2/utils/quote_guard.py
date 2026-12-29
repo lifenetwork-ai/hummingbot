@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from hummingbot.connector.client_order_tracker import ClientOrderTracker
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
+from hummingbot.core.okx_fill_proof import pending_spot_full_fill_ms
 from hummingbot.core.order_submission_guard import current_dispatch_order
 
 MARKET_OBSERVATION_FAILURES = frozenset({
@@ -81,6 +82,7 @@ class MarketObservation:
     external_ask_quote: Decimal = Decimal("0")
     market_spread_bps: Optional[Decimal] = None
     bootstrap_eligible: bool = False
+    external_levels: tuple = ((), ())
 
     @property
     def quality(self):
@@ -121,7 +123,8 @@ def _orders(connector, pair, maximum):
         seen.add(identity)
         values.append((identity, order.exchange_order_id, order.trade_type, order.current_state,
                        _decimal(order.price), _decimal(order.amount), _decimal(order.executed_amount_base),
-                       float(_decimal(order.last_update_timestamp))))
+                       float(_decimal(order.last_update_timestamp)),
+                       pending_spot_full_fill_ms(order) if connector.name == "okx" and order.current_state == OrderState.OPEN else None))
     return tuple(values)
 
 
@@ -130,17 +133,17 @@ def _book_version(book):
     return book.snapshot_uid, book.last_diff_uid, stamp if type(stamp) in (float, int) else None
 
 
-def observe_market(connector, book, pair, *, now, max_age_seconds, max_levels, max_orders):
+def observe_market(connector, book, pair, *, now, max_age_seconds, max_levels, max_orders, include_external_levels=False):
     # A moving snapshot is inconclusive. Re-read both sides and all own orders
     # once, without counting the discarded read as a guard recovery sample.
     for _ in range(2):
-        result = _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max_orders)
+        result = _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max_orders, include_external_levels)
         if result.detail != 'inconsistent_observation':
             break
     return result
 
 
-def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max_orders):
+def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max_orders, include_external_levels):
     """Read at most max_levels per side and max_orders potentially visible own orders.
 
     Stable acknowledged, unfilled orders contribute their remaining base quantity.
@@ -161,18 +164,29 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
         if book_at <= 0 or not -1 <= now - book_at <= float(max_age_seconds):
             raise ValueError("stale_book")
         orders = _orders(connector, pair, max_orders)
-        own, ambiguous = ({}, {}), (set(), set())
-        for _, exchange_id, side, state, price, amount, filled, updated in orders:
+        own, required = ({}, {}), ({}, {})
+        ambiguous = pending_fill = False
+        for _, exchange_id, side, state, price, amount, filled, updated, fill_ms in orders:
             if price <= 0 or amount <= 0 or updated <= 0 or side not in (TradeType.BUY, TradeType.SELL) or not 0 <= filled <= amount:
                 raise ValueError("invalid_own_order")
             index = 0 if side == TradeType.BUY else 1
             # Books use doubles upstream. A non-representable own price is
             # ambiguous at that projected price, never independent liquidity.
             projected = _decimal(float(price))
-            if (state != OrderState.OPEN or not exchange_id or filled > 0 or updated >= book_at or projected != price):
-                ambiguous[index].add(projected)
+            # A full execution can leave public depth before the private
+            # ledger commits. Still subtract its entire size, and require
+            # every stable peer at that tick to be visible independently.
+            settling = fill_ms is not None and -1 <= now - fill_ms / 1000 <= float(max_age_seconds)
+            pending_fill |= settling
+            if state != OrderState.OPEN or not exchange_id or filled > 0 or updated >= book_at or projected != price or settling:
+                ambiguous = True
+            else:
+                required[index][projected] = required[index].get(projected, Decimal("0")) + amount
             own[index][projected] = own[index].get(projected, Decimal("0")) + amount
         rows = []
+        # Keep slippage on the qualified snapshot without making the hot
+        # trading path allocate a second book or changing the public token.
+        external = ([], []) if include_external_levels else None
         inconsistent_depth = False
         best, depths = [], []
         missing_detail = None
@@ -195,19 +209,21 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
                 # Mask both signs of noise; neither is outside liquidity.
                 noise = Decimal(str(math.ulp(float(quantity)))) * 2
                 if remaining < -noise:
-                    if price not in ambiguous[index]:
+                    if quantity - required[index].get(price, Decimal("0")) < -noise:
                         inconsistent_depth = True
                     continue
                 # Discard residual that could be the upstream double's rounding
                 # error, including very large quantities with tiny tick sizes.
                 if remaining > noise and remaining >= minimum:
+                    if external is not None:
+                        external[index].append((price, remaining))
                     depth += remaining * price
                     if candidate is None:
                         candidate = price
             if candidate is None:
                 missing_detail = "depth_limit" if len(levels) == max_levels else (missing_detail or "empty_or_filtered_depth")
-            if candidate is not None and any(price not in seen and price not in ambiguous[index]
-                                             and (price >= candidate if index == 0 else price <= candidate) for price in own[index]):
+            if candidate is not None and any(price not in seen and (price >= candidate if index == 0 else price <= candidate)
+                                             for price in required[index]):
                 inconsistent_depth = True
             best.append(candidate)
             depths.append(depth)
@@ -223,8 +239,9 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
         mid = (best[0] + best[1]) / 2 if None not in best else None
         spread = (best[1] - best[0]) / mid * 10000 if mid is not None else None
         return MarketObservation(mid, book_at, now, (ids, tuple(rows)),
-                                 missing_detail if mid is None else ("conservative_own_quantity_bound" if any(ambiguous) else None),
-                                 depths[0], depths[1], spread, missing_detail != "depth_limit")
+                                 missing_detail if mid is None else ("conservative_own_quantity_bound" if ambiguous else None),
+                                 depths[0], depths[1], spread, missing_detail != "depth_limit" and not pending_fill,
+                                 (tuple(external[0]), tuple(external[1])) if external is not None else ((), ()))
     except (ValueError, ArithmeticError, TypeError, AttributeError, OverflowError) as error:
         detail = str(error) if str(error) in MARKET_OBSERVATION_FAILURES else "invalid_observation"
         return MarketObservation(None, book_at, now, detail=detail)

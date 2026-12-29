@@ -412,3 +412,78 @@ def test_recheck_own_depth_only_if_snapshot_moved_during_scan(change, bid):
         assert result.detail == 'inconsistent_observation' and result.market_mid is None
     else:
         assert result.market_mid == 100
+
+
+@pytest.mark.parametrize("side", [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize("phase", ["active", "pending"])
+def test_native_full_fill_in_proof_masks_only_its_own_quantity(side, phase):
+    from hummingbot.core.automatic_recovery import observe_managed_update
+    from hummingbot.core.data_type.in_flight_order import OrderUpdate
+
+    buy = side == TradeType.BUY
+    own = order(side=side, price="100")
+    setattr(own, f"_terminal_proof_{phase}", True)
+    row = dict(clOrdId=own.client_order_id, ordId=own.exchange_order_id, instId=own.trading_pair,
+               side=side.name.lower(), ordType="post_only", tdMode="cash", sz="10", px="100",
+               state="filled", accFillSz="10", uTime="999900")
+    update = OrderUpdate(own.trading_pair, 999.9, OrderState.FILLED, own.client_order_id, own.exchange_order_id,
+                         misc_updates={"venue_order": row})
+    observe_managed_update(SimpleNamespace(name="okx"), own, update)
+    for quantity in (0, 4, 10):
+        rows = [(100, quantity)] if quantity else []
+        view = observation([own], **({"bids": rows + [(99, 20)]} if buy else {"asks": rows + [(101, 20)]}))
+        assert view.market_mid == 100 and view.detail == "conservative_own_quantity_bound"
+        assert (view.external_bid_quote, view.external_ask_quote) == (1980, 2020)
+    assert own.current_state == OrderState.OPEN and own.executed_amount_base == 0
+    alone = observation([own], **({"bids": [(100, 10)]} if buy else {"asks": [(100, 10)]}))
+    assert alone.market_mid is None and not alone.bootstrap_eligible
+    peer = order(identity="peer", side=side, price="100", exchange_id="other", amount="3")
+    for qty in (0, 2, 3):
+        rows = [(100, qty)] if qty else []
+        view = observation([own, peer], **({"bids": rows + [(99, 20)]} if buy else {"asks": rows + [(101, 20)]}))
+        if qty < 3:
+            assert view.detail == "inconsistent_own_depth"
+        else:
+            assert view.market_mid == 100
+
+
+@pytest.mark.parametrize("case", ["no_proof", "no_observation", "wrong_id", "partial", "short", "conflict",
+                                  "unresolved", "expired", "regressed", "future"])
+def test_missing_stable_depth_still_blocks_without_current_correlated_full_fill(case):
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    own = order(price="100")
+    own._terminal_proof_pending = case != "no_proof"
+    evidence = order_evidence(own)
+    if case != "no_observation":
+        evidence.observe({"ordId": "other" if case == "wrong_id" else "exchange",
+                          "uTime": "1010000" if case == "future" else "999900"},
+                         OrderState.PARTIALLY_FILLED if case == "partial" else OrderState.FILLED,
+                         Decimal(9) if case == "short" else own.amount)
+    if case == "conflict":
+        evidence.conflicts += 1
+    if case == "unresolved":
+        evidence.unresolved_ids.add("unknown")
+    if case == "regressed":
+        own.last_venue_update_ms = 999950
+    now = 1011 if case == "expired" else 1000
+    assert observation([own], now=now, timestamp=now).detail == "inconsistent_own_depth"
+
+
+def test_full_fill_conflict_during_book_scan_invalidates_the_visibility_hint():
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    own = order(price="100")
+    own._terminal_proof_active = True
+    evidence = order_evidence(own)
+    evidence.observe({"ordId": "exchange", "uTime": "999900"}, OrderState.FILLED, own.amount)
+    connector = SimpleNamespace(name="okx", in_flight_orders={"own": own})
+
+    def bids():
+        evidence.conflicts += 1
+        return [OrderBookRow(99, 20, 1000)]
+
+    sample = SimpleNamespace(snapshot_uid=1000, last_diff_uid=1000, bid_entries=bids,
+                             ask_entries=lambda: [OrderBookRow(101, 20, 1000)])
+    view = observe_market(connector, sample, own.trading_pair, now=1000, max_age_seconds=10, max_levels=5, max_orders=10)
+    assert view.market_mid is None and view.detail == "inconsistent_own_depth"

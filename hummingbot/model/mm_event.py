@@ -49,19 +49,26 @@ class MMEvent(HummingbotBase):
     created_at = Column(DateTime(timezone=True), nullable=False)
 
 
-def append_event(connection, *, bot_id, session, event_type, version, source, principal=None,
-                 previous=None, payload=None, identity=None):
+def _event_row(*, bot_id, session, event_type, version, source, principal=None,
+               previous=None, payload=None, identity=None):
     value = payload or {}
     maximum = 1024 * 1024 if event_type == "session_created" else 8192
     if len(json.dumps(value, separators=(",", ":"), allow_nan=False).encode()) > maximum:
         raise ValueError("MM history payload exceeds its bounded size")
     key = hashlib.sha256(json.dumps([bot_id, session["id"], event_type, identity if identity is not None else
                                      [session["generation"], version]], separators=(",", ":")).encode()).hexdigest()
-    connection.execute(insert(MMEvent).values(bot_id=bot_id, session_id=session["id"], event_key=key,
-                                              event_type=event_type, source=source, principal=principal, generation=session["generation"],
-                                              control_version=version, old_profile=previous.get("profile_id") if previous else None,
-                                              new_profile=session["profile_id"], payload=value, created_at=func.clock_timestamp())
-                       .on_conflict_do_nothing(index_elements=[MMEvent.event_key]))
+    return dict(bot_id=bot_id, session_id=session["id"], event_key=key,
+                event_type=event_type, source=source, principal=principal, generation=session["generation"],
+                control_version=version, old_profile=previous.get("profile_id") if previous else None,
+                new_profile=session["profile_id"], payload=value, created_at=func.clock_timestamp())
+
+
+def _insert_events(connection, rows):
+    connection.execute(insert(MMEvent).values(rows).on_conflict_do_nothing(index_elements=[MMEvent.event_key]))
+
+
+def append_event(connection, **event):
+    _insert_events(connection, [_event_row(**event)])
 
 
 def record_transition(connection, bot_id, previous, current, version, *, source="scheduler", principal=None):
@@ -193,20 +200,23 @@ def record_guards(connection, bot_id, session, previous, status, version):
     if prior == signature:
         return
     sequence += 1
-    with connection.begin_nested():
-        for market, value in signature.items():
-            if prior.get(market) != value:
-                payload = dict(market=market, previous=prior.get(market), current=value)
-                # Per-candidate denial can change between levels of the same ladder.
-                # Like book samples, retain it only alongside a state transition.
-                evidence = _guard_diagnostics(observations.get(market, {}))
-                if market == "spot" and (denial := _outflow_reason(outflow.get("last_buy_denial"))):
-                    evidence["outflow_last_buy_denial"] = denial
-                if evidence:
-                    payload['diagnostics'] = evidence
-                append_event(connection, bot_id=bot_id, session=session, event_type="guard_changed", version=version,
-                             source="observer", payload=payload,
-                             identity=[session["generation"], sequence, market])
+    rows = []
+    for market, value in signature.items():
+        if prior.get(market) != value:
+            payload = dict(market=market, previous=prior.get(market), current=value)
+            # Per-candidate denial can change between levels of the same ladder.
+            # Like book samples, retain it only alongside a state transition.
+            evidence = _guard_diagnostics(observations.get(market, {}))
+            if market == "spot" and (denial := _outflow_reason(outflow.get("last_buy_denial"))):
+                evidence["outflow_last_buy_denial"] = denial
+            if evidence:
+                payload['diagnostics'] = evidence
+            rows.append(_event_row(bot_id=bot_id, session=session, event_type="guard_changed", version=version,
+                                   source="observer", payload=payload,
+                                   identity=[session["generation"], sequence, market]))
+    if rows:
+        with connection.begin_nested():
+            _insert_events(connection, rows)
     status["mm_guard_observation"] = dict(identity=key, sequence=sequence, markets=signature)
 
 
