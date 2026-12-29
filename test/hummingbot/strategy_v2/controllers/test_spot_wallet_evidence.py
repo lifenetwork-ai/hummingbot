@@ -3,8 +3,10 @@ import asyncio
 import json
 from test.hummingbot.connector.test_okx_account_observations import private_account_update, read_wallet
 from test.hummingbot.strategy_v2.controllers.test_spot_wallet_retention import (
+    acknowledge_ladder,
     committed_buy_guard,
     ladder,
+    set_base_lot,
     use_wallet_clock,
 )
 
@@ -12,9 +14,11 @@ import pytest
 
 from hummingbot.connector.exchange.okx.okx_constants import OKX_BALANCE_PATH
 from hummingbot.connector.okx_account_observations import balance_trusted
+from hummingbot.connector.okx_account_poll import OKXAccountPolling
 from hummingbot.core import order_submission_guard
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.logger.service_logging import ServiceFormatter
+from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
 
 
 async def timed_wallet(monkeypatch, durations):
@@ -536,3 +540,180 @@ async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_
     assert metrics['wallet_slow_retry_confirmed_total'] == int(confirmed_retry)
     if retried:
         assert evidence.retry_after_ns == calls[1] + 2_000_000_000
+
+
+async def acknowledged_book(monkeypatch):
+    """Expose the same tracked orders and signed wallet to the controller and the reader."""
+    state = await ladder(monkeypatch, buys=9, depth=13, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    set_base_lot(state)
+    wallet, connector = state.wallet, state.connector
+    wallet.account_uid, wallet.trading_environment = connector.account_uid, connector.trading_environment
+    for level in state.levels:
+        wallet._order_tracker.start_tracking_order(level.order)
+    acknowledge_ladder(state, guard)
+    connector._order_tracker = wallet._order_tracker
+    connector._poll_notifier = wallet._poll_notifier
+    connector._fill_confirmation_pending = False
+    connector._reading_fill_checks = frozenset()
+    connector._mm_entry_fills = {}
+    connector._last_confirmation_requested_ns = 0
+    connector.wallet_evidence = wallet.wallet_evidence
+    connector._order_needs_wallet_poll.side_effect = lambda *a, **kw: OKXAccountPolling._order_needs_wallet_poll(
+        connector, *a, **kw)
+    connector.spot_wallet_book.side_effect = lambda: OKXAccountPolling.spot_wallet_book(connector)
+
+    return state, guard
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'funded', 'base_short', 'quote_short', 'missing_ack', 'stale_scope', 'late_fill',
+    'changed_book', 'no_followup', 'late_followup', 'unrenewed', 'expired', 'read_failed',
+    'base_only', 'quote_only', 'unknown_fee', 'missing_buy_hold', 'original_age', 'changed_account',
+    'fill_since_snapshot', 'fee_short', 'second_tick_expiry', 'repeated_read', 'no_new_snapshot', 'no_signed_book', 'partial', 'pending_cancel', 'owner_lost',
+])
+async def test_resting_quotes_during_post_conflict_read(monkeypatch, case, caplog):
+    """Replay the 19:51 joint dispute with synthetic balances and a slow second GET."""
+    state, guard = await acknowledged_book(monkeypatch)
+    wallet, connector, controller = state.wallet, state.connector, state.controller
+    first = wallet.balance_snapshot.read_started_ns + 10_000_000
+    now = first
+    use_wallet_clock(monkeypatch, lambda: now)
+    base = dict(state.rows[0], availBal='998', availEq='998', frozenBal='2')
+    quote = dict(state.rows[1], availBal='9900', availEq='9899', eq='9990', frozenBal='90')
+    await read_wallet(wallet, state.stamp + 110, base, quote)
+    private_base = dict(base, availBal='998.000000001', availEq='998.000000001')
+    private_quote = dict(quote, availBal='9800', availEq='9799', eq='9991', frozenBal='180')
+    if case == 'base_short':
+        private_base.update(availBal='.39', availEq='.39', frozenBal='999.61')
+    if case == 'quote_short':
+        private_quote.update(availBal='50', availEq='50', frozenBal='9940')
+    if case == 'fee_short':
+        private_quote.update(availBal='89.55', availEq='89.55', frozenBal='9900')  # Principal only.
+    dispute = first + (698_000_000 if case == 'original_age' else 295_000_000)
+    rows = [private_quote, private_base]
+    if case == 'base_only':
+        rows = [private_base]
+    if case == 'quote_only':
+        rows = [private_quote]
+
+    async def overlapping(**kwargs):
+        nonlocal now
+        now = dispute
+        await private_account_update(wallet, dict(uTime=str(state.stamp + 315), details=rows))
+        now += 90_000_000
+        stamp = state.stamp + (109 if case == 'no_new_snapshot' else 200)
+        return dict(code='0', data=[dict(uTime=str(stamp), details=[base, quote])])
+
+    now += 93_000_000
+    wallet._api_get = overlapping
+    with monkeypatch.context() as patch:
+        patch.setattr(guard.owner, 'connectors', {'okx': wallet})
+        if case == 'no_signed_book':
+            patch.setattr(wallet, 'spot_wallet_book', lambda: None)
+        await wallet._update_balances()
+    state.sync()
+    assert wallet.balance_faults.keys() == {row['ccy'] for row in rows}
+    if case not in ('no_new_snapshot', 'no_signed_book'):
+        assert wallet.balance_snapshot.spot_book is not None
+        assert connector.spot_wallet_book() == wallet.balance_snapshot.spot_book
+    confirmations = [f.signed_confirmation for f in wallet.balance_faults.values()]
+    before = guard.projection.status()
+    controller.executors_info = [level.executor.executor_info for level in state.levels]
+    await controller.update_processed_data()
+    initial = controller.spot_quote_retention()
+    assert initial is not None and initial.deadline_ns == dispute + 300_000_000, controller.processed_data
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def followup(**kwargs):
+        started.set()
+        await release.wait()
+        if case == 'read_failed':
+            raise IOError('balance read failed')
+        return dict(code='0', data=[dict(uTime=str(state.stamp + 450), details=[base, quote])])
+
+    if case == 'repeated_read':
+        await read_wallet(wallet, state.stamp + 190, base, quote)
+        now += 20_000_000
+    if case == 'late_followup':
+        now = dispute + 301_000_000
+    read_start = now
+    wallet._api_get = followup
+    task = None
+    try:
+        if case != 'no_followup':
+            task = asyncio.create_task(wallet._update_balances())
+            await asyncio.wait_for(started.wait(), 2)
+        now = dispute + 302_000_000
+        if case == 'missing_ack':
+            del state.levels[-1].order._spot_wallet_ack
+        elif case == 'stale_scope':
+            guard.owner.generation += 1
+        elif case == 'owner_lost':
+            guard.owner.lost = True
+        elif case == 'changed_account':
+            connector.account_uid = 'another-account'
+        elif case == 'unknown_fee':
+            del state.levels[-1].order._cash_sell_reserved_base
+        elif case == 'missing_buy_hold':
+            guard.projection.reservations.pop(state.levels[0].order.client_order_id)
+            before = guard.projection.status()
+        elif case == 'partial':
+            state.levels[0].order.executed_amount_base = state.levels[0].order.amount / 2
+        elif case == 'pending_cancel':
+            state.levels[0].order.current_state = OrderState.PENDING_CANCEL
+        elif case == 'late_fill':
+            connector._fill_confirmation_pending = True
+        elif case == 'fill_since_snapshot':
+            connector._last_confirmation_requested_ns = dispute - 1
+        elif case == 'changed_book':
+            wallet._order_tracker.stop_tracking_order(state.levels[-1].order.client_order_id)
+        elif case == 'unrenewed':
+            await private_account_update(wallet, dict(uTime=str(state.stamp + 320), details=[dict(private_quote, availBal='9798')]))
+            state.sync()
+        elif case == 'expired':
+            now = read_start + 300_000_000
+        elif case == 'read_failed':
+            release.set()
+            with pytest.raises(IOError):
+                await task
+            task = None
+        caplog.set_level('INFO')
+        actions = await state.run()
+        expected = {
+            'funded': [], 'base_only': [], 'quote_only': [], 'missing_ack': state.levels[-1:],
+            'fee_short': state.levels[:9], 'second_tick_expiry': [],
+            'base_short': state.levels[9:], 'unknown_fee': state.levels[9:],
+            'quote_short': state.levels[:9], 'missing_buy_hold': state.levels[:9],
+        }.get(case, state.levels)
+        assert all(isinstance(a, StopExecutorAction) for a in actions)
+        assert {a.executor_id for a in actions} == {x.executor.config.id for x in expected}, controller.processed_data
+        if case == 'funded':
+            assert controller._quote_retention_deadline_ns == read_start + 300_000_000
+        if not expected:
+            assert not await state.run()
+        if case == 'second_tick_expiry':
+            now = read_start + 300_000_000
+            assert len(await state.run()) == len(state.levels)
+        records = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_resting_read']
+        if len(expected) < len(state.levels):
+            record, = records
+            fields = json.loads(ServiceFormatter('json', {}).format(record))
+            assert fields['wallet_retained_buy_peers'] == 9 - sum(x.order.trade_type.name == "BUY" for x in expected)
+            assert fields['wallet_retained_sell_peers'] == 4 - sum(x.order.trade_type.name == "SELL" for x in expected)
+            assert fields['wallet_episode_reads'] == 2
+        else:
+            assert not records
+        assert not any(event.is_set() for event in confirmations)
+        assert guard.projection.status() == before
+        assert not controller.create_actions_proposal()
+        for level in (state.levels[0], state.levels[-1]):
+            assert controller.prepare_entry_order(level.executor.config) is None
+    finally:
+        release.set()
+        if task is not None:
+            await task
+    if case == 'funded':
+        assert all(event.is_set() for event in confirmations)

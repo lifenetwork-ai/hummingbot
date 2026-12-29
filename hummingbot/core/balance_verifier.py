@@ -11,6 +11,7 @@ from hummingbot.connector.okx_account_observations import (
     WALLET_RECHECK_WAIT_NS,
     BalanceSnapshot,
     PositionConfirmation,
+    WalletReadNeed,
     balance_trusted,
     bounded_private_ms,
     confirmed_currency_ms,
@@ -384,7 +385,12 @@ class BalanceVerifier:
             raise ValueError('account_balance_unavailable')
         return max(inventory, _amount(self.shared().amounts[0]))
 
-    def _retention_deadline_ns(self, fault, *, now, independent_sells=False):
+    def _signed_cash_hold(self):
+        return self.snapshot.spot_cash_hold(self.asset, dict(
+            cash_balance=_amount(self.cash), equity=_amount(self.equity),
+            available_cash=_amount(self.available_cash), available_equity=_amount(self.available_equity)))
+
+    def _retention_deadline_ns(self, fault, *, now, independent_sells=False, resting_deadline=None):
         """Limit an existing reservation to the first dispute and original REST read."""
         if self.trusted or fault.retention_row.native_ms != self.venue_ms:
             raise SpotRetentionDenied('currency_evidence_changed')
@@ -392,7 +398,7 @@ class BalanceVerifier:
         first = fault.retention_started_ns
         if first is None or not 0 < start <= first <= fault.received_ns <= now:
             raise SpotRetentionDenied('wallet_clock_invalid')
-        deadline = fault.retention_limit_ns(independent_sells=independent_sells)
+        deadline = resting_deadline or fault.retention_limit_ns(independent_sells=independent_sells)
         if now >= deadline:
             reason = 'dispute_timeout' if deadline == first + WALLET_RECHECK_WAIT_NS else 'signed_read_expired'
             raise SpotRetentionDenied(reason, fault=fault, now_ns=now)
@@ -428,15 +434,23 @@ class BalanceVerifier:
             raise SpotRetentionDenied('inventory_cap')
         if not 0 <= reserved_base <= min(cash, equity):
             raise SpotRetentionDenied('base_reservation')
+        resting_deadline = None
+        if (settled_buys and settled_sells and not handoff and not failure
+                and self.signed_through_ms and quote.signed_through_ms
+                and (observed_ns := time.monotonic_ns()) >= min(f.retention_deadline_ns for f in faults.values())):
+            resting_deadline = WalletReadNeed.resting_deadline_ns(connector, self.snapshot, faults, observed_ns)
+        resting_only = resting_deadline is not None
         base_overlap = faults[self.asset].signed_overlap if self.asset in faults else None
         base_hold = None if self.trusted else faults[self.asset].cash_hold
+        if resting_only and self.trusted:
+            base_hold = self._signed_cash_hold()
         base_exact = self.trusted or (base_hold is not None and base_hold.exact)
         # A residual cannot prove a freeze. Require the free balance alone
         # to cover every SELL again, including fees and pending cancellations.
         free_base_covers_sells = (sell_costs_known and base_hold is not None
                                   and reserved_base <= _amount(self.engine_limit)
                                   and base_hold.covers_sells(connector, self.asset, reserved_base))
-        sells_funded = base_exact or free_base_covers_sells
+        sells_funded = free_base_covers_sells or (base_exact and not resting_only)
         hold = None if quote.trusted else faults['USDT'].cash_hold
         # Do not clear the clock failure. Pending requests and transports
         # still require a newer frame, even with independent cash cover.
@@ -449,9 +463,9 @@ class BalanceVerifier:
                 quote.shared(inventory_time, tolerance=1)
                 _amount(quote.engine_total)
             available = quote.spendable(spot=True)
-            if buy_notional > available:
+            if buy_notional > available and not resting_only:
                 raise SpotRetentionDenied('quote_reservation')
-            if base_overlap is not None or (scoped_buy_ack and not base_exact and sells_funded):
+            if resting_only or base_overlap is not None or (scoped_buy_ack and not base_exact and sells_funded):
                 # A disputed base or a scoped BUY with a base residual
                 # requires independent USDT cover including the fee reserve.
                 free = min(available, _amount(quote.available_equity))
@@ -481,9 +495,7 @@ class BalanceVerifier:
                 raise SpotRetentionDenied('sell_cost_unverified')
             if free is None:
                 raise SpotRetentionDenied('quote_cover_unverified')
-            base_hold = self.snapshot.spot_cash_hold(self.asset, dict(
-                cash_balance=cash, equity=equity, available_cash=_amount(self.available_cash),
-                available_equity=_amount(self.available_equity)))
+            base_hold = self._signed_cash_hold()
             if base_hold is None:
                 raise SpotRetentionDenied('base_cash_split_unverified')
             # A delayed USDT valuation alone cannot invalidate a signed base
@@ -508,6 +520,9 @@ class BalanceVerifier:
         # A local task cannot dispatch during the dispute. covers_sells has
         # already deducted any sub-lot excess from every free-balance floor.
         # A pending venue ACK still needs the stronger evidence below.
+        # Beyond the ordinary dispute deadline only individually acknowledged
+        # resting peers with full fee-inclusive free cover may remain.
+        require_peer_ack |= resting_only
         can_wait = failure is None and sells_funded and not pending_fill and not require_peer_ack
         exact = can_wait and base_exact and (quote.trusted or (hold is not None and hold.exact))
         # A USDT residual alone need not revoke a sent cash SELL. Require
@@ -536,8 +551,11 @@ class BalanceVerifier:
                 independent_sells = False
             else:
                 funded = False
-        deadlines = [balance._retention_deadline_ns(faults[balance.asset], now=now_ns, independent_sells=independent_sells)
-                     for balance in (self, quote) if balance.asset in faults]
+        deadlines = [
+            balance._retention_deadline_ns(faults[balance.asset], now=now_ns, independent_sells=independent_sells,
+                                           resting_deadline=resting_deadline)
+            for balance in (self, quote) if balance.asset in faults
+        ]
         if pending_fill:
             fill_deadline = handoff.first_ns + WALLET_RECHECK_WAIT_NS
             if now_ns >= fill_deadline:
@@ -548,7 +566,7 @@ class BalanceVerifier:
                                   transport_buy_cover=can_wait and funded,
                                   transport_sell_cover=transport_sell_cover,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded,
-                                  require_peer_ack=require_peer_ack,
+                                  require_peer_ack=require_peer_ack, resting_read_only=resting_only,
                                   buy_handoff_covered=pending_fill and handoff.base_credit > 0 and funded,
                                   sell_handoff_covered=pending_fill and handoff.quote_credit > 0 and sells_funded)
 

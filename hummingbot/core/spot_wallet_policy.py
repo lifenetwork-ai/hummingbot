@@ -58,6 +58,7 @@ class SpotRetentionProof(NamedTuple):
     buy_handoff_covered: bool
     sell_handoff_covered: bool
     require_peer_ack: bool
+    resting_read_only: bool = False
 
     def needs_ack(self, *, buy):
         return self.require_peer_ack or (not buy and self.sell_handoff_covered)

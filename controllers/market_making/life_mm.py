@@ -84,6 +84,7 @@ class _SpotRetention:
     stages: dict[str, str]
     policy_reasons: dict[str, str]
     retained_sell_peers: int = 0
+    resting_read_only: bool = False
 
 
 class _ExecutorUpdateEvent(asyncio.Event):
@@ -305,6 +306,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._spot_entries = None
         self._spot_retention_entries = None
         self._quote_retention_deadline_ns = None
+        self._last_resting_read_ns = None
         if self._executor_progress is not None:
             self.executors_update_event = _ExecutorUpdateEvent(self._executor_progress)
         self._bootstrap = (ListingBootstrap(config.quote_guards, anchor=config.initial_anchor, sideways_range=config.sideways_range,
@@ -1858,7 +1860,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if refresh_deadline:
                 deadline = min(deadline, refresh_deadline)
             retained_sells = sum(resident[key] == TradeType.SELL for key in keep) if proof.sell_handoff_covered else 0
-            return _SpotRetention(deadline, frozenset(keep), withdrawals, executors, stages, policy_reasons, retained_sells)
+            return _SpotRetention(deadline, frozenset(keep), withdrawals, executors, stages, policy_reasons,
+                                  retained_sells, proof.resting_read_only)
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
             self.processed_data['wallet_fault_cause'] = error.wallet_fault_cause
@@ -1874,6 +1877,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._wallet_confirmations = okx_account_observations.pending_wallet_rechecks(connector, self.config.trading_pair)
 
     def apply_spot_retention(self, plan):
+        if plan.resting_read_only and plan.keep:
+            evidence = self.market_data_provider.connectors['okx'].wallet_evidence
+            if evidence.in_flight_ns != self._last_resting_read_ns:
+                self._last_resting_read_ns = evidence.in_flight_ns
+                buys = sum(row.config.side == TradeType.BUY for row in plan.executors if row.id in plan.keep)
+                self.logger().info('Retaining acknowledged Spot orders during the signed recheck', extra=dict(
+                    event='mm_spot_resting_read', wallet_retained_buy_peers=buys,
+                    wallet_retained_sell_peers=len(plan.keep) - buys, **evidence.wait_fields(time.monotonic_ns())))
         # Service observation can precede the next controller tick. Wake once
         # so the controller arms its own signed-read waiter and deadline.
         if self._executor_progress is not None and self._quote_retention_deadline_ns != plan.deadline_ns:

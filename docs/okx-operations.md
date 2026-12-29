@@ -372,9 +372,11 @@ the configured spread floor, volatility defense and the actual maker fee.
 Only fully acknowledged and independently funded Spot cash SELLs qualify
 for the extended read age during a USDT mark dispute with unchanged cash
 principal and effective availability.
-The recheck ends at the earlier of 300 ms from the first dispute and 1.3 s
+That SELL hold ends at the earlier of 300 ms from the first dispute and 1.3 s
 from the signed read. BUYs and other disputes retain the 1 s signed-read
-bound. No new quote can use the disputed balance.
+bound. For an overlapping read on an unchanged book, see
+[resting orders during a signed recheck](#resting-orders-during-a-signed-recheck).
+No new quote can use the disputed balance.
 
 A complete native Spot BUY execution may finish its spending reservation without
 another REST lookup only when its exact order/trade identities, quantities,
@@ -732,7 +734,7 @@ including rate limiting and only the overlapping portion of an existing read.
 attempts while proof is missing. `wallet_episode_reads` counts attempts.
 These connector-wide timings do not extend an individual order's deadline.
 
-During a USDT recheck, a managed Spot-only session can keep existing BUYs
+During an ordinary USDT recheck, a managed Spot-only session can keep existing BUYs
 for up to 300 ms from the first dispute, with a maximum signed read age of
 one second. Each must have an exact committed ACK and an unfilled reservation
 for the current account and session. The lowest available USDT cash or
@@ -740,6 +742,31 @@ available equity across the original signed row, private updates and lagging
 signed reads must cover the entire BUY ladder again, including fees. A pending
 BUY requires separate transport evidence below. A shortfall withdraws BUYs while independently
 funded Spot SELLs can remain within the original wait.
+
+#### Resting orders during a signed recheck
+
+At the 300 ms deadline, the controller checks whether an independent
+reservation still covers each acknowledged, unfilled Spot maker order.
+This requires a signed read that overlapped the private update, advanced
+account time and corroborated unchanged principal at the same currency
+times. The first follow-up GET must have started after the latest disputed
+frame and before the original deadline, and must still be in flight.
+The signed book must still match the owner, account, session, tracker
+generation and order terms. Any fill since the original read blocks this path.
+
+The lowest free balances must independently cover the full debits and fees
+on their respective sides. Each kept order needs its own committed ACK.
+At the next check, a shortfall withdraws the affected side and a missing
+individual ACK disqualifies that order. Losing the shared book proof
+disqualifies the whole book. Reservations remain charged until settlement.
+
+This proof expires at the earlier of 300 ms from the follow-up GET start
+and one second from the original signed read start. Retries cannot renew it.
+It cannot authorize a new order, confirm a fill or clear the dispute.
+For example, a follow-up starting 90 ms after the conflict can protect existing
+orders until at most 390 ms after the conflict. Check `mm_spot_resting_read`
+for the BUY and SELL counts kept on the first such decision per read. A later
+`mm_spot_withdrawal` can still occur if the read stalls or evidence changes.
 
 The outflow projection includes a BUY reservation and fees as soon as
 intent admission reserves them. To assess the other, acknowledged BUYs,
@@ -783,7 +810,7 @@ third request if both signed observations agree on cash, availability
 and frozen funds, and the latest signed response matches the full private
 row with a strictly newer envelope. The split must have remained unchanged
 since before the retry. Any outstanding fill verification blocks this
-shortcut. No update extends the original 300 ms retention deadline.
+shortcut. No update extends the original 300 ms dispute deadline.
 
 The same comparison applies to the Spot base asset. If any signed or private
 row shows a shortfall in the cash split, the lowest free cash or available
@@ -803,7 +830,7 @@ The classification describes the size of the discrepancy, not its cause.
 During this recheck, an acknowledged, unfilled SELL can stay only if the
 lowest free balance still covers all SELL debits and fees after subtracting
 the entire excess from each affected sample. A later balanced row cannot
-erase a shortfall. The original 300 ms deadline applies. A missing lot size
+erase a shortfall. The excess alone cannot extend the ordinary 300 ms wait. A missing lot size
 or an excess of one lot or more blocks this exception. This proof cannot
 confirm a concurrent read or authorize a new order.
 

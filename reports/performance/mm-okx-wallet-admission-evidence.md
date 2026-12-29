@@ -734,3 +734,39 @@ PostgreSQL cases. Both `quote-guards` and `quote-timing` passed offline
 on manifest `sha256:a0a929490a91…`. All 27 exported submission batches
 were contiguous. Receipt to OPEN took 363 ms for one BUY and 273 ms
 for one SELL. These two simulated fills do not measure Demo latency.
+
+## 2026-12-29 · Expiry during a second signed read on Demo revision 00623-czb
+
+At 12:51:05.261 UTC a private update disputed USDT and BTC while a signed
+read was in flight. The original signed snapshot was 295 ms old. The next
+published snapshot's read had started about 93 ms after the original.
+At 12:51:05.565 the controller requested withdrawal of nine BUYs and four
+SELLs with `dispute_timeout`. The 302 ms reported in `wallet_rest_ms`
+includes parts of two attempts. It cannot establish the latency of either
+GET. Twelve orders were subsequently recorded as cancelled and one as
+OrderFailure.
+
+The [controller replay](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py)
+uses these timings with synthetic cash, order acknowledgements and an
+unchanged order book. The follow-up GET starts 90 ms into the dispute in
+the test. Its actual start and the free balance floors on Demo were
+unavailable. At 302 ms the controller requested the following withdrawals.
+
+| Replay input | BUY / SELL on `a84f96958` | BUY / SELL after change |
+| --- | ---: | ---: |
+| Independently covered orders | 9 / 4 | 0 / 0 |
+| Insufficient free base | 9 / 4 | 0 / 4 |
+| USDT covers principal only | 9 / 4 | 9 / 0 |
+| Missing one SELL acknowledgement | 9 / 4 | 0 / 1 |
+| Account or owner changed | 9 / 4 | 9 / 4 |
+| Fill since original signed snapshot | 9 / 4 | 9 / 4 |
+
+The same 27 cases had ten failures on the baseline and none with the
+change. In a stalled follow-up the covered orders are withdrawn at 390 ms.
+The ordinary recheck deadline remains 300 ms. No case authorizes a new
+entry or releases its reservation during the dispute.
+
+On the next deployment, match `mm_spot_resting_read` counts to subsequent
+withdrawals, fill evidence and working depth. Compare equal observation
+windows with similar fill activity. The replay cannot establish how many
+of the 13 orders on Demo qualified or whether total coverage improved.

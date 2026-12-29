@@ -1252,6 +1252,36 @@ class WalletReadNeed:
         return cls(start, evidence.snapshot, tuple(evidence.faults.items()), deadline,
                    (connector.account_uid, connector.trading_environment), connector._last_confirmation_requested_ns)
 
+    @classmethod
+    def resting_deadline_ns(cls, connector, snapshot, faults, now):
+        """Bound KEEP for a stable Spot book during the first post-frame GET.
+
+        The overlapping GET must already have corroborated principal on the
+        same currency clocks. It cannot settle the dispute. A later retry or
+        a new frame cannot restart this wait or refresh the original age.
+        """
+        evidence = connector.wallet_evidence
+        book = snapshot.spot_book
+        if (not isinstance(evidence, WalletEvidence) or evidence.snapshot is not snapshot
+                or book is None or not book.terms or not _spot_only_wallet(connector)
+                or evidence.episode_reads != 2 or getattr(connector, '_mm_entry_fills', None)):
+            return None
+        need = cls.capture(connector)
+        if (need is None or need.started_ns > now or need.started_ns >= need.deadline_ns
+                or len(need.disputes) != len(faults)):
+            return None
+        deadline = need.started_ns + WALLET_RECHECK_WAIT_NS
+        for asset, fault in need.disputes:
+            if (faults.get(asset) is not fault or fault.signed_overlap or fault.retention_failure
+                    or fault.cash_hold is None or need.last_fill_ns >= fault.retention_read_ns
+                    or not fault.retention_read_ns < snapshot.read_started_ns <= fault.retention_started_ns
+                    or snapshot.venue_ms <= fault.private_conflict.signed_through):
+                return None
+            deadline = min(deadline, fault.retention_read_ns + MAX_RETENTION_READ_AGE_NS)
+        if now < deadline and connector.spot_wallet_book() == book:
+            return deadline
+        return None
+
     def retry_delay(self, connector):
         """Fit two serial p90 trips into the earliest original retention window."""
         evidence = connector.wallet_evidence
