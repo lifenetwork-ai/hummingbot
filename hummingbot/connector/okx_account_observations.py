@@ -615,6 +615,17 @@ def delayed_usdt_mark(connector, faults):
             and _cash_gap_match(snapshot, 'USDT', split[1]) is False)
 
 
+def pending_sell_mark(connector, faults, handoff):
+    """A private USDT valuation may overlap a fully scoped SELL while the signed read runs."""
+    if not handoff or not handoff.quote_credit or faults.keys() != {'USDT'}:
+        return False
+    fault = faults['USDT']
+    if not fault.usdt_mark_only or handoff.latest_ns > fault.received_ns:
+        return False
+    checks = _spot_fill_checks(connector)
+    return bool(checks) and checks <= handoff.checks
+
+
 def spot_retention_faults(connector, base, snapshot, *, handoff=None):
     """Return eligible disputes and the first reason exact holds cannot be proved."""
     faults = getattr(connector, 'balance_faults', None)

@@ -7,8 +7,11 @@ from collections import defaultdict
 from decimal import Decimal
 from test.integration.postgres.test_ownership import owned as _owned
 from test.integration.postgres.test_performance import report, seed_orders
+from test.integration.postgres.test_spot_outflow import canceled_without_fills
 from test.integration.postgres.test_submission_admission_fairness import _pause_intent_sql, native as _native
 from test.integration.postgres.test_tracking_snapshot_work import plan_visits
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import event, text
@@ -18,7 +21,8 @@ from hummingbot.core import bot_ownership, engine_diagnostics
 from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
-from hummingbot.core.order_submission_guard import session_order_scope
+from hummingbot.core.okx_fill_proof import order_evidence
+from hummingbot.core.order_submission_guard import acknowledged_sell_peer, session_order_scope
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
 from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import SubmissionAttempt
@@ -466,9 +470,7 @@ def test_signed_spot_mark_checks_actual_acknowledged_ladder_without_mutating_res
 
     async def exercise():
         for identity, side in [('first', TradeType.BUY), ('second', TradeType.BUY), ('sell', TradeType.SELL)]:
-            executor = dict(id=identity, controller_id='spot', level_id=identity, connector_name='okx',
-                            trading_pair='LIFE-USDT', side=side.name, type='position_executor',
-                            mm_session_id=native.session.id, mm_generation=native.session.generation)
+            executor = _spot_executor(native.session, identity, side)
             with session_order_scope(native.session.id, native.session.generation, level_id=identity, executor=executor):
                 await market._create_order(side, identity, 'LIFE-USDT', Decimal(5), OrderType.LIMIT_MAKER, Decimal(10))
         # The intent cache is pruned at the next authority read, after the recorder commits.
@@ -502,3 +504,123 @@ def test_signed_spot_mark_checks_actual_acknowledged_ladder_without_mutating_res
     native.loop.run_until_complete(exercise())
     with native.manager.get_new_session() as db:
         assert db.query(SubmissionAttempt).filter_by(state='acknowledged').count() == 3
+
+
+def _spot_executor(session, identity, side):
+    return dict(id=identity, controller_id='spot', level_id=identity, connector_name='okx',
+                trading_pair='LIFE-USDT', side=side.name, type='position_executor',
+                mm_session_id=session.id, mm_generation=session.generation)
+
+
+def test_sell_peer_uses_committed_ack_before_and_after_intent_pruning(native):
+    market, owner = native.market, native.owner
+    scope = owner.mm_wallet_scope = (native.session.id, native.session.generation)
+
+    async def exercise():
+        for identity in ('first', 'second'):
+            executor = _spot_executor(native.session, identity, TradeType.SELL)
+            with session_order_scope(*scope, level_id=identity, executor=executor):
+                await market._create_order(TradeType.SELL, identity, 'LIFE-USDT', Decimal(5), OrderType.LIMIT_MAKER, Decimal(10))
+            if identity == 'first':
+                peer, entry = market.in_flight_orders[identity], SimpleNamespace(**executor)
+            assert owner.sent_intents == {identity}
+            assert ('first' in owner.intent_scopes) == (identity == 'first')
+            assert acknowledged_sell_peer(market, peer, entry, scope)
+        owner.mm_wallet_scope = (scope[0], scope[1] + 1)
+        assert not acknowledged_sell_peer(market, peer, entry, scope)
+        assert native.transport.call.await_count == 2
+
+    native.loop.run_until_complete(exercise())
+
+
+@pytest.mark.parametrize('race', ['normal', 'pending_cancel', 'late_evidence', 'rollback', 'stop', 'no_native_proof', 'cancel_worker'])
+def test_buy_cancel_overlaps_reads_but_never_releases_before_durable_proof(native, race):
+    market, guard = native.market, native.owner.spot_outflow
+    tracker = market._order_tracker
+    workers, reads = [], []
+
+    async def exercise():
+        executor = None if race == 'no_native_proof' else _spot_executor(native.session, 'buy', TradeType.BUY)
+        with session_order_scope(native.session.id, native.session.generation, level_id='buy', executor=executor):
+            await market._create_order(TradeType.BUY, 'buy', 'LIFE-USDT', Decimal(2), OrderType.LIMIT_MAKER, Decimal(10))
+        order = market.in_flight_orders['buy']
+        assert order.current_state == OrderState.OPEN
+        assert order._managed_recovery_order is (executor is not None)
+        detail = canceled_without_fills(order)
+        before = guard.projection.reserved()
+        assert before > 0
+        if race == 'pending_cancel':
+            order.current_state = OrderState.PENDING_CANCEL
+        previous_state = order.current_state
+        update = market._order_update_from_data(order, detail['data'][0])
+        recorder = native.recorder
+        persist = recorder.record_order_acknowledgement
+        arrived = asyncio.Event()
+
+        def notify(*, terminal_guard):
+            assert terminal_guard is guard
+            workers.append(asyncio.create_task(guard.reconcile_terminal(can_join=lambda: True)))
+
+        def observed(action):
+            reads.append((action, order.current_state))
+            if len(reads) == 2:
+                arrived.set()
+
+        async def status(*args, **kwargs):
+            observed('status')
+            return detail
+
+        async def history(*args, **kwargs):
+            observed('fills')
+            return {'code': '0', 'data': []}
+
+        async def pause_write(*args, **kwargs):
+            if race == 'no_native_proof':
+                assert not workers
+            else:
+                assert workers, 'the outflow worker should already be running during the cancellation write'
+                await asyncio.wait_for(arrived.wait(), 2)
+                await asyncio.sleep(0)
+                assert sorted(reads) == [('fills', previous_state), ('status', previous_state)]
+                assert not workers[0].done() and guard.projection.reserved() == before
+                assert guard.status()['reason_code'] == 'spot_outflow_reconciling'
+                with native.manager.get_new_session() as db:
+                    assert db.get(Order, order.client_order_id).last_status == 'BuyOrderCreated'
+                if race == 'rollback':
+                    raise RuntimeError('injected precommit failure')
+                if race == 'cancel_worker':
+                    workers[0].cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await workers[0]
+                if race == 'stop':
+                    native.owner.allow_new_orders = False
+            result = await persist(*args, **kwargs)
+            if race == 'late_evidence':
+                order_evidence(order).unresolved_ids.add('unproved')
+            return result
+
+        guard._on_terminal_pending = notify
+        market._request_order_update = status
+        market._request_order_fills = history
+        with patch.object(recorder, 'record_order_acknowledgement', side_effect=pause_write):
+            if race == 'rollback':
+                with pytest.raises(RuntimeError, match='injected precommit failure'):
+                    await tracker._process_order_update(update)
+            else:
+                await tracker._process_order_update(update)
+        assert len(workers) == 1
+        if race == 'cancel_worker':
+            assert workers[0].cancelled()
+        else:
+            assert await asyncio.wait_for(workers[0], 3) is (race in ('normal', 'pending_cancel', 'no_native_proof'))
+        if race in ('normal', 'pending_cancel', 'no_native_proof'):
+            assert sorted(name for name, _ in reads) == ['fills', 'status', 'status']
+            assert reads[-1] == ('status', OrderState.CANCELED)
+            assert not guard.terminal_pending and not guard.projection.reserved()
+        else:
+            assert guard.projection.reserved() == before
+            assert order.client_order_id in guard.terminal_pending
+        if race == 'rollback':
+            assert order.current_state == OrderState.OPEN and len(reads) == 2
+
+    native.loop.run_until_complete(exercise())

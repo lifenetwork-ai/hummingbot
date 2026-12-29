@@ -734,6 +734,25 @@ class SpotOutflowGuard:
         if first and self._on_terminal_pending is not None:
             self._on_terminal_pending(terminal_guard=self)
 
+    def _recording_empty_cancel(self, connector, order):
+        key = order.client_order_id
+        registered, retained = self.orders.get(key, (None, None))
+        return (registered is connector and retained is order and self._creation_matches(order)
+                and not self.owner.lost and not self.owner.shutdown_requested and self.owner.connectors.get('okx') is connector
+                and getattr(order, '_managed_recovery_order', False) is True
+                and order.is_open and order.exchange_order_id and not order.is_pending_create
+                and not (order.order_fills or order.executed_amount_base or order.executed_amount_quote)
+                and getattr(order, '_managed_terminal_proved', False) is True
+                and order_evidence(order).matches_unfilled(order.exchange_order_id, OrderState.CANCELED)
+                and connector._order_tracker.order_event_lock(key).locked())
+
+    def prefetch_cancel(self, connector, order):
+        """Wake the normal bounded workers while this order's event lock fences the native write."""
+        if (self._on_terminal_pending is not None and self.owner.spot_outflow is self
+                and self.owner.allow_new_orders and not self.owner.automatic_recovery.active
+                and not self.reason_code and not self.terminal_failures and self._recording_empty_cancel(connector, order)):
+            self.mark_terminal_pending(order.client_order_id)
+
     def terminal_committed(self, connector, order):
         identity = order.client_order_id
         retained = self.orders.get(identity)
@@ -980,7 +999,24 @@ class SpotOutflowGuard:
         client_id = order.client_order_id
         if order.trade_type != TradeType.BUY or order.order_type != OrderType.LIMIT_MAKER or not order.exchange_order_id:
             raise ValueError("Terminal order identity/terms mismatch")
-        read = partial(shutdown_order_read, deadline=retry_deadline, limiter=limiter)
+        prefetch = (not apply_terminal and retry_deadline is None and not order.is_done
+                    and self._recording_empty_cancel(connector, order))
+        if prefetch:
+            timing['proof_cancel_prefetch'] = True
+
+        async def read(fetch, *args, **kwargs):
+            response = await shutdown_order_read(fetch, *args, deadline=retry_deadline, limiter=limiter, **kwargs)
+            if prefetch:
+                # Do not apply either speculative response to the live evidence
+                # before the tracker publishes its commit. The second status
+                # request still follows the complete history and native write.
+                from hummingbot.connector.markets_recorder import MarketsRecorder
+                async with connector._order_tracker.order_event_lock(client_id):
+                    recorder = MarketsRecorder._shared_instance
+                    if recorder is None or not self._committed_empty_cancel(recorder, connector, order):
+                        raise ValueError('Cancellation changed before terminal verification')
+            return response
+
         request_page = order_fill_request(connector, order)
         evidence = order_evidence(order)
         conflicts = evidence.conflicts
@@ -993,7 +1029,7 @@ class SpotOutflowGuard:
         self.terminal_stages[client_id] = 'order_read'
         # Validate the first page as it arrives, even if the concurrent status
         # fails. Only a verified terminal status permits reading further pages.
-        fetch = asyncio.create_task(scan()) if apply_terminal or order.is_done else None
+        fetch = asyncio.create_task(scan()) if apply_terminal or order.is_done or prefetch else None
         try:
             with _proof_stage(timing, 'proof_status_us'):
                 first = order_status_data(await read(connector._request_order_update, order))

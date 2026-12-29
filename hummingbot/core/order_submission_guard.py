@@ -19,6 +19,7 @@ from hummingbot.core.admission_snapshot import (  # noqa: F401
     current_dispatch_order,
 )
 from hummingbot.core.balance_verifier import BalanceVerifier
+from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.engine_diagnostics import trace_runtime
 from hummingbot.core.spot_wallet_policy import BuyObligations
@@ -365,6 +366,20 @@ def spot_wallet_ack_key(owner, order, *, settled_scope=None):
         return None
     return (owner.owner_uuid, owner.generation, scope, id(order), order.client_order_id, order.exchange_order_id, order.trading_pair, order.trade_type,
             order.order_type, order.amount, order.price, order.creation_timestamp)
+
+
+def acknowledged_sell_peer(connector, order, entry, scope):
+    """Keep only a resting SELL whose original ACK still belongs to this owner and level."""
+    owner = _spot_retention_owner(connector, *scope)
+    ack = getattr(order, '_spot_wallet_ack', None)
+    return (owner is not None and getattr(owner, 'mm_wallet_scope', None) == scope
+            and order.current_state == OrderState.OPEN and order.trade_type == TradeType.SELL
+            and not order.order_fills and not order.executed_amount_base and not order.executed_amount_quote
+            and not (getattr(order, '_terminal_proof_active', False) or getattr(order, '_terminal_proof_pending', False)
+                     or getattr(order, '_restored_fill_receipts_pending', False))
+            and matches_quote_scope(order, entry, scope) and managed_terminal_order(order)
+            and ack is not None and ack == spot_wallet_ack_key(owner, order, settled_scope=scope) and ack[2] == scope
+            and not managed_order_needs_wallet_poll(connector, order, for_mark=True))
 
 
 def managed_order_needs_wallet_poll(connector, order, *, for_mark=False):

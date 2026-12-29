@@ -1391,7 +1391,7 @@ async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free=
             if case == 'unrelated_fence':
                 retain_entry_fill(wallet, pair, other, evidence)
 
-    if case == 'before_read':
+    if case in ('before_read', 'private_mark'):
         record_fills()
 
     async def request(**kwargs):
@@ -1402,8 +1402,12 @@ async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free=
         now += 5_000_000
         return dict(code='0', data=[dict(uTime=str(native + 100), details=[base, signed])])
 
-    wallet._api_get = request
-    await wallet._update_balances()
+    if case == 'private_mark':
+        mark = dict(state.rows[1], eq='10001')
+        await private_account_update(wallet, dict(uTime=str(native + 50), details=[mark]))
+    else:
+        wallet._api_get = request
+        await wallet._update_balances()
     if case == 'changed_fence':
         retain_entry_fill(wallet, pair, side, EntryFillEvidence(1002, now, 2))
     elif case == 'missing_reservation':
@@ -1427,6 +1431,88 @@ async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free=
     connector._pending_fill_checks = wallet._pending_fill_checks
     connector._mm_entry_fills = wallet._mm_entry_fills
     return state, guard, peers, now, base, signed
+
+
+UNVERIFIED_SELL_PEERS = ('missing_ack', 'quarantined', 'wrong_ack', 'another_level', 'foreign_scope', 'missing_proof',
+                         '_terminal_proof_active', '_terminal_proof_pending', '_restored_fill_receipts_pending')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'tracked', 'settled', 'two_fills', 'in_read', 'private_mark', 'mixed', 'short_fees', 'missing_hold',
+    'wrong_generation', 'lost_owner', 'stopping', 'changed_fence', 'unproved', 'unproven_partial',
+    'both_sides', 'wrong_side', 'later_fill', 'expired', 'expired_settled', 'changed_cash', 'stop', 'deadline',
+    *UNVERIFIED_SELL_PEERS,
+])
+async def test_sell_fill_keeps_only_acknowledged_peers_with_independent_base_cover(monkeypatch, case, caplog):
+    from hummingbot.core.order_submission_guard import spot_wallet_ack_key
+
+    # One committed SELL and nine resting SELLs. A USDT mark is disputed
+    # while the account still owes confirmation of the execution.
+    state, guard, _, now, _, _ = await wallet_mark_with_fills(
+        monkeypatch, TradeType.SELL, case, buys=5 if case in ('mixed', 'both_sides') else 0)
+    c, owner, connector = state.controller, guard.owner, state.connector
+    owner.owner_uuid, owner.generation, owner.mm_wallet_scope = 'owner', 7, ('session', 3)
+    owner.automatic_recovery.quarantined = set()
+    for level in state.levels:
+        order, cfg = level.order, level.executor.config
+        order._managed_recovery_order = True
+        order._local_quote_scope = (owner.mm_wallet_scope, c.config.id, cfg.id, cfg.level_id)
+        order._spot_wallet_ack = spot_wallet_ack_key(owner, order, settled_scope=owner.mm_wallet_scope)
+    peer = state.levels[-1].order
+    if case == 'short_fees':
+        peer._cash_sell_reserved_base = Decimal('999.11')
+    elif case == 'missing_hold':
+        del peer._cash_sell_reserved_base
+    elif case == 'quarantined':
+        owner.automatic_recovery.quarantined.add(peer.client_order_id)
+    elif case == 'wrong_ack':
+        peer._spot_wallet_ack = state.levels[-2].order._spot_wallet_ack
+    elif case == 'another_level':
+        peer._local_quote_scope = state.levels[-2].order._local_quote_scope
+    elif case == 'foreign_scope':
+        owner.intent_scopes[peer.client_order_id] = ('session', 4)
+    elif case == 'missing_proof':
+        peer._managed_recovery_order = False
+    elif case.startswith('_'):
+        setattr(peer, case, True)
+    elif case == 'wrong_generation':
+        owner.mm_wallet_scope = ('session', 4)
+    elif case == 'missing_ack':
+        peer._spot_wallet_ack = None
+    elif case == 'lost_owner':
+        owner.lost = True
+    elif case == 'stopping':
+        owner.allow_new_orders = False
+    elif case == 'in_read':
+        connector._reading_fill_checks = frozenset(connector._pending_fill_checks)
+        connector._pending_fill_checks = set()
+        connector._fill_confirmation_pending = False
+
+    c.executors_info = [level.executor.executor_info for level in state.levels]
+    before = (dict(connector.in_flight_orders), set(state.wallet._pending_fill_checks), guard.projection.status())
+    plan = c.spot_quote_retention()
+    keep = set()
+    unverified_peer = case in UNVERIFIED_SELL_PEERS
+    if unverified_peer or case in ('tracked', 'settled', 'two_fills', 'in_read', 'private_mark', 'mixed', 'stop', 'deadline'):
+        keep = {level.executor.config.id for level in state.levels
+                if not level.order.order_fills and not (unverified_peer and level.order is peer)}
+    assert (plan.keep if plan else set()) == keep, c.processed_data
+    if keep:
+        assert now < plan.deadline_ns <= state.wallet.balance_faults['USDT'].retention_deadline_ns
+        stops = await state.run()
+        assert not keep.intersection(action.executor_id for action in stops)
+        if case == 'tracked':
+            record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
+            assert record.wallet_retained_sell_peers == 9
+        assert not c.create_actions_proposal()
+        assert not okx_account_observations.balance_trusted(state.wallet, 'USDT')
+        if case == 'deadline':
+            use_wallet_clock(monkeypatch, lambda: plan.deadline_ns)
+            assert not c.spot_quote_retention()
+        if case == 'stop':
+            assert keep <= {a.executor_id for a in c.stop_quote_actions(reason='session_not_admitted')}
+    assert before == (dict(connector.in_flight_orders), set(state.wallet._pending_fill_checks), guard.projection.status())
 
 
 @pytest.mark.asyncio

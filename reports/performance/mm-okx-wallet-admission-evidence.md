@@ -474,3 +474,41 @@ and `dispute_timeout` withdrawals within the same owner and revision.
 Track signed expiry and repeated changes in available cash separately.
 The four-read episode ending at 03:16:14.322 included cash changes and
 cannot be classified as an unchanged echo.
+
+## 2026-12-29 · SELL withdrawals and BUY cancellation proofs on Demo revision 00617-lgr
+
+One owner reported 100 Spot BUY opens and 120 SELL opens between
+03:29:17 and 03:41:59 UTC. Proposal to request headers took 382 ms at p95
+for BUY and 206 ms for SELL. All 12 BUYs taking at least 250 ms waited for
+wallet verification. Nine also waited 26–203 ms for the outflow gate.
+The timings overlap and cannot be added to predict an improvement.
+
+At 03:41:49.860, 03:42:27.007 and 03:42:35.547 UTC the controller requested
+withdrawal of all ten SELL levels with `fill_pending`. In the local replay
+one fully recorded SELL formerly caused nine resting peers to be withdrawn.
+The peers now remain only with individual committed acknowledgements in
+the same scope, a verified fill handoff and enough independent base to
+cover the entire ladder including fees. The 300 ms deadline still applies.
+A private USDT valuation change cannot fund a new order. The logs do not
+contain the raw balances needed to prove eligibility for all three incidents.
+
+For the BUY comparison, alternate the existing worker with early wakeup
+disabled and enabled on local PostgreSQL 14. Inject 120 ms before recording
+a zero-fill cancellation and 90 ms for each venue read. Measure from
+dispatching the cancellation update until the terminal worker releases
+the hold. Both variants require two order status reads and one fill history
+read. Only the first status and history reads can overlap the native write.
+
+| Local load | Pairs | Serial median (ms) | Early median (ms) | Early range (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Other test suites running | 5 | 340.1 | 241.3 | 233.5–392.3 |
+| Isolated | 10 | 336.6 | 245.0 | 230.0–253.5 |
+
+One loaded trial regressed. These synthetic delays measure the overlap
+available during cancellation and do not predict end-to-end trading latency.
+The offline rolling refresh scenario observed both sides in all 128 samples.
+It tested stale withdrawal and Stop separately and injected no fills.
+
+After deployment compare `proof_cancel_prefetch`, total outflow proof time,
+admission and final outflow waits, and `wallet_retained_sell_peers` against
+withdrawals per fill. Match profile and load, and count retries separately.

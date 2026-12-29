@@ -31,6 +31,7 @@ from hummingbot.core.okx_fill_proof import settled_spot_fill, spot_fill_handoff_
 from hummingbot.core.order_submission_guard import (
     SPOT_ACK_STAGES,
     MarketReadinessBlocked,
+    acknowledged_sell_peer,
     admission_balance,
     admission_observations,
     admission_snapshot,
@@ -81,6 +82,7 @@ class _SpotRetention:
     executors: tuple[ExecutorInfo, ...]
     stages: dict[str, str]
     policy_reasons: dict[str, str]
+    retained_sell_peers: int = 0
 
 
 class _ExecutorUpdateEvent(asyncio.Event):
@@ -1259,6 +1261,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             evidence = getattr(markets.get('okx'), 'wallet_evidence', None) if isinstance(markets, dict) else None
             if isinstance(evidence, okx_account_observations.WalletEvidence):
                 wallet_timing = evidence.wait_fields(time.monotonic_ns())
+            if retention is not None and retention.retained_sell_peers:
+                wallet_timing = dict(wallet_timing or {}, wallet_retained_sell_peers=retention.retained_sell_peers)
             stopped = {action.executor_id for action in actions}
             handoffs = self._wallet_fill_handoffs(executors, stopped | waiting)
             if stages:
@@ -1644,6 +1648,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 reserved_sell += amount if debit is None else debit
 
             reserved_buys = []
+            sell_entries = {}
             local_buys = {}
             retired_buys = {}
             try:
@@ -1785,6 +1790,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 stage = stages.get(entry.id)
                 if entry.side == TradeType.SELL:
                     reserve_sell(order, order.amount, local=stage == 'before_send')
+                    sell_entries[entry.id] = (order, entry)
                 elif order.current_state == OrderState.OPEN or stage in ('before_send', 'recording_send') or stage in SPOT_ACK_STAGES:
                     # The intent can already hold funds before transport starts.
                     reserved_buys.append(order)
@@ -1821,8 +1827,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 stage = stages.get(identity)
                 # Marker writes and unscoped requests still need exact holds.
                 pending = stage == 'recording_send' or stage in SPOT_ACK_STAGES
+                sell_ack = (proof.sell_handoff_covered and identity in sell_entries and identity not in withdrawals
+                            and acknowledged_sell_peer(connector, *sell_entries[identity], (cfg.mm_session_id, cfg.mm_generation)))
                 reason = proof.withdrawal_reason(
-                    same_side_fill=side in filled_sides,
+                    same_side_fill=side in filled_sides, sell_ack=sell_ack,
                     buy=side == TradeType.BUY, before_send=stage == 'before_send', pending=pending,
                     scoped_transport=identity in scoped_transports and not filled_sides, comparison=comparison, versions=versions)
                 if reason:
@@ -1840,7 +1848,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             deadline = min(proof.deadline_ns, handoff_deadline) if handoff_deadline else proof.deadline_ns
             if refresh_deadline:
                 deadline = min(deadline, refresh_deadline)
-            return _SpotRetention(deadline, frozenset(keep), withdrawals, executors, stages, policy_reasons)
+            retained_sells = len(keep.intersection(sell_entries)) if proof.sell_handoff_covered else 0
+            return _SpotRetention(deadline, frozenset(keep), withdrawals, executors, stages, policy_reasons, retained_sells)
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
             self.processed_data['wallet_fault_cause'] = error.wallet_fault_cause

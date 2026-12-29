@@ -68,6 +68,7 @@ class ServiceFormatter(logging.Formatter):
                      "wallet_refresh_deferrals_total", "wallet_read_p90_ms", "wallet_prefetch_after_ms", "wallet_cash_capped",
                      "wallet_episode_ms", "wallet_episode_reads", "wallet_reader_wait_ms", "wallet_rest_ms", "wallet_followup_wait_ms",
                      "wallet_wait_ms", "wallet_read_age_ms", "wallet_last_frame_age_ms", "wallet_retry_matches_total", "wallet_handoff_levels",
+                     "wallet_retained_sell_peers", "proof_cancel_prefetch",
                      "proof_status_us", "proof_fills_us", "proof_recheck_us", "proof_record_us", "proof_release_us", "proof_total_us",
                      "retention_denial", "retention_detail", "retention_executor", "wallet_fault_cause",
                      "withdrawal_trigger", "withdrawal_decisions", "wallet_evidence_version", "wallet_frame_version",

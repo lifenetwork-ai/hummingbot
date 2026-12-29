@@ -17,6 +17,7 @@ from hummingbot.connector.okx_account_observations import (
     currency_after_snapshot,
     delayed_usdt_mark,
     live_account_identity,
+    pending_sell_mark,
     request_wallet_recheck,
     shared_account_identity,
     signed_after_frame,
@@ -459,7 +460,8 @@ class BalanceVerifier:
             free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
                        _amount(quote.available_equity), hold.free_floor)
         overlap = faults['USDT'].signed_overlap if 'USDT' in faults else None
-        pending_fill = overlap is not None and bool(overlap.fill_checks)
+        pending_fill = (overlap is not None and bool(overlap.fill_checks)
+                        or failure is None and pending_sell_mark(connector, faults, handoff))
         if pending_fill:
             # A disputed USDT mark plus an in-progress fill requires a
             # signed base row and independent cover without the new proceeds.
@@ -518,7 +520,8 @@ class BalanceVerifier:
                                   transport_buy_cover=can_wait and funded,
                                   transport_sell_cover=transport_sell_cover,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded,
-                                  buy_handoff_covered=pending_fill and handoff.base_credit > 0 and funded)
+                                  buy_handoff_covered=pending_fill and handoff.base_credit > 0 and funded,
+                                  sell_handoff_covered=pending_fill and handoff.quote_credit > 0 and sells_funded)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
         # The engine may further limit an asset. It may also expose margin

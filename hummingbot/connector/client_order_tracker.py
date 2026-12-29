@@ -781,6 +781,9 @@ class ClientOrderTracker:
                         return _StagedOrderAcknowledgement(
                             tag, event, staged.to_json(), lambda: order.update_with_order_update(update), publish)
 
+                    if (cancel_ack and terminal_proof is not None and order.trade_type == TradeType.BUY
+                            and self._connector.name == 'okx' and getattr(owner, 'spot_outflow', None) is not None):
+                        owner.spot_outflow.prefetch_cancel(self._connector, order)
                     await recorder.record_order_acknowledgement(self._connector, owner, prepare, cancellation=cancel_ack)
                 elif retry_open:
                     await recorder.retry_order_acknowledgement(self._connector, owner, apply)
