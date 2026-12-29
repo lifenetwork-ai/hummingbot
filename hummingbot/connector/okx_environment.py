@@ -25,6 +25,12 @@ class OKXEnvironment:
             raise ValueError("Legacy demo domain conflicts with OKX_TRADING_ENV")
         return cls(mode, chosen_site)
 
+    def credential_account_id(self, uid: str) -> str:
+        """Map a native OKX subaccount UID to the site-bound identity used by managed credentials."""
+        if not isinstance(uid, str) or not 1 <= len(uid) <= 128 or not uid.isascii() or not uid.replace("-", "").isalnum():
+            raise ValueError("Invalid OKX UID")
+        return self.site + ":" + uid
+
     @property
     def rest_url(self):
         return "https://" + {"www": "www", "app": "us", "my": "eea"}[self.site] + ".okx.com"

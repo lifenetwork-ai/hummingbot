@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from sqlalchemy import func, select, update
 
+from hummingbot.client.config.credential_config import credential_source_mode
 from hummingbot.connector.okx_environment import OKXEnvironment
 from hummingbot.core.spot_outflow_guard import checkpoint_outflow_status
 from hummingbot.model.admin_access import AdminAccessStore
@@ -60,9 +61,18 @@ def _review(db, row, catalogue, actor):
 
     binding = view['binding']
     credentials = bindings(db, row['bot_id'])
-    if (binding['environment'] != OKXEnvironment.load().mode
-            or any(item['account_id'] != binding['account_id'] for item in credentials
-                   if item['environment'] == binding['environment'] and item['connector'] in ('okx', 'okx_perpetual'))):
+    deployment = OKXEnvironment.load()
+    accounts = {item['account_id'] for item in credentials
+                if item['environment'] == deployment.mode and item['connector'] in ('okx', 'okx_perpetual')}
+    # The outflow checkpoint keeps the native UID. Compare in the same namespace
+    # as credential preflight without changing the checkpoint or stripping sites.
+    try:
+        expected_account = deployment.credential_account_id(binding['account_id'])
+    except ValueError:
+        raise ControlConflict('Account binding changed', code='environment_mismatch') from None
+    if (binding['environment'] != deployment.mode
+            or (credential_source_mode() == 'postgres_kms' and not accounts)
+            or any(account != expected_account for account in accounts)):
         raise ControlConflict('Account binding changed', code='environment_mismatch')
     # Separate EXISTS predicates preserve the partial open-order and pending indexes.
     pending = (select(Order.id).where(Order.creation_pending.is_(True)).exists()

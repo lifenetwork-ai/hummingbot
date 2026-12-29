@@ -33,6 +33,60 @@ def confirm(store, catalogue, review, *, key='limit', actor=ADMIN, **changes):
     return store.confirm_outflow_limit(key, {**review, 'confirm': True, **changes}, catalogue, actor, 'request')
 
 
+def active_credential(owned, connector, account_id, environment='demo'):
+    with owned.engine.begin() as db:
+        db.execute(text("""INSERT INTO exchange_credentials
+            (bot_id,exchange,connector,environment,version,account_id,state,envelope,changed_by,changed_at)
+            VALUES ('hummingbot','okx',:connector,:env,1,:account,'active','{}','operator',clock_timestamp())"""),
+                   dict(connector=connector, env=environment, account=account_id))
+
+
+@pytest.mark.parametrize('site', ['www', 'app', 'my'])
+def test_managed_outflow_review_matches_account_on_deployed_site_and_rechecks_both_connectors(owned, monkeypatch, site):
+    store, _, catalogue = stopped(owned, monkeypatch)
+    monkeypatch.setenv('EXCHANGE_CREDENTIALS_SOURCE', 'postgres_kms')
+    monkeypatch.setenv('OKX_SITE', site)
+    for connector in ('okx', 'okx_perpetual'):
+        active_credential(owned, connector, site + ':account-A')
+    review = store.review_outflow_limit(catalogue, ADMIN)
+    assert review['previous_limit_quote'] == '500' and review['limit_quote'] == '1000'
+    with owned.engine.begin() as db:
+        db.execute(text("UPDATE exchange_credentials SET account_id=:other WHERE connector='okx_perpetual'"),
+                   dict(other=site + ':account-B'))
+    with pytest.raises(ControlConflict) as error:
+        confirm(store, catalogue, review)
+    assert error.value.code == 'environment_mismatch'
+    assert owned.store.read()['control_version'] == 1
+
+
+@pytest.mark.parametrize('account,environment', [
+    ('app:account-A', 'demo'), ('www:account-B', 'demo'), ('account-A', 'demo'),
+    ('www:www:account-A', 'demo'), ('www:account-A', 'live'), (None, 'demo'),
+])
+def test_managed_outflow_requires_matching_scoped_credential(owned, monkeypatch, account, environment):
+    store, _, catalogue = stopped(owned, monkeypatch)
+    monkeypatch.setenv('EXCHANGE_CREDENTIALS_SOURCE', 'postgres_kms')
+    if account:
+        active_credential(owned, 'okx', account, environment)
+    with pytest.raises(ControlConflict) as error:
+        store.review_outflow_limit(catalogue, ADMIN)
+    assert error.value.code == 'environment_mismatch'
+    assert owned.store.read()['control_version'] == 1
+
+
+def test_managed_outflow_review_expires_on_same_account_credential_rotation(owned, monkeypatch):
+    store, _, catalogue = stopped(owned, monkeypatch)
+    monkeypatch.setenv('EXCHANGE_CREDENTIALS_SOURCE', 'postgres_kms')
+    active_credential(owned, 'okx', 'www:account-A')
+    review = store.review_outflow_limit(catalogue, ADMIN)
+    with owned.engine.begin() as db:
+        db.execute(text("UPDATE exchange_credentials SET version=version+1 WHERE connector='okx'"))
+    with pytest.raises(ControlConflict) as error:
+        confirm(store, catalogue, review)
+    assert error.value.code == 'outflow_review_changed'
+    assert owned.store.read()['control_version'] == 1
+
+
 @pytest.mark.parametrize('limit', ['1000', '5'])
 def test_reviewed_change_keeps_history_binding_and_stopped_session_across_start(owned, monkeypatch, limit):
     store, session, catalogue = stopped(owned, monkeypatch, limit)
@@ -145,6 +199,9 @@ def test_http_confirmation_replays_without_loading_unavailable_yaml(owned, monke
     from hummingbot.client.config.admin_config import AdminSettings
 
     _, _, catalogue = stopped(owned, monkeypatch)
+    monkeypatch.setenv('EXCHANGE_CREDENTIALS_SOURCE', 'postgres_kms')
+    for connector in ('okx', 'okx_perpetual'):
+        active_credential(owned, connector, 'www:account-A')
 
     async def workflow():
         settings = AdminSettings(True, 'operator', 'test-password', basic_auth_enabled=True)
@@ -180,9 +237,7 @@ def test_live_limit_rechecks_account_and_rolls_back_on_audit_failure(owned, monk
     with owned.engine.begin() as db:
         db.execute(text("""UPDATE bot_state SET recovery_state=jsonb_set(
             recovery_state,'{spot_outflow,binding,environment}','"live"')"""))
-        db.execute(text("""INSERT INTO exchange_credentials
-            (bot_id,exchange,connector,environment,version,account_id,state,envelope,changed_by,changed_at)
-            VALUES ('hummingbot','okx','okx','live',1,'account-A','active','{}','operator',clock_timestamp())"""))
+    active_credential(owned, 'okx', 'www:account-A', 'live')
     review = store.review_outflow_limit(catalogue, ADMIN)
     assert review['environment'] == 'live'
 

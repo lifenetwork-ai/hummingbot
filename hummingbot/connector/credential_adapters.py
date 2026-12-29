@@ -109,9 +109,10 @@ class OKXCredentialAdapter:
         if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
             raise CredentialAdapterError("exchange_identity_unavailable", status=503)
         account = data[0]
-        uid = account.get("uid")
-        if not isinstance(uid, str) or not 1 <= len(uid) <= 128 or not uid.isascii() or not uid.replace("-", "").isalnum():
-            raise CredentialAdapterError("exchange_identity_unavailable", status=503)
+        try:
+            account_id = self.deployment.credential_account_id(account.get("uid"))
+        except ValueError:
+            raise CredentialAdapterError("exchange_identity_unavailable", status=503) from None
         permissions = set(str(account.get("perm", "")).split(","))
         if not {"read_only", "trade"} <= permissions or "withdraw" in permissions:
             raise CredentialAdapterError("exchange_permissions_required")
@@ -119,7 +120,7 @@ class OKXCredentialAdapter:
             raise CredentialAdapterError("unsupported_cleanup_mode")
         # Site belongs to deployment, and request UID distinguishes subaccounts.
         # Keep this binding after removal so site/account changes cannot adopt a ledger.
-        return self.deployment.site + ":" + uid
+        return account_id
 
     async def cleanup_positions(self, connector):
         try:
