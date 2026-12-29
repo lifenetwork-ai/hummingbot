@@ -655,7 +655,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Review a deployed Spot limit change while stopped */
+        /** Review a Spot BUY limit change while stopped */
         get: operations["reviewSpotOutflowLimit"];
         put?: never;
         post?: never;
@@ -5360,6 +5360,11 @@ export interface components {
         };
         /** SpotOutflowConfig */
         SpotOutflowConfigOutput: {
+            /**
+             * Buy Limit Enabled
+             * @description Initial rolling USDT BUY limit and pacing. Omitted on legacy enabled policies. Existing accounts keep the saved switch.
+             */
+            buy_limit_enabled?: boolean;
             /** Fee Allowance Rate */
             fee_allowance_rate: string;
             /** Max Net Outflow Quote */
@@ -5370,8 +5375,14 @@ export interface components {
         /** SpotOutflowConfirmation */
         SpotOutflowConfirmation: {
             /**
+             * Buy Limit
+             * @description Switch only the rolling USDT Spot BUY limit and pacing. Omit to review a deployed amount change.
+             * @enum {string}
+             */
+            buy_limit?: "enable" | "disable";
+            /**
              * Confirm
-             * @description Must be true to adopt the reviewed deployed limit.
+             * @description Must be true to apply the reviewed Spot BUY limit change.
              */
             confirm: boolean;
             /**
@@ -5407,6 +5418,12 @@ export interface components {
         };
         /** SpotOutflowReceipt */
         SpotOutflowReceiptOutput: {
+            /**
+             * Buy Limit
+             * @description Switch only the rolling USDT Spot BUY limit and pacing. Omit to review a deployed amount change.
+             * @enum {string}
+             */
+            buy_limit?: "enable" | "disable";
             /** Effective Version */
             effective_version: number;
             /**
@@ -5434,6 +5451,12 @@ export interface components {
         /** SpotOutflowReview */
         SpotOutflowReviewOutput: {
             /**
+             * Buy Limit
+             * @description Switch only the rolling USDT Spot BUY limit and pacing. Omit to review a deployed amount change.
+             * @enum {string}
+             */
+            buy_limit?: "enable" | "disable";
+            /**
              * Environment
              * @enum {string}
              */
@@ -5458,6 +5481,12 @@ export interface components {
             binding: components["schemas"]["SpotOutflowBindingOutput"] | null;
             /** Buy Allowed */
             buy_allowed: boolean;
+            /**
+             * Buy Limit Enabled
+             * @description Whether the rolling USDT Spot BUY ceiling and its pacing are enforced.
+             * @default true
+             */
+            buy_limit_enabled: boolean;
             /** Coverage Start Ms */
             coverage_start_ms: number | null;
             /** Fill Count */
@@ -11964,7 +11993,9 @@ export interface operations {
     };
     reviewSpotOutflowLimit: {
         parameters: {
-            query?: never;
+            query?: {
+                buy_limit?: "enable" | "disable";
+            };
             header?: never;
             path?: never;
             cookie?: never;

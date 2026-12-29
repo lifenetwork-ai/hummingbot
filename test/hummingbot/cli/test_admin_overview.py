@@ -207,6 +207,14 @@ def test_negative_spot_outflow_never_offsets_current_open_order_reservations():
     assert rule.current == 30
 
 
+def test_disabled_spot_buy_limit_never_reports_a_breach_even_above_the_saved_amount():
+    source = row()
+    source['status']['spot_outflow'] = dict(ready=True, stale=False, observed_at=1001, buy_limit_enabled=False,
+                                            policy=dict(max_net_outflow_quote='50'), recorded_net_outflow_quote='75', reserved_quote='5')
+    rule = next(item for item in build_overview(source).risk_rules.value if item.rule_id == 'spot_outflow')
+    assert rule.status == 'disabled' and rule.current == 80
+
+
 def test_missing_inventory_policy_marks_otherwise_known_risks_incomplete():
     source = row()
     source['status']['mm_overview']['inventory_limits']['value'] = None

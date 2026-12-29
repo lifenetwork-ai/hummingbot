@@ -362,6 +362,13 @@ USDT amount. The explicit fee allowance is a finite fraction from 0 to 1.
 The catalogue must retain a spot USDT market template even when perpetual-only
 trading is selected. No environment variable or extra service is required.
 
+The Cloud Run Demo preset sets `spot_outflow.buy_limit_enabled: false` for
+the first account binding. This keeps the policy, ledger and reservations
+available with the rolling BUY limit and pacing off. Catalogues that specify
+an outflow policy without the switch retain their original enabled behavior.
+Listing bootstrap requires the limit to be enabled. For an existing binding,
+[change the saved switch through the admin API](#turn-the-rolling-spot-buy-limit-off-or-on).
+
 ### Outflow calculation
 
 Use committed `trade_fills` for OKX spot and the bound pair in the UTC half-open
@@ -478,11 +485,45 @@ This delivery assumes one bot/account history per DB. It does not add multi-acco
 attribution or an automatic policy/HALT reset. Reviewed maintenance must establish
 history/exposure provenance before changing that binding.
 
+### Turn the rolling Spot BUY limit off or on
+
+An admin can switch off the rolling USDT spending ceiling and its pacing
+while the bot is stopped. This applies to the bound account and pair across
+sessions, restarts and profile changes. It leaves SELL and Perpetual rules
+unchanged. It does not set a limit on the quantity of BTC, LIFE or any
+other base asset sold.
+
+1. Stop the session, wait for acknowledgement and settle all orders, fills
+   and recovery work. Keep the bound `spot_outflow` policy in YAML. The
+   deployed policy must match the saved policy. Listing bootstrap requires
+   an active BUY limit.
+2. Request `GET /api/v1/admin/risk/spot-outflow?buy_limit=disable`. Check the
+   environment, pair, window, version and catalogue hash. Verify that the
+   response includes `"buy_limit": "disable"` and the two limit amounts match.
+   If the switch field is absent, stop here.
+3. As the same admin, send the complete review with `"confirm": true` added
+   to `POST /api/v1/admin/risk/spot-outflow/confirm` using a new
+   `Idempotency-Key`. Retry a lost response with the identical key and body.
+   Confirmation leaves the bot stopped. Wait for the owner to acknowledge
+   `effective_version` and verify `spot_outflow.buy_limit_enabled` in
+   `GET /api/v1/admin/status` before starting.
+4. To restore the limit, repeat the procedure with `?buy_limit=enable` and a
+   new key. Both windows include fills recorded while the limit was off.
+   If spend has reached the limit, new BUYs may have to wait.
+
+The switch defaults to enabled for existing checkpoints. The audit actions
+are `spot_outflow_buy_limit_disabled` and `spot_outflow_buy_limit_enabled`.
+While off, the bot continues to track cash flow and reservations. Available
+balance, account identity, fees, terminal order proof and drawdown checks
+still apply. Scoped recovery continues to use the saved amount to bound
+exposure from unresolved orders.
+
 ### Review a deployed Spot limit change
 
 An admin can adopt a new `max_net_outflow_quote` for the same account,
-environment, pair, window and fee allowance in Demo or Live. The API cannot
-edit YAML, disable the guard, change the account or clear a HALT.
+environment, pair, window and fee allowance in Demo or Live. This operation
+preserves the BUY switch. The API cannot edit YAML, change the account or
+clear a HALT.
 
 1. Stop the session and wait for the owner to acknowledge the control version.
    Resolve any pending order, fill, credential operation or recovery first.
@@ -533,8 +574,9 @@ Authenticated `GET /api/v1/admin/profiles` includes the optional policy.
 remaining quote amounts, original non-USDT fees, UTC window bounds, coverage,
 readiness, pending terminal proofs and the last BUY denial. Money uses decimal
 strings; observation time uses UTC `Z`; window fields are UTC epoch milliseconds.
-`buy_allowed` describes this spending gate's coverage and positive capacity;
-the proposed amount and every ordinary trading gate must still pass. Owner loss
+`buy_allowed` describes readiness of this gate and, when enabled, positive
+capacity. With `buy_limit_enabled=false`, `remaining_quote`, pacing and next
+BUY estimates are null. Every ordinary trading gate must still pass. Owner loss
 marks the snapshot stale and hides current capacity. A cold stopped process shows
 the binding with unknown current amounts until reconstruction.
 

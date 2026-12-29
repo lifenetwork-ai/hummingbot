@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { CapitalRiskCard } from './CapitalRiskCard'
+import { CapitalRiskCard, RiskLimitsList } from './CapitalRiskCard'
 import type { CapitalRiskView, MandateLimitRow } from './supplement'
 
 vi.mock('@tanstack/react-router', () => ({
@@ -92,6 +92,15 @@ const sampleLimits: MandateLimitRow[] = [
 ]
 
 describe('CapitalRiskCard visual bento', () => {
+  it('labels a disabled Spot ceiling without scoring its saved amount as a breach', () => {
+    render(<RiskLimitsList limits={[
+      { ruleId: 'spot_outflow', market: 'spot', current: '150', limit: '100', status: 'disabled', unit: 'USDT' },
+    ]} />)
+    expect(screen.getByText('Spot Outflow')).toBeInTheDocument()
+    expect(screen.getByText('Disabled')).toBeInTheDocument()
+    expect(screen.queryByText(/%|Violated/)).not.toBeInTheDocument()
+  })
+
   it('renders asset allocation bar, bipolar inventory skew, liquidation buffer, and progressive 6-level risk matrix with market-scoped labels', () => {
     const openRisk = vi.fn()
     const openBalances = vi.fn()

@@ -2886,7 +2886,7 @@ class BotOwnership:
         final_state = final_row["recovery_state"] or {}
         if final_state.get("halt") or final_state.get("pending_mutations"):
             raise SubmissionBlocked("Reconciliation has unresolved durable effects.")
-        from hummingbot.core.spot_outflow import SpotOutflowPolicy
+        from hummingbot.core.spot_outflow import SpotOutflowPolicy, checkpoint_buy_limit_enabled
         policy = getattr(getattr(core.strategy, "config", None), "mm_spot_outflow_policy", None)
         if isinstance(policy, SpotOutflowPolicy):
             from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
@@ -2909,6 +2909,8 @@ class BotOwnership:
                 policies = getattr(core.strategy.config, "mm_bootstrap_policies", None)
                 if policies:
                     from hummingbot.core.listing_bootstrap import ListingBootstrapGuard
+                    if not checkpoint_buy_limit_enabled(final_state.get("spot_outflow") or {}):
+                        raise SubmissionBlocked("Listing bootstrap requires a Spot BUY limit")
                     self.listing_bootstrap = ListingBootstrapGuard(
                         self, {key: value.model_dump() for key, value in policies.items()}, core.strategy.controllers)
                     await self.listing_bootstrap.bind_if_ready()

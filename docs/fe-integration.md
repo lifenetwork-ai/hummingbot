@@ -519,6 +519,14 @@ while the bot is stopped. Use `GET /risk/spot-outflow` and
 `POST /risk/spot-outflow/confirm` under `/api/v1/admin`. A successful
 confirmation leaves Start as a separate operator action.
 
+To [switch the rolling Spot BUY limit off or on](life-mm-controls.md#turn-the-rolling-spot-buy-limit-off-or-on),
+pass `buy_limit=disable` or `buy_limit=enable` on the review GET. Require
+the matching action in the response and echo it in the confirmation. The
+saved YAML amount remains available in both states. Use
+`status.spot_outflow.buy_limit_enabled` to display enforcement. When false,
+hide cap warnings, pacing and wait estimates. Show recorded net spend and
+reservations when fresh. A null allowance alone cannot identify this state.
+
 **Read a legacy receipt.** Older stored requests may contain reference or random
 overrides. Read models retain them for history and restoration, with
 `legacy_overrides` on the session configuration response. Copying those fields

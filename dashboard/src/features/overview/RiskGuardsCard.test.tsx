@@ -8,7 +8,7 @@ import type { components } from '../../core/api/schema'
 describe('Spot Outflow allowance', () => {
   const now = Date.parse('2026-11-10T00:00:00Z')
   const outflow: components['schemas']['SpotOutflowStatusOutput'] = {
-    ready: true, stale: false, observed_at: new Date(now).toISOString(), buy_allowed: true,
+    ready: true, stale: false, observed_at: new Date(now).toISOString(), buy_allowed: true, buy_limit_enabled: true,
     binding: null, reason_code: null, last_buy_denial: 'spot_outflow_limit',
     policy: { window_seconds: 3600, max_net_outflow_quote: '100', trading_pair: 'LIFE-USDT', fee_allowance_rate: '0.001' },
     recorded_net_outflow_quote: '60', reserved_quote: '3', remaining_quote: '7.25',
@@ -20,6 +20,15 @@ describe('Spot Outflow allowance', () => {
 
   beforeEach(() => { vi.useFakeTimers({ now }) })
   afterEach(() => { vi.useRealTimers() })
+
+  it('shows spend and holds without threshold warnings or waits when the BUY limit is off', () => {
+    const disabled = { ...outflow, buy_limit_enabled: false, recorded_net_outflow_quote: '130', remaining_quote: null }
+    render(<RiskGuardsCard status={{ ...contextStatus, spot_outflow: disabled }} observation="fresh" />)
+    expect(screen.getByText('Spot BUY limit off')).toBeInTheDocument()
+    expect(screen.getByText('Recorded net outflow').nextElementSibling).toHaveTextContent('130.00 USDT')
+    expect(screen.getByText('Reserved by open orders').nextElementSibling).toHaveTextContent('3.00 USDT')
+    expect(screen.queryByText(/Remaining BUY allowance|Pacing limit|Estimated wait|Near Limit|All Policies Protected/)).not.toBeInTheDocument()
+  })
 
   it('shows the effective allowance and a conditional wait for the last BUY including fees', () => {
     render(<RiskGuardsCard status={{ ...contextStatus, spot_outflow: outflow }} observation="fresh" />)

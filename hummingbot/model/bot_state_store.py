@@ -15,6 +15,7 @@ from sqlalchemy.exc import OperationalError
 
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.engine_diagnostics import trace_runtime
+from hummingbot.core.spot_outflow import checkpoint_buy_limit_enabled
 from hummingbot.model.bot_state import BOT_STATE_OBSERVATION_COLUMNS, BotLiquidityCheckpoint, BotState
 
 _COVERAGE_BUCKETS = '_coverage_buckets'
@@ -501,8 +502,15 @@ class BotStateStore:
             if action != "stop" and bootstrap is not None and bootstrap.get("policies") != catalogue.bootstrap_policies():
                 raise ControlConflict("listing_bootstrap policy is already bound; operator-reviewed maintenance is required", code="bootstrap_policy_bound")
             outflow = recovery.get("spot_outflow")
-            if action != "stop" and outflow is not None and outflow.get("policy") != catalogue.outflow_policy():
-                raise ControlConflict("spot_outflow policy is already bound; operator-reviewed maintenance is required to change it", code="outflow_policy_bound")
+            if action != "stop" and outflow is not None:
+                if outflow.get("policy") != catalogue.outflow_policy():
+                    raise ControlConflict("spot_outflow policy is already bound; operator-reviewed maintenance is required to change it", code="outflow_policy_bound")
+                try:
+                    limit_enabled = checkpoint_buy_limit_enabled(outflow)
+                except ValueError:
+                    raise ControlConflict("Invalid Spot BUY limit switch", code="outflow_policy_bound") from None
+                if not limit_enabled and catalogue.bootstrap_policies():
+                    raise ControlConflict("Listing bootstrap requires a Spot BUY limit", code="outflow_limit_required")
             if action == "stop":
                 current.status = "stopping"
                 current.generation += 1

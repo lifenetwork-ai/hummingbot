@@ -67,7 +67,13 @@ class RecoveryResetRequest(RecoveryCheckRequest):
                                         description='True after reviewing proposed_order_changes, proposed_uncertain_order, proposed_uncertain_orders or pending fill application.')
 
 
-class SpotOutflowReview(APIModel):
+class SpotOutflowQuery(APIModel):
+    buy_limit: Literal['enable', 'disable'] = Field(
+        default_factory=lambda: None,
+        description='Switch only the rolling USDT Spot BUY limit and pacing. Omit to review a deployed amount change.')
+
+
+class SpotOutflowReview(SpotOutflowQuery):
     expected_version: int = Field(ge=0, strict=True)
     expected_catalogue_hash: str = Field(pattern=r'^[a-f0-9]{64}$')
     review_id: str = Field(pattern=r'^[a-f0-9]{64}$')
@@ -79,7 +85,7 @@ class SpotOutflowReview(APIModel):
 
 
 class SpotOutflowConfirmation(SpotOutflowReview):
-    confirm: bool = Field(strict=True, description='Must be true to adopt the reviewed deployed limit.')
+    confirm: bool = Field(strict=True, description='Must be true to apply the reviewed Spot BUY limit change.')
 
     @model_validator(mode='after')
     def require_confirmation(self):
@@ -252,12 +258,13 @@ class AdminRecoveryAPI:
         query = self.query(request, RecoveryQuery)
         return await self._recovery_overview(query.order_ids(), request['admin_principal'])
 
-    @api_operation(operation_id='reviewSpotOutflowLimit', summary='Review a deployed Spot limit change while stopped',
-                   tag='Recovery', response_model=SpotOutflowReview)
+    @api_operation(operation_id='reviewSpotOutflowLimit', summary='Review a Spot BUY limit change while stopped',
+                   tag='Recovery', response_model=SpotOutflowReview, query_model=SpotOutflowQuery)
     async def spot_outflow_review(self, request):
+        query = self.query(request, SpotOutflowQuery)
         review = await self.run_database(self.storage().review_outflow_limit, await self.deployed_profiles(),
-                                         request['admin_principal'])
-        return web.json_response(SpotOutflowReview.model_validate(review).model_dump(mode='json'))
+                                         request['admin_principal'], query.buy_limit)
+        return web.json_response(SpotOutflowReview.model_validate(review).model_dump(mode='json', exclude_unset=True))
 
     @api_operation(operation_id='confirmSpotOutflowLimit', summary='Adopt the reviewed Spot limit and remain stopped',
                    tag='Recovery', request_model=SpotOutflowConfirmation, response_model=SpotOutflowReceipt,
@@ -269,13 +276,13 @@ class AdminRecoveryAPI:
             raise ValueError('Idempotency-Key is required')
 
         async def submit(catalogue):
-            return await self.run_control_database(self.storage().confirm_outflow_limit, key, payload.model_dump(),
+            return await self.run_control_database(self.storage().confirm_outflow_limit, key, payload.model_dump(exclude_unset=True),
                                                    catalogue, request['admin_principal'], request_id(request))
 
         result = await submit(self.catalogue)
         if result is None:
             result = await submit(await self.deployed_profiles())
-        return web.json_response(SpotOutflowReceipt.model_validate(result).model_dump(mode='json'))
+        return web.json_response(SpotOutflowReceipt.model_validate(result).model_dump(mode='json', exclude_unset=True))
 
     @api_operation(operation_id='getDrawdownRearm', summary='Read the Demo drawdown re-arm prerequisites and latest review',
                    tag='Recovery', response_model=RecoveryOverview)

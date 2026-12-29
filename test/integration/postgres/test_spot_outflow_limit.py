@@ -1,13 +1,15 @@
 import asyncio
 from decimal import Decimal
+from test.hummingbot.client.config.test_bootstrap_profiles import catalogue as bootstrap_catalogue
 from test.integration.postgres.test_ownership import owned as _owned
-from test.integration.postgres.test_spot_outflow import historical_fill, setup
+from test.integration.postgres.test_spot_outflow import buy, historical_fill, setup, spot_order_request
 
 import pytest
 from sqlalchemy import text
 
+from hummingbot.client.config.mm_profiles import MMProfilesConfig
 from hummingbot.core.admin_identity import Principal
-from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
+from hummingbot.core.spot_outflow_guard import SpotOutflowGuard, checkpoint_outflow_status
 from hummingbot.model.admin_store import AdminStore, IdempotencyConflict
 from hummingbot.model.bot_state_store import ControlConflict
 
@@ -15,11 +17,11 @@ owned = _owned
 ADMIN = Principal('operator', 'basic', 'admin')
 
 
-def stopped(owned, monkeypatch, limit='1000'):
+def stopped(owned, monkeypatch, limit='1000', **outflow):
     monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
     monkeypatch.setenv('OKX_SITE', 'www')
     monkeypatch.delenv('K_REVISION', raising=False)
-    session, catalogue = setup(owned, window_seconds=3600, max_net_outflow_quote='500')
+    session, catalogue = setup(owned, window_seconds=3600, max_net_outflow_quote='500', **outflow)
     with owned.engine.begin() as db:
         db.execute(text("""UPDATE bot_state SET desired_state='stopped', heartbeat=clock_timestamp(),
             recovery_state=jsonb_set(recovery_state,'{runtime_active}','false'), acknowledged_version=control_version,
@@ -118,6 +120,132 @@ def test_reviewed_change_keeps_history_binding_and_stopped_session_across_start(
     assert guard.status()['remaining_quote'] == max(Decimal(0), Decimal(limit) / 4 - Decimal('10.1'))
 
 
+def test_disabled_catalogue_default_keeps_pre_switch_checkpoint_enforced(owned, monkeypatch):
+    store, session, catalogue = stopped(owned, monkeypatch, '500')
+    with owned.engine.begin() as db:
+        db.execute(text("UPDATE bot_state SET recovery_state=recovery_state #- '{spot_outflow,buy_limit_enabled}'"))
+    deployed = catalogue.model_copy(update={'spot_outflow': catalogue.spot_outflow.model_copy(
+        update={'buy_limit_enabled': False})})
+    assert store.review_outflow_limit(deployed, ADMIN, buy_limit='disable')['buy_limit'] == 'disable'
+    started = owned.store.request_mm_session(action='start', expected_version=1, catalogue=deployed, request=session.request)
+    asyncio.run(owned.owner.prepare(started['control_version'], 'life_mm_profiles.yaml'))
+    guard = SpotOutflowGuard(owned.owner, deployed.outflow_policy())
+    assert asyncio.run(guard.initialize())
+    assert guard.status()['buy_limit_enabled'] is True
+    assert guard.preview(owned.market, Decimal('60'), Decimal('10')) is None
+
+
+def test_first_binding_uses_config_default_and_admin_enable_survives_restart(owned, monkeypatch):
+    store, session, catalogue = stopped(owned, monkeypatch, '500', buy_limit_enabled=False)
+    original = owned.store.read()['recovery_state']['spot_outflow']
+    assert original['buy_limit_enabled'] is False
+    assert original['policy'] == catalogue.outflow_policy()
+    assert owned.owner.spot_outflow.preview(owned.market, Decimal('60'), Decimal('10')) == 606
+    review = store.review_outflow_limit(catalogue, ADMIN, buy_limit='enable')
+    receipt = confirm(store, catalogue, review)
+    started = owned.store.request_mm_session(action='start', expected_version=receipt['effective_version'],
+                                             catalogue=catalogue, request=session.request)
+    asyncio.run(owned.owner.prepare(started['control_version'], 'life_mm_profiles.yaml'))
+    guard = SpotOutflowGuard(owned.owner, catalogue.outflow_policy(), pacing_slices=4)
+    assert asyncio.run(guard.initialize())
+    assert guard.status()['buy_limit_enabled'] is True
+    assert guard.status()['remaining_quote'] == 125
+    assert guard.preview(owned.market, Decimal('60'), Decimal('10')) is None
+
+
+@pytest.mark.parametrize('restore', [False, True])
+def test_reviewed_buy_limit_switch_keeps_history_and_applies_at_preview_and_dispatch(owned, monkeypatch, restore):
+    store, session, catalogue = stopped(owned, monkeypatch, '500')
+    historical_fill(owned)
+    before = owned.store.read()
+    checkpoint = before['recovery_state']['spot_outflow']
+    assert checkpoint_outflow_status(checkpoint)['buy_limit_enabled'] is True
+    review = store.review_outflow_limit(catalogue, ADMIN, buy_limit='disable')
+    assert review['buy_limit'] == 'disable'
+    assert owned.store.read()['recovery_state'] == before['recovery_state']
+    with pytest.raises(ControlConflict):
+        confirm(store, catalogue, review, confirm=False)
+    with pytest.raises(ControlConflict):
+        confirm(store, catalogue, review, buy_limit='enable')
+    receipt = confirm(store, catalogue, review)
+    assert confirm(store, catalogue, review) == receipt
+    with pytest.raises(IdempotencyConflict):
+        confirm(store, catalogue, review, buy_limit='enable')
+    after = owned.store.read()
+    assert after['desired_state'] == 'stopped' and after['mm_session'] == before['mm_session']
+    assert after['recovery_state']['spot_outflow'] == dict(checkpoint, buy_limit_enabled=False)
+    assert checkpoint_outflow_status(after['recovery_state']['spot_outflow'])['buy_limit_enabled'] is False
+    previous = owned.owner.spot_outflow
+    assert previous.can_reuse_for_handoff(catalogue.outflow_policy(), before)
+    assert not previous.can_reuse_for_handoff(catalogue.outflow_policy(), after)
+    with owned.engine.begin() as db:
+        assert db.scalar(text("SELECT count(*) FROM admin_audit_events WHERE action='spot_outflow_buy_limit_disabled'")) == 1
+        db.execute(text('UPDATE bot_state SET acknowledged_version=control_version, heartbeat=clock_timestamp()'))
+    with pytest.raises(ControlConflict):
+        store.review_outflow_limit(catalogue, ADMIN, buy_limit='disable')
+    if restore:
+        enable = store.review_outflow_limit(catalogue, ADMIN, buy_limit='enable')
+        receipt = confirm(store, catalogue, enable, key='restore')
+        with owned.engine.begin() as db:
+            db.execute(text('UPDATE bot_state SET acknowledged_version=control_version, heartbeat=clock_timestamp()'))
+        with pytest.raises(ControlConflict):
+            confirm(store, catalogue, review, key='stale')
+    started = owned.store.request_mm_session(action='start', expected_version=receipt['effective_version'],
+                                             catalogue=catalogue, request=session.request)
+    asyncio.run(owned.owner.prepare(started['control_version'], 'life_mm_profiles.yaml'))
+    guard = SpotOutflowGuard(owned.owner, catalogue.outflow_policy(), pacing_slices=4)
+    owned.owner.spot_outflow = guard
+    assert asyncio.run(guard.initialize())
+    status = guard.status()
+    assert status['buy_limit_enabled'] is restore
+    assert status['recorded_net_outflow_quote'] == Decimal('10.1')
+    if restore:
+        assert status['remaining_quote'] == Decimal('114.9')
+        assert guard.preview(owned.market, Decimal('60'), Decimal('10')) is None
+    else:
+        assert status['buy_allowed'] and status['remaining_quote'] is None
+        assert guard.preview_candidate(owned.market, Decimal('60'), Decimal('10'), planned_quote=Decimal('1000'),
+                                       fit=lambda _: pytest.fail('Disabled limit resized a BUY')) == (606, None, 60)
+        active = owned.store.update_mm_session(
+            owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation, version=started['control_version'],
+            session_id=started['session_id'], generation=started['generation'],
+            change=lambda current, now: current.ready(now=now, anchors={'life_spot': dict(life='.1', sources={})}))
+        owned.owner.reconciling = False
+        owned.owner.allow_new_orders = True
+        first = buy(owned, active, identity='large', amount='60')
+        asyncio.run(owned.owner.authorize_rest(spot_order_request(first)))
+        assert guard.status()['reserved_quote'] == 606
+        guard.mark_terminal_pending(first.client_order_id)
+        assert not guard.status()['buy_allowed']
+        assert guard.preview_with_reason(owned.market, Decimal('1'), Decimal('10')) == (None, 'spot_outflow_reconciling')
+
+
+def test_disable_cannot_also_change_the_limit_or_remove_bootstrap_protection(owned, monkeypatch):
+    store, session, catalogue = stopped(owned, monkeypatch, '500')
+    changed = catalogue.model_copy(update={'spot_outflow': catalogue.spot_outflow.model_copy(
+        update={'max_net_outflow_quote': Decimal('1000')})})
+    with pytest.raises(ControlConflict):
+        store.review_outflow_limit(changed, ADMIN, buy_limit='disable')
+    listing = MMProfilesConfig.model_validate({**bootstrap_catalogue(), 'spot_outflow': catalogue.spot_outflow})
+    review = store.review_outflow_limit(catalogue, ADMIN, buy_limit='disable')
+    with pytest.raises(ControlConflict, match='bootstrap'):
+        confirm(store, listing, review)
+    confirm(store, catalogue, review)
+    with pytest.raises(ControlConflict, match='bootstrap'):
+        owned.store.request_mm_session(action='start', expected_version=2, catalogue=listing, request=session.request)
+
+
+def test_invalid_saved_buy_switch_blocks_start_and_review(owned, monkeypatch):
+    store, session, catalogue = stopped(owned, monkeypatch, '500')
+    with owned.engine.begin() as db:
+        db.execute(text("UPDATE bot_state SET recovery_state=jsonb_set(recovery_state,'{spot_outflow,buy_limit_enabled}','0')"))
+    with pytest.raises(ControlConflict):
+        store.review_outflow_limit(catalogue, ADMIN, buy_limit='disable')
+    with pytest.raises(ControlConflict):
+        owned.store.request_mm_session(action='start', expected_version=1, catalogue=catalogue, request=session.request)
+    assert owned.store.read()['control_version'] == 1
+
+
 def test_review_cannot_be_repurposed_or_bypass_policy_scope(owned, monkeypatch):
     store, _, catalogue = stopped(owned, monkeypatch)
     review = store.review_outflow_limit(catalogue, ADMIN)
@@ -140,9 +268,10 @@ def test_review_cannot_be_repurposed_or_bypass_policy_scope(owned, monkeypatch):
 
 @pytest.mark.parametrize('condition', ['halt', 'pending_mutations', 'running', 'unacknowledged', 'order', 'environment',
                                        'reserved', 'unsettled', 'fill'])
-def test_confirm_rechecks_stop_and_reservations(owned, monkeypatch, condition):
-    store, _, catalogue = stopped(owned, monkeypatch)
-    review = store.review_outflow_limit(catalogue, ADMIN)
+@pytest.mark.parametrize('buy_limit', [None, 'disable'])
+def test_confirm_rechecks_stop_and_reservations(owned, monkeypatch, condition, buy_limit):
+    store, _, catalogue = stopped(owned, monkeypatch, '500' if buy_limit else '1000')
+    review = store.review_outflow_limit(catalogue, ADMIN, buy_limit=buy_limit)
     if condition == 'order':
         historical_fill(owned)
     if condition == 'environment':
@@ -188,7 +317,8 @@ def test_review_is_fenced_by_owner_revision_and_deployed_catalogue(owned, monkey
     assert owned.store.read()['control_version'] == 1
 
 
-def test_http_confirmation_replays_without_loading_unavailable_yaml(owned, monkeypatch):
+@pytest.mark.parametrize('buy_limit', [None, 'disable'])
+def test_http_confirmation_replays_without_loading_unavailable_yaml(owned, monkeypatch, buy_limit):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -198,7 +328,7 @@ def test_http_confirmation_replays_without_loading_unavailable_yaml(owned, monke
     from hummingbot.cli.admin_api import ADMIN_PREFIX, AdminAPI, admin_middleware
     from hummingbot.client.config.admin_config import AdminSettings
 
-    _, _, catalogue = stopped(owned, monkeypatch)
+    _, _, catalogue = stopped(owned, monkeypatch, '500' if buy_limit else '1000')
     monkeypatch.setenv('EXCHANGE_CREDENTIALS_SOURCE', 'postgres_kms')
     for connector in ('okx', 'okx_perpetual'):
         active_credential(owned, connector, 'www:account-A')
@@ -210,9 +340,11 @@ def test_http_confirmation_replays_without_loading_unavailable_yaml(owned, monke
         api.register(app)
         path = ADMIN_PREFIX + '/risk/spot-outflow'
         async with TestClient(TestServer(app), headers={'Authorization': BasicAuth('operator', 'test-password').encode()}) as http:
-            response = await http.get(path)
+            assert (await http.get(path + '?buy_limit=invalid')).status == 422
+            response = await http.get(path, params={'buy_limit': buy_limit} if buy_limit else {})
             assert response.status == 200, await response.text()
             review = await response.json()
+            assert review.get('buy_limit') == buy_limit
             headers = {'Idempotency-Key': 'http-confirm'}
             payload = dict(review, confirm=True)
             changed = await http.post(path + '/confirm', headers=headers, json=dict(payload, limit_quote='6000'))

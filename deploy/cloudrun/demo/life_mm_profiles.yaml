@@ -13,8 +13,9 @@ max_total_amount_quote: "200"
 max_global_drawdown_quote: "5000"
 max_controller_drawdown_quote: "5000"
 # Rolling spot BUY cost minus SELL proceeds plus actual USDT fees/rebates.
-# Binding persists across sessions. Review the guide before changing it.
+# Default at first binding. Existing accounts keep their reviewed admin setting.
 spot_outflow:
+  buy_limit_enabled: false
   window_seconds: 3600
   max_net_outflow_quote: "1000"
   fee_allowance_rate: "0.01"

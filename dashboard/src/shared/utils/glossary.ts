@@ -9,7 +9,7 @@ export const GLOSSARY = {
     title: 'Spot Outflow Limit',
     summary:
       'This rolling limit accounts for net spending and reserved funds. It can pause new Spot BUY orders. Check working orders to see which sides are active.',
-    technicalNote: 'Enforced by spot_outflow policy; limit is configured in Managed YAML.',
+    technicalNote: 'Managed YAML sets the USDT amount. An admin can switch the BUY limit on or off while the bot is stopped.',
   },
   global_drawdown: {
     title: 'Global Drawdown',

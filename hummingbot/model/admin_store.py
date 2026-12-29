@@ -128,9 +128,9 @@ class AdminStore:
         return dict(connection.execute(AdminCommand.__table__.insert().values(**values)
                                        .returning(*AdminCommand.__table__.c)).mappings().one())
 
-    def review_outflow_limit(self, catalogue, principal):
+    def review_outflow_limit(self, catalogue, principal, buy_limit=None):
         from hummingbot.model.admin_outflow import review
-        return review(self, catalogue, principal)
+        return review(self, catalogue, principal, buy_limit)
 
     def confirm_outflow_limit(self, key, payload, catalogue, principal, request_id):
         from hummingbot.model.admin_outflow import confirm

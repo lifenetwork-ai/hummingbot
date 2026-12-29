@@ -104,11 +104,14 @@ class MMProfilesConfig(BaseModel):
     spot_outflow: Optional[SpotOutflowConfig] = None
 
     @model_serializer(mode='wrap')
-    def serialize_duration_default(self, handler):
+    def serialize_defaults(self, handler):
         values = handler(self)
         # Preserve archived timed catalogues and their existing hashes.
         if self.default_duration_mode == 'timed':
             values.pop('default_duration_mode', None)
+        # Existing catalogues with a spending policy enforced it implicitly.
+        if self.spot_outflow is not None and self.spot_outflow.buy_limit_enabled:
+            values.get('spot_outflow', {}).pop('buy_limit_enabled', None)
         return values
 
     def catalogue_hash(self):
@@ -128,7 +131,8 @@ class MMProfilesConfig(BaseModel):
             return None
         if "spot" not in self.markets:
             raise ValueError("Spot outflow requires a stable spot market template")
-        policy = SpotOutflowPolicy(**self.spot_outflow.model_dump(), trading_pair=self.markets["spot"].trading_pair).model_dump(mode="json")
+        terms = self.spot_outflow.model_dump(exclude={"buy_limit_enabled"})
+        policy = SpotOutflowPolicy(**terms, trading_pair=self.markets["spot"].trading_pair).model_dump(mode="json")
         for field in ("max_net_outflow_quote", "fee_allowance_rate"):
             policy[field] = format(Decimal(policy[field]).normalize(), "f")
         return policy
@@ -151,7 +155,7 @@ class MMProfilesConfig(BaseModel):
         self.outflow_policy()
         bootstrap = self.bootstrap_policies()
         if bootstrap is not None:
-            if self.max_global_drawdown_quote is None or self.spot_outflow is None:
+            if self.max_global_drawdown_quote is None or self.spot_outflow is None or not self.spot_outflow.buy_limit_enabled:
                 raise ValueError("Bootstrap requires existing global drawdown and spot outflow protection")
             spot = self.markets.get("spot")
             if (spot is not None and spot.quote_guards.mode == "bootstrap_then_market"

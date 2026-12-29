@@ -11532,6 +11532,11 @@
       "SpotOutflowConfigOutput": {
         "additionalProperties": false,
         "properties": {
+          "buy_limit_enabled": {
+            "description": "Initial rolling USDT BUY limit and pacing. Omitted on legacy enabled policies. Existing accounts keep the saved switch.",
+            "title": "Buy Limit Enabled",
+            "type": "boolean"
+          },
           "fee_allowance_rate": {
             "title": "Fee Allowance Rate",
             "type": "string"
@@ -11558,8 +11563,17 @@
       "SpotOutflowConfirmation": {
         "additionalProperties": false,
         "properties": {
+          "buy_limit": {
+            "description": "Switch only the rolling USDT Spot BUY limit and pacing. Omit to review a deployed amount change.",
+            "enum": [
+              "enable",
+              "disable"
+            ],
+            "title": "Buy Limit",
+            "type": "string"
+          },
           "confirm": {
-            "description": "Must be true to adopt the reviewed deployed limit.",
+            "description": "Must be true to apply the reviewed Spot BUY limit change.",
             "title": "Confirm",
             "type": "boolean"
           },
@@ -11653,6 +11667,15 @@
       "SpotOutflowReceiptOutput": {
         "additionalProperties": false,
         "properties": {
+          "buy_limit": {
+            "description": "Switch only the rolling USDT Spot BUY limit and pacing. Omit to review a deployed amount change.",
+            "enum": [
+              "enable",
+              "disable"
+            ],
+            "title": "Buy Limit",
+            "type": "string"
+          },
           "effective_version": {
             "title": "Effective Version",
             "type": "integer"
@@ -11720,6 +11743,15 @@
       "SpotOutflowReviewOutput": {
         "additionalProperties": false,
         "properties": {
+          "buy_limit": {
+            "description": "Switch only the rolling USDT Spot BUY limit and pacing. Omit to review a deployed amount change.",
+            "enum": [
+              "enable",
+              "disable"
+            ],
+            "title": "Buy Limit",
+            "type": "string"
+          },
           "environment": {
             "enum": [
               "demo",
@@ -11789,6 +11821,12 @@
           },
           "buy_allowed": {
             "title": "Buy Allowed",
+            "type": "boolean"
+          },
+          "buy_limit_enabled": {
+            "default": true,
+            "description": "Whether the rolling USDT Spot BUY ceiling and its pacing are enforced.",
+            "title": "Buy Limit Enabled",
             "type": "boolean"
           },
           "coverage_start_ms": {
@@ -23464,6 +23502,22 @@
     "/api/v1/admin/risk/spot-outflow": {
       "get": {
         "operationId": "reviewSpotOutflowLimit",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "buy_limit",
+            "required": false,
+            "schema": {
+              "description": "Switch only the rolling USDT Spot BUY limit and pacing. Omit to review a deployed amount change.",
+              "enum": [
+                "enable",
+                "disable"
+              ],
+              "title": "Buy Limit",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -23684,7 +23738,7 @@
             "basicAuth": []
           }
         ],
-        "summary": "Review a deployed Spot limit change while stopped",
+        "summary": "Review a Spot BUY limit change while stopped",
         "tags": [
           "Recovery"
         ]

@@ -468,6 +468,8 @@ class SpotOutflowBinding(APIModel):
 class SpotOutflowStatus(APIModel):
     ready: bool
     stale: bool
+    buy_limit_enabled: bool = Field(default=True, strict=True,
+                                    description='Whether the rolling USDT Spot BUY ceiling and its pacing are enforced.')
     buy_allowed: bool
     reason_code: Optional[str]
     observed_at: Optional[UTCDateTime]

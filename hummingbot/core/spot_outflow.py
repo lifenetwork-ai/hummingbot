@@ -16,14 +16,20 @@ MAX_ORDER_FILLS = 10000
 ADVANCE_BATCH = 512
 
 
-class SpotOutflowConfig(BaseModel):
+class SpotOutflowTerms(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     window_seconds: int = Field(gt=0, le=604800, strict=True)
     max_net_outflow_quote: Decimal = Field(gt=0, allow_inf_nan=False)
     fee_allowance_rate: Decimal = Field(ge=0, le=1, allow_inf_nan=False)
 
 
-class SpotOutflowPolicy(SpotOutflowConfig):
+class SpotOutflowConfig(SpotOutflowTerms):
+    buy_limit_enabled: bool = Field(
+        default_factory=lambda: True, strict=True,
+        description="Initial rolling USDT BUY limit and pacing. Omitted on legacy enabled policies. Existing accounts keep the saved switch.")
+
+
+class SpotOutflowPolicy(SpotOutflowTerms):
     trading_pair: str = Field(pattern=r"^[A-Z0-9][A-Z0-9._]*-USDT$")
 
 
@@ -37,6 +43,14 @@ class Reservation:
     terminal_amount: Decimal = None
 
 
+def checkpoint_buy_limit_enabled(checkpoint):
+    """Pinned catalogues and checkpoints predating the switch always enforce the bound ceiling."""
+    enabled = checkpoint.get("buy_limit_enabled", True)
+    if type(enabled) is not bool:
+        raise ValueError("Invalid Spot BUY limit switch")
+    return enabled
+
+
 class SpotOutflowProjection:
     def __init__(self, config, pair, *, coverage_start_ms, pacing_slices=1):
         if type(pacing_slices) is not int or not 1 <= pacing_slices <= 24:
@@ -44,7 +58,7 @@ class SpotOutflowProjection:
         self.pacing_window_ms = self.pacing_limit = None
         self.pacing_expiry = []
         self.pacing_net = ZERO
-        if pacing_slices > 1:
+        if config.buy_limit_enabled and pacing_slices > 1:
             self.pacing_window_ms = (config.window_seconds * 1000 + pacing_slices - 1) // pacing_slices
             self.pacing_limit = config.max_net_outflow_quote / pacing_slices
         self.config, self.pair = config, pair
@@ -286,6 +300,8 @@ class SpotOutflowProjection:
         return room
 
     def available_quote(self):
+        if not self.config.buy_limit_enabled:
+            return None
         return self._capacity(self.net, self.pacing_net) - self.reserved()
 
     def next_buy_at_ms(self, required):
@@ -294,7 +310,7 @@ class SpotOutflowProjection:
         Walk the two heaps without copying the ledger. A tie must be fully resolved,
         including expiring SELL credits. Omit the estimate if the work budget runs out.
         """
-        if self.reason() or self.future or required <= ZERO:
+        if not self.config.buy_limit_enabled or self.reason() or self.future or required <= ZERO:
             return None
         target = self.reserved() + required
         net, paced = self.net, self.pacing_net
@@ -329,7 +345,7 @@ class SpotOutflowProjection:
     def covered_reservation(self, additional=ZERO):
         """Check the cap and return the cost from the same pass over the holds."""
         reserved = self.reserved()
-        if reserved + additional <= self._capacity(self.net, self.pacing_net):
+        if not self.config.buy_limit_enabled or reserved + additional <= self._capacity(self.net, self.pacing_net):
             return reserved + additional
         return None
 
@@ -369,7 +385,8 @@ class SpotOutflowProjection:
         return dict(ready=reason is None, reason_code=reason,
                     recorded_net_outflow_quote=None if reason else self.net,
                     reserved_quote=reserved,
-                    remaining_quote=None if reason else max(ZERO, self._capacity(self.net, self.pacing_net) - reserved),
+                    remaining_quote=None if reason or not self.config.buy_limit_enabled else max(
+                        ZERO, self._capacity(self.net, self.pacing_net) - reserved),
                     pacing_window_ms=self.pacing_window_ms, pacing_limit_quote=self.pacing_limit,
                     non_usdt_fees={token: value for token, value in self.fees.items() if value},
                     window_start_ms=max(0, self.now_ms - self.config.window_seconds * 1000), window_end_ms=self.now_ms,

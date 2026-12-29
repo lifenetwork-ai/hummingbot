@@ -22,7 +22,7 @@ const base: Status = {
     },
   }],
   spot_outflow: {
-    binding: null, buy_allowed: true, coverage_start_ms: null, fill_count: 0, last_buy_denial: null,
+    binding: null, buy_allowed: true, buy_limit_enabled: true, coverage_start_ms: null, fill_count: 0, last_buy_denial: null,
     non_usdt_fees: {}, observed_at: new Date(now).toISOString(), pending_terminal_orders: 1,
     policy: { window_seconds: 3600, max_net_outflow_quote: '100', trading_pair: 'BTC-USDT', fee_allowance_rate: '0.001' }, ready: true, reason_code: null,
     recorded_net_outflow_quote: '0', remaining_quote: '100', reserved_quote: '0', stale: false,

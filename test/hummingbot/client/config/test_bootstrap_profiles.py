@@ -19,7 +19,7 @@ def catalogue():
     return data
 
 
-@pytest.mark.parametrize("missing", ["anchor", "drawdown", "outflow", "duration", "budget", "window"])
+@pytest.mark.parametrize("missing", ["anchor", "drawdown", "outflow", "buy_limit", "duration", "budget", "window"])
 def test_bootstrap_requires_complete_market_and_existing_risk_policies(missing):
     data = catalogue()
     market = data["markets"]["spot"]
@@ -29,6 +29,8 @@ def test_bootstrap_requires_complete_market_and_existing_risk_policies(missing):
         data["max_global_drawdown_quote"] = None
     elif missing == "outflow":
         data["spot_outflow"] = None
+    elif missing == "buy_limit":
+        data["spot_outflow"]["buy_limit_enabled"] = False
     elif missing == "duration":
         del market["quote_guards"]["bootstrap"]["duration_seconds"]
     elif missing == "budget":

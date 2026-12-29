@@ -124,13 +124,14 @@ export function RiskGuardsCard({
 
   const drawdownCurrent = drawdownRule.state !== 'unverified'
   const outflowCurrent = outflowRule.state !== 'unverified'
+  const buyLimitOff = outflow?.buy_limit_enabled === false
   const drawdownBlocked = drawdownRule.state === 'blocked'
   const outflowBlocked = outflowRule.state === 'blocked'
   const allowance = formatUsdt(outflow?.remaining_quote)
   const requiredBuy = formatUsdt(outflow?.next_buy_required_quote)
   // Check for a positive mantissa without converting the quote amount to a float.
   const positiveBuy = requiredBuy !== '—' && /^\+?[0.]*[1-9]/.test(outflow?.next_buy_required_quote ?? '')
-  const hasDeniedBuy = outflowCurrent && outflow?.last_buy_denial === 'spot_outflow_limit' &&
+  const hasDeniedBuy = !buyLimitOff && outflowCurrent && outflow?.last_buy_denial === 'spot_outflow_limit' &&
     outflow.pending_terminal_orders === 0 &&
     (outflow.reason_code == null || outflow.reason_code === 'spot_outflow_limit') &&
     Date.parse(outflow.observed_at ?? '') <= Date.now() && allowance !== '—' && positiveBuy
@@ -145,7 +146,7 @@ export function RiskGuardsCard({
   const isDrawdownWarn = drawdownRatio >= 0.7 && !drawdownBlocked
 
   const outflowCurrentNum = outflowCurrent ? parseOrNull(outflow?.recorded_net_outflow_quote) : null
-  const outflowMaxNum = parseOrNull(outflow?.policy?.max_net_outflow_quote)
+  const outflowMaxNum = buyLimitOff ? null : parseOrNull(outflow?.policy?.max_net_outflow_quote)
   const outflowRatio = outflowCurrentNum !== null && outflowMaxNum !== null && outflowMaxNum > 0
     ? outflowCurrentNum / outflowMaxNum
     : 0
@@ -202,7 +203,7 @@ export function RiskGuardsCard({
                   ? `${assessment.violationCount} Policy Violation${assessment.violationCount > 1 ? 's' : ''}`
                   : hasWarnings
                     ? 'Policy Limit Attention'
-                    : 'All Policies Protected'}
+                    : buyLimitOff ? 'Active policy checks' : 'All Policies Protected'}
               </p>
               <p className="mt-0.5 text-xs text-app-muted">
                 {`${assessment.checkedCount === 0 ? '—' : assessment.violationCount} ${assessment.violationCount === 1 ? 'violation' : 'violations'} · ${assessment.checkedCount} of ${assessment.totalCount} rules checked · ${assessment.unverifiedCount} unverified`}
@@ -436,6 +437,7 @@ export function RiskGuardsCard({
                   <span>Rule {markets.length + 2} · Spot Outflow</span>
                   <GlossaryTooltip term="spot_outflow" />
                 </h3>
+                {buyLimitOff && <Badge tone="neutral" size="sm">Spot BUY limit off</Badge>}
                 {outflow?.policy?.window_seconds && (
                   <Badge tone="neutral" size="sm">
                     Rolling {formatWindowDuration(outflow.policy.window_seconds)}
@@ -470,13 +472,15 @@ export function RiskGuardsCard({
               </div>
             )}
 
-            <ThresholdBar
-              current={outflowCurrentNum}
-              max={outflowMaxNum}
-              currentLabel={outflowCurrent ? formatUsdt(outflow?.recorded_net_outflow_quote) : '—'}
-              maxLabel={outflow?.policy?.max_net_outflow_quote ? formatUsdt(outflow.policy.max_net_outflow_quote) : null}
-              className="mt-3"
-            />
+            {!buyLimitOff && (
+              <ThresholdBar
+                current={outflowCurrentNum}
+                max={outflowMaxNum}
+                currentLabel={outflowCurrent ? formatUsdt(outflow?.recorded_net_outflow_quote) : '—'}
+                maxLabel={outflow?.policy?.max_net_outflow_quote ? formatUsdt(outflow.policy.max_net_outflow_quote) : null}
+                className="mt-3"
+              />
+            )}
 
             {outflowCurrent && (
               <dl className="mt-3 grid grid-cols-2 gap-2 rounded-button border border-app-border/50 bg-app-surface p-2.5 text-2xs sm:grid-cols-3">
@@ -487,9 +491,9 @@ export function RiskGuardsCard({
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-app-muted">Remaining BUY allowance</dt>
+                  <dt className="text-app-muted">{buyLimitOff ? 'Recorded net outflow' : 'Remaining BUY allowance'}</dt>
                   <dd className="break-words font-mono font-semibold tabular-nums text-app-text">
-                    {allowance}
+                    {buyLimitOff ? formatUsdt(outflow?.recorded_net_outflow_quote) : allowance}
                   </dd>
                 </div>
                 <div>
@@ -498,7 +502,7 @@ export function RiskGuardsCard({
                     {outflow?.reserved_quote ? formatUsdt(outflow.reserved_quote) : '—'}
                   </dd>
                 </div>
-                {outflow?.pacing_window_ms != null && outflow.pacing_window_ms > 0 && outflow.pacing_limit_quote != null && (
+                {!buyLimitOff && outflow?.pacing_window_ms != null && outflow.pacing_window_ms > 0 && outflow.pacing_limit_quote != null && (
                   <div className="col-span-full">
                     <dt className="text-app-muted">Pacing limit</dt>
                     <dd className="break-words font-mono font-semibold tabular-nums text-app-text">
@@ -517,7 +521,9 @@ export function RiskGuardsCard({
 
             <p className="mt-3 flex items-start gap-2 text-xs leading-5 text-app-muted">
               <Info size={13} className="mt-0.5 shrink-0 text-app-muted/80" aria-hidden="true" />
-              <span>The bar shows recorded net outflow. The BUY allowance accounts for reservations and any pacing limit. Engineering manages the limits.</span>
+              {buyLimitOff
+                ? <span>The rolling USDT limit and pacing are off. Balance checks and order reservations still apply.</span>
+                : <span>The bar shows recorded net outflow. The BUY allowance accounts for reservations and any pacing limit. Engineering manages the limits.</span>}
             </p>
 
             {!outflowBlocked && !hasDeniedBuy && (

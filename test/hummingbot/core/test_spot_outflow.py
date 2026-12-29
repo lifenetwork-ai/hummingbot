@@ -24,6 +24,23 @@ def order(identity, amount="5", price="10"):
     return SimpleNamespace(client_order_id=identity, amount=Decimal(amount), price=Decimal(price))
 
 
+def test_disabled_buy_limit_keeps_fill_and_reservation_checks_without_cap_or_pacing():
+    config = policy().model_copy(update={"buy_limit_enabled": False})
+    ledger = SpotOutflowProjection(config, "LIFE-USDT", coverage_start_ms=0, pacing_slices=4)
+    assert not ledger.reserve(order("unverified"))
+    ledger.advance(20000)
+    ledger.add_fill(fill("a:1", 19999, amount="13"))
+    assert ledger.reserve(order("b", amount="20"))
+    assert not ledger.reserve(order("b", amount="21"))
+    assert not ledger.reserve(order("invalid", price="0"))
+    assert ledger.available_quote() is None and ledger.next_buy_at_ms(Decimal("1")) is None
+    status = ledger.status()
+    assert status["recorded_net_outflow_quote"] == 130 and status["reserved_quote"] == 202
+    assert status["remaining_quote"] is None and status["pacing_limit_quote"] is None
+    ledger.release_unsent("b")
+    assert ledger.reserved() == 0
+
+
 @pytest.mark.parametrize("amount", [".001", ".00000001234567890123456789"])
 def test_large_expiry_batch_matches_incremental_clock_with_bounded_heap_operations(monkeypatch, amount):
     from hummingbot.core import spot_outflow

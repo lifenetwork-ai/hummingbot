@@ -18,7 +18,7 @@ const NOW = Date.parse('2026-11-16T00:00:05Z')
 
 const spotOutflow: NonNullable<ReadResponse<'getRuntimeStatus'>['spot_outflow']> = {
   ready: true, stale: false, observed_at: '2026-11-16T00:00:03Z', pending_terminal_orders: 0,
-  buy_allowed: true, reason_code: null, fill_count: 0, coverage_start_ms: null, window_start_ms: null,
+  buy_allowed: true, buy_limit_enabled: true, reason_code: null, fill_count: 0, coverage_start_ms: null, window_start_ms: null,
   window_end_ms: null, last_buy_denial: null, non_usdt_fees: {}, recorded_net_outflow_quote: null,
   remaining_quote: null, reserved_quote: null, binding: null,
   pacing_limit_quote: null, pacing_window_ms: null, next_buy_at_ms: null, next_buy_required_quote: null,

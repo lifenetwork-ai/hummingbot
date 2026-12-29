@@ -227,9 +227,10 @@ def _risk_rules(snapshot, *, now, live, runtime_live=False, session=None):
             fresh = live and outflow.get('ready') and not outflow.get('stale') and _fresh(outflow.get('observed_at'), now)
             # Existing risk budget consumes recorded net outflow AND live reservations.
             current = (max(Decimal('0'), _number(outflow['recorded_net_outflow_quote'])) + _number(outflow['reserved_quote'])) if fresh else None
+            enabled = outflow.get('buy_limit_enabled', True)
             rules.append(dict(rule_id='spot_outflow', controller_id=None, market='spot', unit='USDT', lower_limit=None,
                               upper_limit=limit, current=current,
-                              status='unknown' if current is None else 'violated' if current >= limit else 'ok'))
+                              status='disabled' if enabled is False else 'unknown' if current is None else 'violated' if current >= limit else 'ok'))
             if fresh:
                 stamps.append(_epoch(outflow['observed_at']))
         except (KeyError, ValueError, TypeError, ArithmeticError):

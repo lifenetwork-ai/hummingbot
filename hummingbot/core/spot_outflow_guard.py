@@ -41,6 +41,7 @@ from hummingbot.core.spot_outflow import (
     SpotOutflowConfig,
     SpotOutflowPolicy,
     SpotOutflowProjection,
+    checkpoint_buy_limit_enabled,
 )
 from hummingbot.core.spot_terminal_proof import committed_fill_receipt, committed_full_fill
 from hummingbot.core.spot_wallet_policy import BuyObligations, ObligationState
@@ -116,7 +117,7 @@ class SpotOutflowGuard:
                 or saved.get('coverage_start_ms') != projection.coverage_start_ms):
             return False
         try:
-            return self.identity() == self.binding
+            return checkpoint_buy_limit_enabled(saved) == projection.config.buy_limit_enabled and self.identity() == self.binding
         except ValueError:
             return False
 
@@ -149,6 +150,11 @@ class SpotOutflowGuard:
                 return False
             now_ms = int(row["database_now"] * 1000)
             if previous is None:
+                # Only the first binding reads the default from the pinned session.
+                # A confirmed switch survives later catalogue changes and handoffs.
+                catalogue = (row.get("mm_session") or {}).get("catalogue") or {}
+                enabled = checkpoint_buy_limit_enabled(catalogue.get("spot_outflow") or {})
+
                 def bind(connection, authority, state):
                     if authority['control_version'] != version:
                         return False, False
@@ -159,13 +165,20 @@ class SpotOutflowGuard:
                         return False, existing
                     legacy = connection.execute(select(Order.id).where(Order.market == 'okx').limit(1)).first() is not None
                     coverage = now_ms if legacy else now_ms - self.config.window_seconds * 1000
-                    state['spot_outflow'] = dict(binding=binding, policy=self.policy, coverage_start_ms=coverage)
+                    state['spot_outflow'] = dict(binding=binding, policy=self.policy, coverage_start_ms=coverage,
+                                                 buy_limit_enabled=enabled)
                     return True, state['spot_outflow']
 
                 previous = await self.owner._retry_recovery_write(bind)
                 if not previous:
                     return False
             self.binding = binding
+            try:
+                self.config = self.config.model_copy(update={"buy_limit_enabled": checkpoint_buy_limit_enabled(previous)})
+            except ValueError:
+                self.reason_code = "spot_outflow_checkpoint_invalid"
+                await self.owner._require_recovery_async(self.reason_code)
+                return False
             try:
                 projection = await asyncio.to_thread(self._load, previous["coverage_start_ms"], now_ms)
             except (SQLAlchemyError, OSError):
@@ -391,6 +404,8 @@ class SpotOutflowGuard:
                 reason = self.projection.reason()
                 if reason:
                     raise ValueError(reason)
+                if not self.config.buy_limit_enabled:
+                    raise ValueError("spot_outflow_projection_limit")
                 self._denied_required = (self.projection.required_quote(amount, price, flat)
                                          if existing is None else None)
                 self.last_buy_denial = "spot_outflow_limit"
@@ -472,13 +487,13 @@ class SpotOutflowGuard:
         try:
             required, flat = self._preview_cost(connector, order)
             available = self.projection.available_quote()
-            if fit is not None and planned_quote + required > available > planned_quote + flat:
+            if available is not None and fit is not None and planned_quote + required > available > planned_quote + flat:
                 smaller = fit(self.projection.funded_notional(available - planned_quote, flat))
                 if smaller is not None and ZERO < smaller < amount:
                     order.amount = amount = smaller
                     # Both the flat fee and the percentage estimate may depend on the new size.
                     required, _ = self._preview_cost(connector, order)
-            allowed = planned_quote + required <= available
+            allowed = available is None or planned_quote + required <= available
             # Do not forecast speculative levels which depend on another proposal.
             self._denied_required = required if not allowed and not planned_quote else None
         except (ValueError, TypeError, ArithmeticError):
@@ -489,8 +504,9 @@ class SpotOutflowGuard:
         self.last_buy_denial = None if allowed else "spot_outflow_limit"
         if quote_scope is not None:
             observe_spot_buy_outflow(
-                *quote_scope, self.last_buy_denial, used=self.config.max_net_outflow_quote - available + planned_quote,
-                cap=self.config.max_net_outflow_quote, required=required,
+                *quote_scope, self.last_buy_denial,
+                used=None if available is None else self.config.max_net_outflow_quote - available + planned_quote,
+                cap=self.config.max_net_outflow_quote if self.config.buy_limit_enabled else None, required=required,
             )
         return (required if allowed else None), self.last_buy_denial, amount
 
@@ -1287,7 +1303,7 @@ class SpotOutflowGuard:
         reason = reason or ('spot_outflow_reconciling' if self.terminal_pending else None)
         ready = value["ready"] and reason is None and not self.initializing
         required = self._denied_required if ready and self.last_buy_denial == "spot_outflow_limit" else None
-        if required is not None and required <= value["remaining_quote"]:
+        if required is not None and (not self.config.buy_limit_enabled or required <= value["remaining_quote"]):
             required = None
         return {**value, "ready": ready, "reason_code": reason,
                 "next_buy_required_quote": required,
@@ -1296,7 +1312,8 @@ class SpotOutflowGuard:
                 "pending_terminal_orders": len(self.terminal_pending),
                 "stale": self.projection is None or self._catching_up(),
                 "observed_at": self.projection.now_ms / 1000 if self.projection is not None else None,
-                "buy_allowed": ready and (value["remaining_quote"] or ZERO) > 0}
+                "buy_limit_enabled": self.config.buy_limit_enabled,
+                "buy_allowed": ready and (not self.config.buy_limit_enabled or (value["remaining_quote"] or ZERO) > 0)}
 
 
 def checkpoint_outflow_status(checkpoint):
@@ -1310,6 +1327,7 @@ def checkpoint_outflow_status(checkpoint):
             or not isinstance(coverage, int) or isinstance(coverage, bool) or coverage < 0):
         raise ValueError("Invalid outflow checkpoint observation")
     return dict(ready=False, stale=True, buy_allowed=False, reason_code="spot_outflow_not_running", observed_at=None,
+                buy_limit_enabled=checkpoint_buy_limit_enabled(checkpoint),
                 binding=binding, policy=policy.model_dump(mode="json"), recorded_net_outflow_quote=None,
                 reserved_quote=None, remaining_quote=None, non_usdt_fees={}, window_start_ms=None, window_end_ms=None,
                 coverage_start_ms=coverage, fill_count=0, last_buy_denial=None, pending_terminal_orders=0)

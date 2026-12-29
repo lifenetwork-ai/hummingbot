@@ -319,6 +319,14 @@ export function RiskLimitsList({
   return (
     <div ref={containerRef} className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
       {orderedLimits.map((limit, idx) => {
+        if (limit.status === 'disabled') {
+          return (
+            <div key={`${riskRuleKey(limit)}-${idx}`} className="flex items-center justify-between rounded-card border border-app-border p-3 text-xs">
+              <span className="font-semibold text-app-text">{formatRuleFullLabel(limit)}</span>
+              <span className="text-app-muted">Disabled</span>
+            </div>
+          )
+        }
         const curNum = parseAmount(limit.current)
         const limNum = parseAmount(limit.limit)
         const hasRatio = curNum !== null && limNum !== null && limNum > 0

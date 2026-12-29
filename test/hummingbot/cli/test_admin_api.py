@@ -234,7 +234,8 @@ async def test_spot_outflow_review_requires_explicit_confirmation_and_retry_iden
         headers = {'Idempotency-Key': 'retry-1'}
         payload = dict(review, confirm=True)
         assert (await http.post(path + '/confirm', json=payload)).status == 422
-        for invalid in [review, dict(review, confirm=1), dict(review, confirm=False), dict(payload, account_id='untrusted')]:
+        for invalid in [review, dict(review, confirm=1), dict(review, confirm=False), dict(payload, account_id='untrusted'),
+                        dict(payload, buy_limit=None), dict(payload, buy_limit=False), dict(payload, buy_limit='off')]:
             assert (await http.post(path + '/confirm', json=invalid, headers=headers)).status == 422
         storage.confirm_outflow_limit.assert_not_called()
         receipt = dict(review, effective_version=13, id='operation')
