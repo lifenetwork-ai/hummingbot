@@ -16,7 +16,7 @@ max_controller_drawdown_quote: "5000"
 # Binding persists across sessions. Review the guide before changing it.
 spot_outflow:
   window_seconds: 3600
-  max_net_outflow_quote: "500"
+  max_net_outflow_quote: "1000"
   fee_allowance_rate: "0.01"
 profiles:
   follow_market:

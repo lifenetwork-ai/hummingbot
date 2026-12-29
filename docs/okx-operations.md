@@ -425,12 +425,16 @@ not synthesize outside liquidity or automatically turn bootstrap on when blocked
 | Sessions | Default 30 minutes; accepted duration 60–7200 seconds |
 | Quote guard | Strict, 200-bps deviation limit, 100-bps resume boundary, five-second recovery delay |
 | Drawdown | Global 2,000 USDT, per controller 1,000 USDT from covered V2 PnL peaks |
-| Spot outflow | 500 USDT per rolling hour, with a 1% fee allowance for admission |
+| Spot outflow | 1,000 USDT per rolling hour, with a 1% fee allowance for admission |
 | Maker fee floor | Enabled on both markets |
 | NATR | Enabled, completed one-minute candles, length 14, target 0.01, multiplier 0.5–3 |
 | Candle fallback | Spot uses the selected profile's base spreads. Perpetual uses 0.1% and 0.2%. The fee floor applies to both. |
 | Spot inventory skew | Enabled; target 50% BTC share of observed BTC+USDT cash value, range multiplier 1 |
 | Perpetual | HEDGE/CROSS, leverage 1; long/short/gross caps 0.05/0.05/0.1 BTC |
+
+If Demo already has a different Spot limit bound to its account, stop the session
+before deploying and [review and confirm the limit change](life-mm-controls.md#review-a-deployed-spot-limit-change)
+through the admin API before restarting. The rolling window retains its recorded fills.
 
 `total_amount_quote` limits proposals; the spending cap, actual account balance,
 inventory/exposure limits, post-only checks and ownership fence remain independent.

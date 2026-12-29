@@ -34,6 +34,7 @@ async def test_disabled_policy_preserves_the_pre_reduction_catalogue_hash(path, 
         for profile in raw['profiles'].values():
             profile.pop('quote_levels', None)
         raw.update(max_global_drawdown_quote='2000', max_controller_drawdown_quote='1000')
+        raw['spot_outflow']['max_net_outflow_quote'] = '500'
         perpetual = raw['markets']['perpetual']
         perpetual.pop('perpetual_exposure_budget', None)
         perpetual.update(max_long_base='0.05', max_short_base='0.05')
@@ -47,6 +48,24 @@ async def test_disabled_policy_preserves_the_pre_reduction_catalogue_hash(path, 
     for template in raw['markets'].values():
         template['inventory_reduction'] = {'mode': 'disabled'}
     assert MMProfilesConfig.model_validate(raw).catalogue_hash() == expected
+
+
+@pytest.mark.asyncio
+async def test_demo_spot_outflow_follows_yaml_and_is_pinned_in_session():
+    raw = yaml.safe_load(DEMO.read_text())
+    configured = raw['spot_outflow']
+    catalogue = await MMProfilesConfig.load(DEMO)
+    policy = catalogue.outflow_policy()
+    assert policy['trading_pair'] == raw['markets']['spot']['trading_pair']
+    assert policy['window_seconds'] == configured['window_seconds']
+    for field in ('max_net_outflow_quote', 'fee_allowance_rate'):
+        assert Decimal(policy[field]) == Decimal(str(configured[field]))
+    session = MMSession.create(catalogue, MMSessionRequest(market_mode='spot', profile_id='follow_market',
+                                                           duration_mode='until_stopped'), rng=random.Random(1))
+    saved = session.model_dump(mode='json')
+    configured['max_net_outflow_quote'] = str(Decimal(policy['max_net_outflow_quote']) + 1)
+    assert MMProfilesConfig.model_validate(raw).catalogue_hash() != catalogue.catalogue_hash()
+    assert MMSession.model_validate(saved).catalogue.outflow_policy() == policy
 
 
 @pytest.mark.asyncio
