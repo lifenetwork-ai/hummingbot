@@ -1390,6 +1390,21 @@ class WalletEvidence:
             # Nearest-rank p90. Sort only at publication, never on a controller tick.
             self.p90_ns = sorted(self.durations)[-1 - len(self.durations) // 10]
 
+    def first_fill_retry_delay(self, connector, received_ns, delay):
+        """Leave one measured round trip inside the original fill handoff window."""
+        if (not self.p90_ns or not getattr(connector, 'account_uid', None) or self.faults
+                or self.snapshot.read_started_ns <= received_ns or self.in_flight_ns
+                or connector._poll_notifier.refresh.is_set() or connector._poll_notifier.is_set()
+                or not _spot_only_wallet(connector)):
+            return delay
+        now = monotonic_ns()
+        remaining = received_ns + WALLET_RECHECK_WAIT_NS - now
+        if now < self.retry_after_ns or not 0 < remaining < WALLET_RECHECK_WAIT_NS:
+            return delay
+        # Allow 20 ms for scheduling and at least 50 ms for currency clocks
+        # to advance. This changes one timer, never the number of retries.
+        return min(delay, max(.05, (remaining - self.p90_ns - 20_000_000) / 1e9))
+
     def _count_request(self):
         self.metrics.reads += 1
         if self.faults:

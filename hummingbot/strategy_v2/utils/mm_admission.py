@@ -22,6 +22,7 @@ class SpotRequotePacing:
         self._next_side = {}
         self._until = 0
         self._handoffs = set()
+        self._opening_pair = None
         self.wake_ns = None
 
     def withdrawn(self, config, now):
@@ -41,6 +42,7 @@ class SpotRequotePacing:
         # window before the first replacement can even be queued.
         self._until = None
         self._handoffs.clear()
+        self._opening_pair = None
 
     def rebuilding(self, now):
         return self._until is None or now < self._until
@@ -51,6 +53,20 @@ class SpotRequotePacing:
 
     def is_handoff(self, config):
         return (config.side, config.level_id) in self._handoffs
+
+    def queued_batch(self, entries, now):
+        # Only a pair of ordinary peers in the first wave can precede a late
+        # checkpoint. The next batch consumes the opportunity unconditionally.
+        self._opening_pair = None
+        if (self._until is None and self._handoffs and len(entries) == 2 and entries[0].side != entries[1].side
+                and not any(self.is_handoff(entry) for entry in entries)):
+            self._opening_pair = {entry.side: entry.id for entry in entries}
+        for entry in entries:
+            self.queued(entry.side, now, level_id=entry.level_id)
+
+    def follows_opening_pair(self, config, now, pending_creates):
+        return (self._opening_pair is not None and self._opening_pair == pending_creates
+                and self.is_handoff(config) and now < self._next_side[config.side])
 
     def _wake_at(self, deadline):
         if self.wake_ns is None or deadline < self.wake_ns:

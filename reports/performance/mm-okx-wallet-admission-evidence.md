@@ -860,3 +860,42 @@ The observed window predates these changes. Compare replacement p95,
 withdrawals, verification waits, total switch time and both coverage
 denominators on another full window with similar depth and fill activity.
 The synthetic timings do not establish a Demo speedup.
+
+## 2026-12-29 · Spot replacements on Demo 00629-czv
+
+Two SELL replacements on BTC-USDT exceeded one second. Each opened
+after another BUY and SELL had already been proposed. All times below
+are milliseconds from local fill receipt on the same process clock.
+
+| Warning time (UTC) | Account ready | Peer proposals | Level released | Replacement proposal | Durable OPEN |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16:47:00 | 790 | 790 | 889 | 1,120 | 1,486 |
+| 16:50:31 | 766 | 763 | 856 | 1,168 | 1,407 |
+
+Both traces report `wallet_requote_wait` then `proposal_pending_confirmation`.
+The two waits after release cost 231 and 312 ms respectively. The traces
+do not identify the exact retry timer or the status of every peer at release.
+
+- In the [wallet replay](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py),
+  the first signed read finishes at +110 ms with lagging currency rows.
+  At a 110 ms p90 the first retry waits 60 ms instead of 250 ms. A valid
+  reply then covers both currencies at +280 ms instead of +470 ms.
+  A second stale reply retains the ordinary retry cadence. A dispute,
+  another account reader or insufficient rate capacity disables acceleration.
+- In the [checkpoint replay](../../test/hummingbot/strategy_v2/controllers/test_spot_submission_window.py),
+  the filled level becomes available 95 ms after the first pair is queued.
+  On `60dbacd62` that turn produced no replacement. Now one fully admitted
+  replacement can join those two pending creates within the four-send limit.
+  An unrelated executor, cancellation, expired turn or renewed dispute blocks
+  the exception. The test exercises both BUY and SELL.
+
+At 17:14:55 UTC the deployed revision showed three confirmed orders per side.
+The preceding 30 minutes measured 99.10% two-sided time and 99.79% within
+verified eligible time, with 119.93 seconds of unknown eligibility. This is
+the pre-change baseline. Compare the same intervals and coverage measures
+on a deployed build before attributing any gain to these changes.
+
+Local checks passed 5,294 targeted tests and 212 distinct PostgreSQL cases
+across two runs. The offline `quote-timing`, `spot-outflow` and
+`rolling-refresh` scenarios passed. The timing scenario recorded just one
+replacement per side (704 ms BUY, 732 ms SELL), too few to estimate p95.

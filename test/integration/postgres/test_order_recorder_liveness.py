@@ -77,20 +77,22 @@ def test_managed_order_update_keeps_probe_live_during_ownership_row_wait(owned, 
 
     owned.market.trigger_event.side_effect = dispatch
     row_locked = threading.Event()
-    fence_started = threading.Event()
+    fence_busy = threading.Event()
+    release_row = threading.Event()
 
     def hold_row():
-        with owned.engine.begin() as connection:
+        # Only the recorder has data to commit. Roll back the synthetic
+        # lock on exit, including when the probe or an assertion fails.
+        with owned.engine.connect() as connection:
             connection.execute(text('SELECT bot_id FROM bot_state FOR UPDATE')).all()
             row_locked.set()
-            assert fence_started.wait(2)
-            # Exceed the configured PostgreSQL lock_timeout with the actual
-            # recorder holding the event until a durable receipt is available.
-            threading.Event().wait(1.25)
+            assert release_row.wait(5)
 
-    def detect_fence(connection, cursor, statement, parameters, context, executemany):
-        if 'FOR SHARE' in statement:
-            fence_started.set()
+    def detect_contention(context):
+        # NOWAIT must actually lose the ownership fence before we probe.
+        if ('FOR SHARE NOWAIT' in (context.statement or '')
+                and getattr(context.original_exception, 'pgcode', None) == '55P03'):
+            fence_busy.set()
 
     async def exercise():
         host = SimpleNamespace(stop=asyncio.Event(), phase='running', observer_progress_at=None)
@@ -106,7 +108,7 @@ def test_managed_order_update_keeps_probe_live_during_ownership_row_wait(owned, 
         port = runner.addresses[0][1]
 
         def probe():
-            assert fence_started.wait(2)
+            assert fence_busy.wait(2)
             return probe_health(port, '/live')
 
         loop = asyncio.get_running_loop()
@@ -138,6 +140,8 @@ def test_managed_order_update_keeps_probe_live_during_ownership_row_wait(owned, 
             owned.market.trigger_event.assert_not_called()
             if cancel_waiter:
                 applying.cancel()
+            release_row.set()
+            if cancel_waiter:
                 with pytest.raises(asyncio.CancelledError):
                     await applying
             else:
@@ -146,14 +150,17 @@ def test_managed_order_update_keeps_probe_live_during_ownership_row_wait(owned, 
             assert owned.manager.persistence_healthy
             assert owned.owner.allow_new_orders and not owned.owner.lost
         finally:
-            await blocker
-            await runner.cleanup()
+            release_row.set()
+            try:
+                await blocker
+            finally:
+                await runner.cleanup()
 
-    event.listen(owned.engine, 'before_cursor_execute', detect_fence)
+    event.listen(owned.engine, 'handle_error', detect_contention)
     try:
         owned.loop.run_until_complete(exercise())
     finally:
-        event.remove(owned.engine, 'before_cursor_execute', detect_fence)
+        event.remove(owned.engine, 'handle_error', detect_contention)
     assert order.current_state is new_state
     owned.market.trigger_event.assert_called_once()
     with owned.manager.get_new_session() as session:

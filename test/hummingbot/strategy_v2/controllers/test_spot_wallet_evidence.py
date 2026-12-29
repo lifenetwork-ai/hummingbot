@@ -16,6 +16,7 @@ from hummingbot.connector.exchange.okx.okx_constants import OKX_BALANCE_PATH
 from hummingbot.connector.okx_account_observations import balance_trusted
 from hummingbot.connector.okx_account_poll import OKXAccountPolling
 from hummingbot.core import order_submission_guard
+from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.logger.service_logging import ServiceFormatter
 from hummingbot.strategy_v2.models.executor_actions import StopExecutorAction
@@ -41,6 +42,86 @@ async def timed_wallet(monkeypatch, durations):
     for i, duration in enumerate(durations):
         await read(duration, 110 + i)
     return state, clock, read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', ['lag', 'lag_twice', 'stale', 'no_history', 'busy', 'shared', 'unbound',
+                                  'last_slot', 'cooldown', 'read_at_fill'])
+async def test_first_fill_followup_fits_the_original_wallet_window(monkeypatch, side, case):
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence
+
+    state, clock, read = await timed_wallet(monkeypatch, [110] * 5)
+    wallet = state.wallet
+    owner = committed_buy_guard(state, monkeypatch).owner
+    owner.connectors = {'okx': wallet}
+    wallet.account_uid = None if case == 'unbound' else 'account'
+    if case == 'shared':
+        owner.connectors['okx_perpetual'] = object()
+    notifier = wallet._poll_notifier
+    received = clock[0]
+    fill = EntryFillEvidence((state.stamp + 150) / 1000, received, 1)
+
+    def wait():
+        return fill.wait(wallet, 'okx', 'BTC-USDT', side, 1000, 10, owner.connectors)
+
+    assert wait() and notifier.refresh.is_set()
+    notifier.clear()
+    if case != 'read_at_fill':
+        clock[0] += 10_000_000
+    # The signed envelope advanced. Neither currency row covers the fill.
+    await notifier.read(lambda: read(100, 210))
+    if case == 'no_history':
+        wallet.wallet_evidence.p90_ns = 0
+    elif case == 'cooldown':
+        wallet.wallet_evidence.retry_after_ns = clock[0] + 1_000_000_000
+    elif case == 'stale':
+        clock[0] += 500_000_000
+    elif case == 'last_slot':
+        limit, _ = wallet.throttler.get_related_limits(OKX_BALANCE_PATH)
+        for _ in range(int(limit.limit) - 1):
+            async with wallet.throttler.execute_task(OKX_BALANCE_PATH):
+                pass
+    elif case == 'busy':
+        notifier.request_refresh(active=False)
+    loop = asyncio.get_running_loop()
+    timers = []
+
+    def schedule(delay, callback, *args):
+        handle = asyncio.Handle(callback, args, loop)
+        timers.append((delay, callback, args, handle))
+        return handle
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, 'call_later', schedule)
+        for _ in range(10):
+            assert wait()
+    (delay, callback, args, timer), = timers
+    assert not timer.cancelled()
+    if case not in ('lag', 'lag_twice'):
+        assert delay == .25
+        return
+    assert .05 <= delay <= .08
+    assert not notifier.refresh.is_set()
+    clock[0] += round(delay * 1e9)
+    callback(*args)
+    assert notifier.refresh.is_set()
+    notifier.clear()
+    if case == 'lag_twice':
+        await notifier.read(lambda: read(60, 240))
+        timers.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, 'call_later', schedule)
+            assert wait()
+        (next_delay, _, _, _), = timers
+        assert next_delay == .25
+        return
+    for row in state.rows:
+        row['uTime'] = str(state.stamp + 250)
+    await notifier.read(lambda: read(110, 310))
+    assert wait() is None
+    assert clock[0] - received < 300_000_000
+    assert not wallet._pending_fill_checks and wallet._fill_retry is None
 
 
 @pytest.mark.asyncio

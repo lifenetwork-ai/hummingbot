@@ -358,14 +358,19 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         super().request_fill_confirmation(fill_received_ns)
         if new_fill:
             self._cancel_fill_retry()
-            self._remaining_fill_delays = iter(self._fill_retry_delays)
+            self._remaining_fill_delays = enumerate(self._fill_retry_delays)
         elif not pending:
-            delay = next(self._remaining_fill_delays, None)
-            if delay is not None:
+            retry = next(self._remaining_fill_delays, None)
+            if retry is not None:
                 try:
                     loop = asyncio.get_running_loop()
                 except RuntimeError:
                     return  # Synchronous callers retain the ordinary clock poll.
+                index, delay = retry
+                if (index == 0 and fill_received_ns == self._last_confirmation_requested_ns
+                        and isinstance(scope, tuple) and len(scope) == 3 and scope[1] in (TradeType.BUY, TradeType.SELL)
+                        and self.throttler.execute_task(CONSTANTS.OKX_BALANCE_PATH).has_capacity_for(2)):
+                    delay = self.wallet_evidence.first_fill_retry_delay(self, fill_received_ns, delay)
                 self._fill_retry = loop.call_later(delay, self._retry_fill_confirmation, self._poll_notifier)
 
     def can_refresh_spot_quotes(self) -> bool:

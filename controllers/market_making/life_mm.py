@@ -1141,8 +1141,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 now = time.monotonic_ns()
                 for entry in entries:
                     self._spot_fill_priority.pop((entry.side, entry.level_id), None)
-                    if self._requote is not None and self._requote.rebuilding(now):
-                        self._requote.queued(entry.side, now, level_id=entry.level_id)
+                if self._requote is not None and self._requote.rebuilding(now):
+                    self._requote.queued_batch(entries, now)
                 self._prefetch_spot_wallet(create_queued=True)
 
     def _remember_spot_fill(self, config):
@@ -1267,7 +1267,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if retention is not None and retention.retained_sell_peers:
                 wallet_timing = dict(wallet_timing or {}, wallet_retained_sell_peers=retention.retained_sell_peers)
             stopped = {action.executor_id for action in actions}
-            handoffs = self._wallet_fill_handoffs(executors, stopped | waiting)
+            # A completed entry may have started shutdown before the wallet
+            # withdrawal. Its level is still occupied until checkpoint publication.
+            retiring = {e.id for e in executors if e.status == RunnableStatus.SHUTTING_DOWN and _filled_entry(e)}
+            handoffs = self._wallet_fill_handoffs(executors, stopped | waiting | retiring)
             if stages:
                 handoffs.update(key for key in stopped if stages.get(key) == 'fill_handoff')
             if stopped_handoffs := handoffs & stopped:
@@ -2243,14 +2246,20 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def _stage_spot_depth(self, connector, actions):
         """Rebuild deferred levels from fresh inputs as the last batch opens."""
         pending = {TradeType.BUY: 0, TradeType.SELL: 0}
+        pending_creates = {}
         for row in self.executors_info:
             if not row.is_active or row.status == RunnableStatus.SHUTTING_DOWN:
                 continue
             ids = (row.custom_info or {}).get('order_ids')
             # The report immediately after executor creation can precede
             # place_open_order. Count that turn too, before a tracker ID exists.
-            if self._acknowledged_entry(connector, row.config, ids) is None:
+            order = self._acknowledged_entry(connector, row.config, ids, include_pending=True)
+            if order is None or order.current_state in (OrderState.PENDING_CREATE, OrderState.PENDING_CANCEL):
                 pending[row.config.side] += 1
+                if (order is not None and order.current_state == OrderState.PENDING_CREATE
+                        and ids == [order.client_order_id] and not order.executed_amount_base and not order.order_fills
+                        and row.id == row.config.id and row.id not in self._stops_requested):
+                    pending_creates[row.config.side] = row.id
         limit = self._spot_depth_limit
         if limit is None or not self.executors_info:
             rechecked = getattr(connector, 'recent_wallet_recheck', None)
@@ -2260,6 +2269,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         # A stalled side cannot monopolize the writer. Allow the other
         # side one entry even if the previous burst filled every slot.
         if not room and any(not pending[a.executor_config.side] for a in actions):
+            room = 1
+        # Both sides can reopen while the filled entry still owns its level.
+        # Once retired, let that one admitted replacement join the pair within
+        # the normal writer bound. Ordinary depth still waits for an ACK.
+        if (not room and limit == 2 and MAX_READY_SENDS > limit and all(count == 1 for count in pending.values())
+                and self._inventory_floor is None and self._requote is not None and len(actions) == 1
+                and self._requote.follows_opening_pair(actions[0].executor_config, time.monotonic_ns(), pending_creates)):
             room = 1
 
         if len(actions) <= room:

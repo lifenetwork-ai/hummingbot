@@ -11,6 +11,7 @@ from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.submission_admission import MAX_READY_SENDS
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
+from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
 
 
@@ -312,6 +313,67 @@ async def test_fill_priority_does_not_survive_expiry_or_session_revocation(monke
     first = await state.run()
     assert first[0].executor_config.level_id == 'buy_0'
     assert not controller._spot_fill_priority
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', ['covered', 'disputed_again', 'peer_unproved', 'already_retiring',
+                                  'peer_cancelling', 'different_wave', 'outside_turn'])
+async def test_checkpoint_during_peer_rebuild(monkeypatch, side, case):
+    """The first BUY and SELL are still awaiting ACK when the fill checkpoint retires."""
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+    from test.hummingbot.strategy_v2.controllers.test_spot_wallet_retention import use_wallet_clock
+
+    from hummingbot.strategy_v2.utils.mm_admission import SpotRequotePacing
+
+    state = await ladder(monkeypatch, buys=3, depth=3, full_ladder=True)
+    c = state.controller
+    now = state.wallet.balance_snapshot.read_started_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    state.connector.recent_wallet_recheck = state.wallet.recent_wallet_recheck
+    completed, peer, _ = [x for x in state.levels if x.order.trade_type == side]
+    order = completed.order
+    assert fill(order, '821', order.amount)
+    order.current_state = OrderState.FILLED
+    del state.connector.in_flight_orders[order.client_order_id]
+    if case == 'peer_unproved':
+        peer.order.current_state = OrderState.PENDING_CANCEL
+    await state.dispute(frame_offset=200)
+    if case == 'already_retiring':
+        completed.executor._status = RunnableStatus.SHUTTING_DOWN
+    c.executors_info = [level.executor.executor_info for level in state.levels]
+    stops = c.stop_quote_actions(reason='account_balance_unavailable')
+    assert len(stops) == (5 if case == 'already_retiring' else 6)
+    assert not c.create_actions_proposal()
+    # The wallet recovers before the filled executor's checkpoint is published.
+    state.connector.in_flight_orders.clear()
+    state.levels[:] = [completed]
+    completed.executor._status = RunnableStatus.SHUTTING_DOWN
+    now += 60_000_000
+    await read_wallet(state.wallet, state.stamp + 300, *state.rows)
+    state.sync()
+    wave = await state.run()
+    assert {a.executor_config.side for a in wave} == {TradeType.BUY, TradeType.SELL}
+    assert len(wave) == 2
+    assert completed.executor.config.level_id not in {a.executor_config.level_id for a in wave}
+    if case == 'different_wave':
+        wave[0].executor_config.id = 'unrelated-entry'
+    entries = [pending(monkeypatch, state, action) for action in wave]
+    assert not await state.run()
+    state.levels.remove(completed)
+    now += SpotRequotePacing.INTERVAL_NS if case == 'outside_turn' else 95_000_000
+    if case == 'disputed_again':
+        await state.dispute(frame_offset=400)
+    elif case == 'peer_cancelling':
+        entries[0].order.current_state = OrderState.PENDING_CANCEL
+    replacements = [a for a in await state.run() if isinstance(a, CreateExecutorAction)]
+    if case not in ('covered', 'already_retiring'):
+        assert not replacements
+        return
+    assert [a.executor_config.level_id for a in replacements] == [completed.executor.config.level_id], c.quote_diagnostics
+    pending(monkeypatch, state, replacements[0])
+    now += SpotRequotePacing.INTERVAL_NS
+    assert not await state.run()
 
 
 @pytest.mark.asyncio
