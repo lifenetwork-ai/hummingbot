@@ -582,15 +582,26 @@ class SpotOutflowGuard:
             return BuyObligations()
         return BuyObligations(ObligationState.PROVED_ZERO, ZERO, ZERO, None)
 
-    def _reserved_cancellations(self, connector, retired_buys, inventory_headroom):
-        """Include detached BUYs in both caps while REST confirms their zero-fill cancellations."""
+    def _reserved_cancellations(self, connector, orders, retired_buys, inventory_headroom):
+        """Charge each zero-fill BUY once across the native cancellation commit."""
         if inventory_headroom is None or not inventory_headroom.is_finite():
             return None
         canceled = []
+        resident = {order.client_order_id: order for order in orders}
         for key in self.terminal_pending:
             _, order = self.orders.get(key, (None, None))
-            if (order is None or order.client_order_id != key or key in connector.in_flight_orders
-                    or order.current_state != OrderState.CANCELED):
+            if order is None or order.client_order_id != key:
+                return None
+            if key in connector.in_flight_orders:
+                # Prefetch runs under the event lock before the recorder
+                # detaches this order. Its executor still charges both caps.
+                if (resident.get(key) is not order or connector.in_flight_orders[key] is not order
+                        or (retired_buys and key in retired_buys)
+                        or order.current_state not in (OrderState.OPEN, OrderState.PENDING_CANCEL)
+                        or not self._recording_empty_cancel(connector, order)):
+                    return None
+                continue
+            if order.current_state != OrderState.CANCELED:
                 return None
             evidence = getattr(order, '_recovery_evidence', None)
             if evidence is None or not evidence.matches_unfilled(order.exchange_order_id, OrderState.CANCELED):
@@ -661,7 +672,7 @@ class SpotOutflowGuard:
                 return None
         # Preview and dispatch stay blocked during reconciliation.
         elif self.terminal_pending:
-            canceled = self._reserved_cancellations(connector, retired_buys, inventory_headroom)
+            canceled = self._reserved_cancellations(connector, orders, retired_buys, inventory_headroom)
             if canceled is None:
                 return None
             orders = [*orders, *canceled]
@@ -705,11 +716,11 @@ class SpotOutflowGuard:
                 if (not isinstance(order.exchange_order_id, str) or not order.exchange_order_id.strip()
                         or not self._creation_matches(order, scope)):
                     return None
-                has_live_exposure |= order.current_state == OrderState.OPEN
+                has_live_exposure |= order.current_state == OrderState.OPEN and key not in self.terminal_pending
             elif (order.current_state != OrderState.PENDING_CREATE or key in self._recorded_creations
                   or (entry is None and not spot_create_awaiting_ack(connector, order, *scope))):
                 return None
-            if key not in self.terminal_pending or retired_buys and key in retired_buys:
+            if order.current_state != OrderState.CANCELED or retired_buys and key in retired_buys:
                 remaining -= hold.amount * hold.price
             if filled_buys:
                 wallet_cost += projection.required_quote(hold.amount, hold.price, hold.flat_fee)

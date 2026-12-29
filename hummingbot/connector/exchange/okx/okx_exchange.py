@@ -80,6 +80,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         self._remaining_fill_delays = iter(())
         self._pending_fill_checks = set()
         self._reading_fill_checks = frozenset()
+        self._resolved_reading_fill_checks = set()
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
     async def reconcile_swap_exposure(self, expected):
@@ -331,6 +332,11 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         # Only the controller's full two-currency check can retire this waiter.
         # Never clear the shared notifier: a full poll or wallet dispute may own it.
         key = (fill_received_ns, scope)
+        # A private frame can cover both currencies while a signed read is
+        # in flight. Keep the read batch intact for polling and admission.
+        if (key in self._reading_fill_checks and type(fill_received_ns) is int and fill_received_ns > 0
+                and isinstance(scope, tuple) and len(scope) == 3 and scope[1] in (TradeType.BUY, TradeType.SELL)):
+            self._resolved_reading_fill_checks.add(key)
         if key in self._pending_fill_checks:
             self._pending_fill_checks.remove(key)
             if not self._pending_fill_checks:
@@ -346,7 +352,9 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         # Share one bounded retry sequence across levels and the serial reader.
         new_fill = fill_received_ns > self._last_confirmation_requested_ns
         pending = self._fill_confirmation_pending
-        self._pending_fill_checks.add((fill_received_ns, scope))
+        key = (fill_received_ns, scope)
+        self._resolved_reading_fill_checks.discard(key)
+        self._pending_fill_checks.add(key)
         super().request_fill_confirmation(fill_received_ns)
         if new_fill:
             self._cancel_fill_retry()
@@ -382,6 +390,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
                 await refresh_account_balances(self, self._read_spot_wallet())
             finally:
                 self._reading_fill_checks = frozenset()
+                self._resolved_reading_fill_checks.clear()
 
     def _update_balance_from_details(self, balance_details: Dict[str, Any]):
         apply_balance_detail(self, balance_details)

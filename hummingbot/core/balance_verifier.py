@@ -462,17 +462,19 @@ class BalanceVerifier:
         overlap = faults['USDT'].signed_overlap if 'USDT' in faults else None
         pending_fill = (overlap is not None and bool(overlap.fill_checks)
                         or failure is None and pending_sell_mark(connector, faults, handoff))
-        if pending_fill:
-            # A disputed USDT mark plus an in-progress fill requires a
-            # signed base row and independent cover without the new proceeds.
+        require_peer_ack = overlap is not None and overlap.require_peer_ack
+        if pending_fill or require_peer_ack:
+            # Even a fill verified during this read needs independent base
+            # cover. Never count proceeds from an outstanding handoff.
             if (not self.trusted or not sell_costs_known or free is None
                     or self.signed_through_ms is None or self.snapshot.spot_cash_gaps.get(self.asset) != 0):
                 raise SpotRetentionDenied('fill_cover_unverified')
             base_free = min(self.spendable(spot=True, require_cash=True), _amount(self.available_equity))
             with localcontext() as context:
                 context.traps[Inexact] = True
-                sells_funded = reserved_base <= base_free - handoff.base_credit
-                free -= handoff.quote_credit
+                sells_funded = reserved_base <= base_free - (handoff.base_credit if pending_fill else 0)
+                if pending_fill:
+                    free -= handoff.quote_credit
         funded = False
         if check_buy_cover and free is not None and buy_notional:
             cost = committed_cost(inventory_cap - max(cash, equity))
@@ -480,7 +482,7 @@ class BalanceVerifier:
         # A local task cannot dispatch during the dispute. covers_sells has
         # already deducted any sub-lot excess from every free-balance floor.
         # A pending venue ACK still needs the stronger evidence below.
-        can_wait = failure is None and sells_funded and not pending_fill
+        can_wait = failure is None and sells_funded and not pending_fill and not require_peer_ack
         exact = can_wait and base_exact and (quote.trusted or (hold is not None and hold.exact))
         # A USDT residual alone need not revoke a sent cash SELL. Require
         # the same signed base row and enough free base to cover every
@@ -520,6 +522,7 @@ class BalanceVerifier:
                                   transport_buy_cover=can_wait and funded,
                                   transport_sell_cover=transport_sell_cover,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded,
+                                  require_peer_ack=require_peer_ack,
                                   buy_handoff_covered=pending_fill and handoff.base_credit > 0 and funded,
                                   sell_handoff_covered=pending_fill and handoff.quote_credit > 0 and sells_funded)
 

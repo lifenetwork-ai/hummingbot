@@ -512,3 +512,42 @@ It tested stale withdrawal and Stop separately and injected no fills.
 After deployment compare `proof_cancel_prefetch`, total outflow proof time,
 admission and final outflow waits, and `wallet_retained_sell_peers` against
 withdrawals per fill. Match profile and load, and count retries separately.
+
+## 2026-12-29 · Spot quote retention on Demo revision 00618-65h
+
+At 04:46:14.450 UTC one fill check overlapped a signed USDT dispute.
+The first difference between the two views was available equity. At
+04:46:14.468 the controller requested withdrawal of 20 levels. Order
+history for that second shows one completed SELL, nine canceled SELLs
+and ten canceled BUYs. At 04:46:37.927 the difference was equity alone
+and nine SELL peers survived. At 04:49:28.496 a similar equity dispute
+followed a fill handoff, but the controller requested all 20 withdrawals
+at 04:49:28.592. The logs establish the sequence. They omit the balances
+and the exact waiter state needed to prove which orders could safely stay.
+
+Local tests reproduce three distinct causes of unnecessary withdrawals.
+
+| Overlap | Required result |
+| --- | --- |
+| One SELL fills while available equity differs | Keep 19 acknowledged orders only when both cash views cover the full exposure including fees, excluding provisional credits. Insufficient quote cover withdraws the ten BUYs. |
+| Both currencies cover a fill during a signed read | Disregard only that completed check when assessing existing orders. A retry or another fill invalidates the decision. Poll scheduling and new orders still see the dispute. |
+| A zero-fill BUY cancellation awaits its database write | Keep nine BUY peers only while the order lock, zero-fill evidence, original terms, inventory and reservations agree. The canceled BUY remains fully charged until terminal proof completes. |
+
+The signed dispute still has its original 300 ms limit. A cash principal
+or available cash mismatch during a fill cannot use this exception.
+Stop takes priority. No extra exchange request or database write is needed.
+
+In one offline quote timing run, the ten levels per side reached durable
+OPEN 657.6 ms after the first proposal. The run verified one replacement
+per side, 550.4 ms for BUY and 723.8 ms for SELL from fill receipt to OPEN.
+All 25 submission batches were present. The separate rolling refresh
+scenario sampled both sides 148 times in 78.8 seconds with no missing
+side. Stale withdrawal and Stop both passed. These offline observations
+cannot establish a production latency improvement.
+
+After deployment compare multi-level withdrawals per fill and per
+cancellation, holding profile and ladder depth constant. Check
+`wallet_resolved_fill_checks` against `wallet_overlap_fill_checks` and
+`wallet_fault_cause`. Separate `ack_unverified` decisions from wallet
+timeouts and real shortfalls. Track two-sided coverage and time to
+replacement alongside cancellations.

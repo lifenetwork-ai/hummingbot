@@ -57,19 +57,25 @@ class SpotRetentionProof(NamedTuple):
     sells_funded: bool
     buy_handoff_covered: bool
     sell_handoff_covered: bool
+    require_peer_ack: bool
+
+    def needs_ack(self, *, buy):
+        return self.require_peer_ack or (not buy and self.sell_handoff_covered)
 
     def withdrawal_reason(self, *, buy, before_send, pending, scoped_transport, same_side_fill=False,
-                          sell_ack=False, comparison=None, versions=(None, None)):
+                          peer_ack=False, comparison=None, versions=(None, None)):
         reference = self.blocker(buy=buy, before_send=before_send, pending=pending, scoped_transport=scoped_transport,
-                                 same_side_fill=same_side_fill, sell_ack=sell_ack)
+                                 same_side_fill=same_side_fill, peer_ack=peer_ack)
         if isinstance(comparison, WalletComparison):
             comparison.observe(reference, WalletAction.KEEP, buy=buy, retention=self, before_send=before_send,
                                pending=pending, scoped_transport=scoped_transport, same_side_fill=same_side_fill,
-                               sell_ack=sell_ack, versions=versions)
+                               peer_ack=peer_ack, versions=versions)
         return reference
 
-    def blocker(self, *, buy, before_send, pending, scoped_transport, same_side_fill=False, sell_ack=False):
-        handoff_covered = self.buy_handoff_covered if buy else self.sell_handoff_covered and sell_ack
+    def blocker(self, *, buy, before_send, pending, scoped_transport, same_side_fill=False, peer_ack=False):
+        if self.require_peer_ack and not peer_ack:
+            return 'ack_unverified'
+        handoff_covered = self.buy_handoff_covered if buy else self.sell_handoff_covered and peer_ack
         if same_side_fill and (not handoff_covered or before_send or pending):
             return 'fill_pending'
         if scoped_transport and (self.transport_buy_cover if buy else self.transport_sell_cover):
@@ -113,13 +119,13 @@ class WalletDecision:
 
 
 def decide_wallet(action, *, buy, funds=None, retention=None, versions=(None, None), independent_sell=False,
-                  before_send=False, pending=False, scoped_transport=False, same_side_fill=False, sell_ack=False):
+                  before_send=False, pending=False, scoped_transport=False, same_side_fill=False, peer_ack=False):
     """Decide the wallet dependency only. No result grants transport or frees a hold."""
     if action is WalletAction.KEEP:
         if retention is None:
             return WalletDecision(action, buy, 'unverified_executor', ('reservation',), (None, None))
         blocker = retention.blocker(buy=buy, before_send=before_send, pending=pending, scoped_transport=scoped_transport,
-                                    same_side_fill=same_side_fill, sell_ack=sell_ack)
+                                    same_side_fill=same_side_fill, peer_ack=peer_ack)
         dependency = {'quote_balance_unverified': 'quote', 'base_balance_unverified': 'base'}.get(blocker, 'reservation')
         return WalletDecision(action, buy, blocker, (dependency,) if blocker else (), versions, retention.deadline_ns)
     if action not in (WalletAction.SIZE, WalletAction.SEND) or funds is None:

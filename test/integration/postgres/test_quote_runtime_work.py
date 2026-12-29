@@ -22,7 +22,7 @@ from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
 from hummingbot.core.okx_fill_proof import order_evidence
-from hummingbot.core.order_submission_guard import acknowledged_sell_peer, session_order_scope
+from hummingbot.core.order_submission_guard import acknowledged_spot_peer, session_order_scope
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
 from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import SubmissionAttempt
@@ -512,34 +512,43 @@ def _spot_executor(session, identity, side):
                 mm_session_id=session.id, mm_generation=session.generation)
 
 
-def test_sell_peer_uses_committed_ack_before_and_after_intent_pruning(native):
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_spot_peer_uses_committed_ack_before_and_after_intent_pruning(native, side):
     market, owner = native.market, native.owner
     scope = owner.mm_wallet_scope = (native.session.id, native.session.generation)
 
     async def exercise():
         for identity in ('first', 'second'):
-            executor = _spot_executor(native.session, identity, TradeType.SELL)
+            executor = _spot_executor(native.session, identity, side)
             with session_order_scope(*scope, level_id=identity, executor=executor):
-                await market._create_order(TradeType.SELL, identity, 'LIFE-USDT', Decimal(5), OrderType.LIMIT_MAKER, Decimal(10))
+                await market._create_order(side, identity, 'LIFE-USDT', Decimal(5), OrderType.LIMIT_MAKER, Decimal(10))
             if identity == 'first':
-                peer, entry = market.in_flight_orders[identity], SimpleNamespace(**executor)
+                peer, entry = market.in_flight_orders[identity], SimpleNamespace(**{**executor, 'side': side})
             assert owner.sent_intents == {identity}
             assert ('first' in owner.intent_scopes) == (identity == 'first')
-            assert acknowledged_sell_peer(market, peer, entry, scope)
+            assert acknowledged_spot_peer(market, peer, entry, scope)
         owner.mm_wallet_scope = (scope[0], scope[1] + 1)
-        assert not acknowledged_sell_peer(market, peer, entry, scope)
+        assert not acknowledged_spot_peer(market, peer, entry, scope)
         assert native.transport.call.await_count == 2
 
     native.loop.run_until_complete(exercise())
 
 
-@pytest.mark.parametrize('race', ['normal', 'pending_cancel', 'late_evidence', 'rollback', 'stop', 'no_native_proof', 'cancel_worker'])
+@pytest.mark.parametrize('race', ['normal', 'pending_cancel', 'late_evidence', 'rollback', 'stop', 'no_native_proof', 'cancel_worker',
+                                  'open_peer', 'pending_cancel_peer'])
 def test_buy_cancel_overlaps_reads_but_never_releases_before_durable_proof(native, race):
     market, guard = native.market, native.owner.spot_outflow
     tracker = market._order_tracker
     workers, reads = [], []
 
     async def exercise():
+        scope = native.session.id, native.session.generation
+        peer = None
+        if race in ('open_peer', 'pending_cancel_peer'):
+            with session_order_scope(*scope, level_id='peer', executor=_spot_executor(native.session, 'peer', TradeType.BUY)):
+                await market._create_order(TradeType.BUY, 'peer', 'LIFE-USDT', Decimal(2), OrderType.LIMIT_MAKER, Decimal(9))
+            peer = market.in_flight_orders['peer']
+        peer_cost = guard.projection.reserved()
         executor = None if race == 'no_native_proof' else _spot_executor(native.session, 'buy', TradeType.BUY)
         with session_order_scope(native.session.id, native.session.generation, level_id='buy', executor=executor):
             await market._create_order(TradeType.BUY, 'buy', 'LIFE-USDT', Decimal(2), OrderType.LIMIT_MAKER, Decimal(10))
@@ -548,8 +557,8 @@ def test_buy_cancel_overlaps_reads_but_never_releases_before_durable_proof(nativ
         assert order._managed_recovery_order is (executor is not None)
         detail = canceled_without_fills(order)
         before = guard.projection.reserved()
-        assert before > 0
-        if race == 'pending_cancel':
+        assert before > peer_cost
+        if race in ('pending_cancel', 'pending_cancel_peer'):
             order.current_state = OrderState.PENDING_CANCEL
         previous_state = order.current_state
         update = market._order_update_from_data(order, detail['data'][0])
@@ -584,6 +593,10 @@ def test_buy_cancel_overlaps_reads_but_never_releases_before_durable_proof(nativ
                 assert sorted(reads) == [('fills', previous_state), ('status', previous_state)]
                 assert not workers[0].done() and guard.projection.reserved() == before
                 assert guard.status()['reason_code'] == 'spot_outflow_reconciling'
+                if peer is not None:
+                    notional = order.amount * order.price + peer.amount * peer.price
+                    assert guard.retained_buy_cost(market, [order, peer], scope, notional, inventory_headroom=Decimal(0)) == before
+                    assert guard.projection.reserved() == before and 'buy' in guard.terminal_pending
                 with native.manager.get_new_session() as db:
                     assert db.get(Order, order.client_order_id).last_status == 'BuyOrderCreated'
                 if race == 'rollback':
@@ -612,11 +625,13 @@ def test_buy_cancel_overlaps_reads_but_never_releases_before_durable_proof(nativ
         if race == 'cancel_worker':
             assert workers[0].cancelled()
         else:
-            assert await asyncio.wait_for(workers[0], 3) is (race in ('normal', 'pending_cancel', 'no_native_proof'))
-        if race in ('normal', 'pending_cancel', 'no_native_proof'):
+            assert await asyncio.wait_for(workers[0], 3) is (peer is not None or race in ('normal', 'pending_cancel', 'no_native_proof'))
+        if peer is not None or race in ('normal', 'pending_cancel', 'no_native_proof'):
             assert sorted(name for name, _ in reads) == ['fills', 'status', 'status']
             assert reads[-1] == ('status', OrderState.CANCELED)
-            assert not guard.terminal_pending and not guard.projection.reserved()
+            assert not guard.terminal_pending and guard.projection.reserved() == peer_cost
+            if peer is not None:
+                assert guard.retained_buy_cost(market, [peer], scope, peer.amount * peer.price) == peer_cost > 0
         else:
             assert guard.projection.reserved() == before
             assert order.client_order_id in guard.terminal_pending

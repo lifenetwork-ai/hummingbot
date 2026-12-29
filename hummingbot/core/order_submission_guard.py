@@ -368,12 +368,13 @@ def spot_wallet_ack_key(owner, order, *, settled_scope=None):
             order.order_type, order.amount, order.price, order.creation_timestamp)
 
 
-def acknowledged_sell_peer(connector, order, entry, scope):
-    """Keep only a resting SELL whose original ACK still belongs to this owner and level."""
+def acknowledged_spot_peer(connector, order, entry, scope):
+    """Keep only a resting order whose original ACK still belongs to this owner and level."""
     owner = _spot_retention_owner(connector, *scope)
     ack = getattr(order, '_spot_wallet_ack', None)
     return (owner is not None and getattr(owner, 'mm_wallet_scope', None) == scope
-            and order.current_state == OrderState.OPEN and order.trade_type == TradeType.SELL
+            and order.current_state == OrderState.OPEN and order.trade_type in (TradeType.BUY, TradeType.SELL)
+            and entry is not None and entry.side == order.trade_type
             and not order.order_fills and not order.executed_amount_base and not order.executed_amount_quote
             and not (getattr(order, '_terminal_proof_active', False) or getattr(order, '_terminal_proof_pending', False)
                      or getattr(order, '_restored_fill_receipts_pending', False))

@@ -447,7 +447,7 @@ def observe_spot_quote_handoff(config, field, order_id=None, *, controller_id=No
 _WITHDRAWAL_POLICY = frozenset(('not_ready', 'candles_unavailable', 'defense_level', 'defense_limit', 'price_bounds',
                                 'spread_floor', 'fee_floor'))
 _WITHDRAWAL_CAUSES = frozenset(('quote_balance_unverified', 'base_balance_unverified', 'unverified_executor', 'quote_policy',
-                                'quote_refresh', 'fill_pending', 'pending_create', 'pending_cancel', 'partially_filled',
+                                'quote_refresh', 'ack_unverified', 'fill_pending', 'pending_create', 'pending_cancel', 'partially_filled',
                                 'entry_not_submitted', 'no_verified_quotes', 'entry_unverified', 'terminal_unverified'))
 
 

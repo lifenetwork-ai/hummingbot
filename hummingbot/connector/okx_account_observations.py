@@ -278,6 +278,8 @@ class _SignedOverlap:
     private_frame: _PrivateConflict | None = field(repr=False)
     fill_checks: frozenset = field(repr=False)
     consumed_checks: frozenset = field(repr=False)
+    resolved_checks: frozenset = field(repr=False)
+    require_peer_ack: bool
 
 
 class _OverlapReview(NamedTuple):
@@ -520,10 +522,12 @@ def _spot_hold_failure(live, detail, native_ms, started_ns):
         return 'amount_invalid'
 
 
-def _spot_fill_checks(connector, consumed=frozenset()):
+def _spot_fill_checks(connector, consumed=frozenset(), *, resolved=frozenset()):
     """Combine the in-flight and queued batches without treating either as settled."""
     reading = getattr(connector, '_reading_fill_checks', None)
-    checks = consumed.union(reading) if isinstance(reading, frozenset) else consumed
+    # Only a retention review may discount explicitly resolved checks from
+    # this read. Never discount a matching request queued for the next read.
+    checks = consumed.union(reading - resolved) if isinstance(reading, frozenset) else consumed
     if connector._fill_confirmation_pending:
         pending = getattr(connector, '_pending_fill_checks', None)
         if not isinstance(pending, set) or not pending:
@@ -556,14 +560,22 @@ def _signed_usdt_overlap(live, detail, native_ms, snapshot_ms):
         return deny('wallet_disputed')
     # Preserve both cash floors for the controller. A pending fill still
     # vetoes retention unless every waiter matches a proved handoff.
-    checks = _spot_fill_checks(live)
+    reading = getattr(live, '_reading_fill_checks', frozenset())
+    resolved = reading.intersection(getattr(live, '_resolved_reading_fill_checks', ()))
+    if resolved:
+        diagnostics['wallet_resolved_fill_checks'] = len(resolved)
+    checks = _spot_fill_checks(live, resolved=resolved)
     if checks is None:
-        return deny('fill_pending')
+        return deny('fill_scope_unknown')
     if checks:
         diagnostics['wallet_overlap_fill_checks'] = len(checks)
-        if (frame_ms is None or diagnostics['wallet_available_change'] != 'equity'
-                or any(scope is None for _, scope in checks)):
+    if checks or resolved:
+        if frame_ms is None or any(scope is None for _, scope in checks):
             return deny('fill_pending')
+        # Both views must agree on cash and available cash. A change in
+        # available equity can only lower the common floor used for KEEP.
+        if diagnostics['wallet_available_change'] not in ('equity', 'available_equity'):
+            return deny('fill_cash_changed')
     if not native_ms or row_ms != native_ms:
         return deny('currency_time_changed')
     # The high-water mark fences REST but may belong to a different currency
@@ -590,8 +602,9 @@ def _signed_usdt_overlap(live, detail, native_ms, snapshot_ms):
                                  tuple(private.items()))
     # A fill may have started this very read. Its queue entry disappears
     # when the HTTP call returns, but the account fence must still match.
-    consumed = live._reading_fill_checks if checks else frozenset()
-    proof = _SignedOverlap(native_ms, tuple(signed.items()), hold, frame, checks, consumed)
+    consumed = reading - resolved
+    require_peer_ack = bool(resolved) or bool(checks and diagnostics['wallet_available_change'] == 'available_equity')
+    proof = _SignedOverlap(native_ms, tuple(signed.items()), hold, frame, checks, consumed, resolved, require_peer_ack)
     return _OverlapReview(proof, None, diagnostics)
 
 
@@ -638,11 +651,23 @@ def spot_retention_faults(connector, base, snapshot, *, handoff=None):
         if (len(faults) != 1 or quote.retention_snapshot is not snapshot or not quote.retention_read_ns
                 or not quote.signed_dispute or quote.signed_confirmation is None):
             return None, 'signed_evidence_changed'
-        checks = quote.signed_overlap.fill_checks
-        if checks != _spot_fill_checks(connector, quote.signed_overlap.consumed_checks):
+        overlap = quote.signed_overlap
+        checks = overlap.fill_checks
+        if overlap.resolved_checks:
+            # A retired waiter cannot stand in for a later execution, even
+            # before that execution has requested its own signed poll.
+            pending = getattr(connector, '_mm_entry_fills', None)
+            if (pending or any(scope[0] != f'{base}-USDT' for _, scope in overlap.resolved_checks)):
+                return None, 'fill_scope_changed'
+        if checks != _spot_fill_checks(connector, overlap.consumed_checks):
             return None, 'fill_scope_changed'
-        if checks and (handoff is None or not checks <= handoff.checks or handoff.latest_ns > quote.received_ns):
-            return None, 'fill_pending'
+        if checks:
+            if handoff is None:
+                return None, 'fill_handoff_missing'
+            if not checks <= handoff.checks:
+                return None, 'fill_handoff_mismatch'
+            if handoff.latest_ns > quote.received_ns:
+                return None, 'fill_after_dispute'
         return {'USDT': quote}, None
     selected = {}
     failure = None
