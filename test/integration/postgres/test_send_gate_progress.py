@@ -14,7 +14,11 @@ from test.integration.postgres.test_ownership import (
     seed_sent_attempt,
 )
 from test.integration.postgres.test_performance import queries, report
-from test.integration.postgres.test_submission_admission_fairness import native as native_fixture, wait_for_sql_barrier
+from test.integration.postgres.test_submission_admission_fairness import (
+    native as native_fixture,
+    wait_for_sql_barrier,
+    wait_for_submission_event,
+)
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1449,10 +1453,25 @@ def test_send_marker_failure_never_reaches_transport_or_retries_an_uncertain_sen
     assert not owned.owner.lost
 
 
-def test_native_quote_remains_local_until_the_final_journal_write(native):
+async def _start_throttled_order(native, side, order_id):
+    """Pause after PostgreSQL intent persistence, before the final send fence."""
     entered, release = asyncio.Event(), asyncio.Event()
     rest, transport = assistant(Throttler(entered, release))
     rest._auth = native.market.authenticator
+    with (session_order_scope(native.session.id, native.session.generation),
+          patch.object(native.market._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest))):
+        task = asyncio.create_task(native.market._create_order(
+            side, order_id, 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
+        try:
+            await wait_for_submission_event('REST throttle', entered, task)
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+    return task, release, transport
+
+
+def test_native_quote_remains_local_until_the_final_journal_write(native):
     order_id = 'local-before-send'
     record = native.owner._record_send_attempt
     now = native.market.current_timestamp
@@ -1473,11 +1492,8 @@ def test_native_quote_remains_local_until_the_final_journal_write(native):
         return await record(*args)
 
     async def run():
-        with session_order_scope(native.session.id, native.session.generation):
-            task = asyncio.create_task(native.market._create_order(
-                TradeType.SELL, order_id, 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
+        task, release, transport = await _start_throttled_order(native, TradeType.SELL, order_id)
         try:
-            await asyncio.wait_for(entered.wait(), 2)
             order = native.market.in_flight_orders[order_id]
             assert order._managed_before_transport is True
             assert '_managed_before_transport' not in order.to_json()
@@ -1486,9 +1502,9 @@ def test_native_quote_remains_local_until_the_final_journal_write(native):
             release.set()
             await asyncio.wait_for(task, 2)
         transport.call.assert_awaited_once()
+        native.transport.call.assert_not_awaited()
 
-    with (patch.object(native.market._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest)),
-          patch.object(native.owner, '_record_send_attempt', side_effect=record_attempt) as gate):
+    with patch.object(native.owner, '_record_send_attempt', side_effect=record_attempt) as gate:
         native.loop.run_until_complete(run())
         gate.assert_awaited_once()
 
@@ -1777,54 +1793,56 @@ def test_cancel_after_dispatch_keeps_the_order_available_for_late_ack(native):
 
 @pytest.mark.parametrize('retirement', ['task_cancel', 'repeated_cancel', 'tracker_cancel', 'tracker_remove'])
 @pytest.mark.parametrize('waiting_at', ['throttle', 'final_queue'])
-def test_native_final_queue_resolves_proven_unsent_cancellation_and_retirement(native, retirement, waiting_at):
+def test_native_final_queue_resolves_proven_unsent_cancellation_and_retirement(native, retirement, waiting_at, monkeypatch):
     cancel_task = retirement in ('task_cancel', 'repeated_cancel')
-    entered, release = asyncio.Event(), asyncio.Event()
-    rest, transport = assistant(Throttler(entered, release))
+    writer = native.recorder.order_writes
+    acquire = writer.acquire
+    queued = {name: asyncio.Event() for name in ('tracker_update', 'final_authority', 'order_failure')}
+
+    async def observe_queue(**kwargs):
+        operation = kwargs.get('operation')
+        if writer.locked() and operation in queued:
+            queued[operation].set()
+        return await acquire(**kwargs)
 
     async def run():
-        with session_order_scope(native.session.id, native.session.generation):
-            task = asyncio.create_task(native.market._create_order(
-                TradeType.BUY, 'cancel-at-send', 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
-        async with asyncio.timeout(2):
-            await entered.wait()  # Intent exists; throttle still precedes the final fence.
-        await native.recorder.order_writes.acquire()
+        task, release, transport = await _start_throttled_order(native, TradeType.BUY, 'cancel-at-send')
         terminal = None
+        await writer.acquire()
         try:
+            monkeypatch.setattr(writer, 'acquire', observe_queue)
             if retirement == 'tracker_cancel':
                 terminal = native.market._order_tracker.process_order_update(OrderUpdate(
                     trading_pair='LIFE-USDT', update_timestamp=native.market.current_timestamp,
                     new_state=OrderState.CANCELED, client_order_id='cancel-at-send'))
-                await asyncio.sleep(0)  # Queue the earlier order update on the same writer as the final check.
+                await wait_for_submission_event('tracker cancellation', queued['tracker_update'], terminal, task)
             if waiting_at == 'final_queue':
                 release.set()
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
+                await wait_for_submission_event('final authority', queued['final_authority'], task)
             assert task in native.owner.submission_tasks and not native.owner.sent_intents
             transport.call.assert_not_awaited()
             if cancel_task:
                 task.cancel()
                 if retirement == 'repeated_cancel':
-                    await asyncio.sleep(0)  # Cancellation cleanup is waiting for the writer.
+                    await wait_for_submission_event('cancellation cleanup', queued['order_failure'], task)
                     task.cancel()
             elif retirement == 'tracker_remove':
                 native.market.stop_tracking_order('cancel-at-send')
         finally:
             release.set()
-            native.recorder.order_writes.release()
+            writer.release()
+            result, = await asyncio.gather(task, return_exceptions=True)
             if terminal is not None:
                 await terminal
-            result, = await asyncio.gather(task, return_exceptions=True)
         if cancel_task:
             assert isinstance(result, asyncio.CancelledError)
         else:
             assert result is None
         transport.call.assert_not_awaited()
-        await asyncio.sleep(0)
+        native.transport.call.assert_not_awaited()
         assert not native.owner.submission_tasks and not native.owner.transport_tasks
 
-    with patch.object(native.market._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest)):
-        native.loop.run_until_complete(run())
+    native.loop.run_until_complete(run())
     with native.manager.get_new_session() as db:
         order = db.get(Order, 'cancel-at-send')
         assert not order.creation_pending
@@ -1838,17 +1856,11 @@ def test_native_final_queue_resolves_proven_unsent_cancellation_and_retirement(n
 
 
 def test_cancel_during_throttle_retires_intent_before_sibling_admission(native):
-    entered, release = asyncio.Event(), asyncio.Event()
-    rest, transport = assistant(Throttler(entered, release))
-    rest._auth = native.market.authenticator
     identity = 'local-cancel-first'
 
     async def run():
+        waiting, release, transport = await _start_throttled_order(native, TradeType.BUY, identity)
         with session_order_scope(native.session.id, native.session.generation):
-            with patch.object(native.market._web_assistants_factory, 'get_rest_assistant', AsyncMock(return_value=rest)):
-                waiting = asyncio.create_task(native.market._create_order(
-                    TradeType.BUY, identity, 'LIFE-USDT', Decimal('5'), OrderType.LIMIT_MAKER, Decimal('10')))
-                await asyncio.wait_for(entered.wait(), 2)
             try:
                 await native.market._order_tracker.process_order_update(OrderUpdate(
                     'LIFE-USDT', native.market.current_timestamp, OrderState.CANCELED, identity))
@@ -1864,9 +1876,10 @@ def test_cancel_during_throttle_retires_intent_before_sibling_admission(native):
             finally:
                 release.set()
                 await asyncio.wait_for(waiting, 2)
+        native.transport.call.assert_awaited_once()
+        transport.call.assert_not_awaited()
 
     native.loop.run_until_complete(run())
-    transport.call.assert_not_awaited()
 
 
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])

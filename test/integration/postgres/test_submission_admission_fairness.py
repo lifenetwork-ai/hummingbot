@@ -372,6 +372,16 @@ async def wait_for_sql_barrier(reached, *tasks):
     return await _wait_for_submission_barrier('SQL', reached, *tasks)
 
 
+async def wait_for_submission_event(name, event, *tasks):
+    waiter = asyncio.create_task(event.wait())
+    try:
+        await _wait_for_submission_barrier(name, waiter, *tasks)
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+
+
 @contextmanager
 def _pause_intent_sql(native, matches, probe=None):
     """Signal the engine from the first matching SQL call without borrowing another recorder worker."""
