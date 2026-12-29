@@ -1,5 +1,6 @@
 """A live but incomplete stream uses native REST, committed fills and owner fences."""
 import asyncio
+import threading
 from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 from test.integration.postgres.test_automatic_recovery import managed_native as _managed_native, owned as _owned
@@ -389,6 +390,62 @@ def test_restored_page_rechecks_prior_receipts_once_before_batching_new_fills(ac
     assert not restored._restored_fill_receipts_pending
     assert restored.executed_amount_base == Decimal('.0009')
     assert len(statements) <= 15
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('rollback', [False, True])
+def test_spot_book_during_fill_commit_keeps_uncommitted_execution_out_of_ledger(owned, side, rollback):
+    from test.hummingbot.strategy_v2.controllers.test_quote_guard import book
+
+    from hummingbot.strategy_v2.utils.quote_guard import observe_market
+
+    with acknowledged_native(owned, False, side) as (context, exchange, order, raw, _):
+        bills = [dict(spot_bill(i, '.05'), ordId=raw['ordId'], side=raw['side']) for i in (1, 2)]
+        trades = [exchange._trade_update_from_fill(order, bill) for bill in bills]
+        before = order.to_json()
+        now = 1700000011
+        snapshot = book(timestamp=now)
+        committing = context.loop.create_future()
+        release = threading.Event()
+
+        def sample():
+            return observe_market(exchange, snapshot, order.trading_pair, now=now, max_age_seconds=10,
+                                  max_levels=5, max_orders=10)
+
+        def hold_commit(session):
+            if session.info.get('worker_order_owner') is context.owner:
+                context.loop.call_soon_threadsafe(committing.set_result, None)
+                assert release.wait(5)
+                if rollback:
+                    raise RuntimeError('rollback staged fills')
+
+        async def exercise():
+            assert sample().detail == 'inconsistent_own_depth'
+            task = asyncio.create_task(exchange._order_tracker.apply_trade_updates(order, trades))
+            try:
+                done, _ = await asyncio.wait((committing, task), timeout=5, return_when=asyncio.FIRST_COMPLETED)
+                assert committing in done and not task.done()
+                assert sample().market_mid == 100
+                assert order.to_json() == before
+                with context.manager.get_new_session() as db:
+                    assert db.query(TradeFill).count() == 0
+            finally:
+                release.set()
+                if rollback:
+                    with pytest.raises(RuntimeError, match='rollback staged fills'):
+                        await task
+                else:
+                    assert await task
+
+        event.listen(context.manager._session_cls, 'before_commit', hold_commit)
+        try:
+            context.loop.run_until_complete(exercise())
+        finally:
+            event.remove(context.manager._session_cls, 'before_commit', hold_commit)
+        assert order.executed_amount_base == (0 if rollback else order.amount)
+        assert sample().market_mid == (None if rollback else 100)
+        with context.manager.get_new_session() as db:
+            assert db.query(TradeFill).count() == (0 if rollback else 2)
 
 
 @pytest.mark.parametrize('failure', ['owner', 'commit'])

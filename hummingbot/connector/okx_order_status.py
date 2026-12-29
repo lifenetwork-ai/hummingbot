@@ -198,7 +198,7 @@ async def apply_order_event(connector, row, states, parse_fill, observe_cancel=N
         return
     if trade is not None:
         try:
-            if await tracker.apply_trade_update(trade) is False:
+            if await tracker.apply_trade_update(trade, venue_order=row) is False:
                 connector._poll_notifier.set()
                 return
         except Exception as error:

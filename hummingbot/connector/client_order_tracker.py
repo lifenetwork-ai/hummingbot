@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 from collections import defaultdict
+from contextlib import nullcontext
 from copy import copy
 from decimal import Decimal
 from itertools import chain
@@ -38,6 +39,7 @@ from hummingbot.core.okx_fill_proof import (
     check_fill_batch,
     matches_fill_order,
     record_spot_fill_receipt,
+    spot_fill_write,
 )
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.logger.logger import HummingbotLogger
@@ -368,7 +370,7 @@ class ClientOrderTracker:
         for offset in range(0, len(verified), FILL_PAGE_SIZE):
             page = verified[offset:offset + FILL_PAGE_SIZE]
             if recorder is not None and recorder.cleanup_operation_id is None:
-                if not await self._apply_recorded_page(recorder, order, page):
+                if not await self._apply_recorded_page(recorder, order, page, complete=complete):
                     return False
                 continue
             # Cleanup has per-fill transitions. SQLite publishes through the event listener.
@@ -382,7 +384,7 @@ class ClientOrderTracker:
                     missing_cleanup_receipts.discard(update.trade_id)
         return complete and all(u.trade_id in order.order_fills for u in verified)
 
-    async def apply_trade_update(self, update: TradeUpdate, *, restore_cleanup_receipt=False):
+    async def apply_trade_update(self, update: TradeUpdate, *, restore_cleanup_receipt=False, venue_order=None):
         if getattr(self._connector, 'name', None) not in OKX_CONNECTORS:
             return self.process_trade_update(update)
         order = self.fetch_fillable_order(update.client_order_id)
@@ -391,9 +393,11 @@ class ClientOrderTracker:
         recorder = service_recorder_for(self._connector)
         if recorder is None:
             return self.process_trade_update(update)
-        return await self._apply_recorded_page(recorder, order, (update,), restore_cleanup_receipt=restore_cleanup_receipt)
+        return await self._apply_recorded_page(recorder, order, (update,), restore_cleanup_receipt=restore_cleanup_receipt,
+                                               venue_order=venue_order)
 
-    async def _apply_recorded_page(self, recorder, order, page, *, restore_cleanup_receipt=False):
+    async def _apply_recorded_page(self, recorder, order, page, *, restore_cleanup_receipt=False, venue_order=None,
+                                   complete=True):
         """Live pushes and polls share the same lock order and post-wait validation."""
         identity = order.client_order_id
 
@@ -402,7 +406,10 @@ class ClientOrderTracker:
         def still_tracked():
             return self.fetch_fillable_order(identity) is order and matches_fill_order(order, page[0])
 
-        with recorder.native_order_activity() as owner:
+        # The public book can lose this order before either lock is acquired.
+        visibility = (spot_fill_write(self._connector, order, page, venue_order=venue_order)
+                      if complete and recorder.cleanup_operation_id is None else nullcontext())
+        with recorder.native_order_activity() as owner, visibility:
             async with self.order_event_lock(identity):
                 if not still_tracked():
                     return False
@@ -479,7 +486,8 @@ class ClientOrderTracker:
             self._raise_fill_conflict(recorder)
         checked = self._checked_fills(recorder, native or order, updates, strict=True)
         observed = spot_observation_start() if getattr(self._connector, 'name', None) == 'okx' else None
-        await self._persist_checked_trades(recorder, order, native, checked.unique, observed=observed)
+        with spot_fill_write(self._connector, native or order, checked.unique):
+            await self._persist_checked_trades(recorder, order, native, checked.unique, observed=observed)
 
     async def _persist_checked_trades(self, recorder, order, native, updates, *, observed=None):
         """Stage a detached tracker, commit its receipts, then publish only new executions."""

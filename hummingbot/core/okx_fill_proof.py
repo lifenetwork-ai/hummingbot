@@ -1,12 +1,13 @@
 """Shared execution checks for live OKX fills, signed proofs and restoration."""
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
 from hummingbot.connector.okx_account_observations import WALLET_RECHECK_WAIT_NS, venue_update_ms
 from hummingbot.connector.okx_order_status import matches_order_market, matches_tracked_order, valid_fill_price
-from hummingbot.connector.okx_order_terms import BASE_CURRENCY, OrderTerms, base_quantity
+from hummingbot.connector.okx_order_terms import BASE_CURRENCY, OrderTerms, base_quantity, valid_native_id
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode
 from hummingbot.core.data_type.in_flight_order import OrderState, TradeUpdate
 
@@ -395,21 +396,98 @@ def spot_fill_handoff_deadline(order):
     return deadline if _covered_spot_fill(order, evidence) else None
 
 
+def _full_execution_ms(connector, order, trades, venue_order):
+    """Only a complete, matching execution can explain the disappearance of a stable maker."""
+    try:
+        if (not valid_native_id(order.exchange_order_id)
+                or any(not valid_native_id(t.trade_id) or not matches_fill_order(order, t)
+                       or not t.fill_base_amount.is_finite() or t.fill_base_amount <= 0
+                       or t.fill_timestamp < order.creation_timestamp or not valid_fill_price(order, t.fill_price)
+                       for t in trades)
+                or sum(t.fill_base_amount for t in trades) != order.amount):
+            return None
+        stamp = max(round(t.fill_timestamp * 1000) for t in trades)
+        # WS applies the trade before processing the accompanying order status.
+        # A status update cannot renew the age of an old execution.
+        if venue_order is not None:
+            decode_order_progress(connector, order, venue_order, expected_state=OrderState.FILLED,
+                                  native_order_type='post_only')
+            if (venue_update_ms(venue_order) or 0) < stamp:
+                return None
+        return stamp
+    except (ValueError, TypeError, ArithmeticError, KeyError):
+        # Failure to qualify for visibility must never discard an execution.
+        return None
+
+
+@contextmanager
+def spot_fill_write(connector, order, trades, *, venue_order=None):
+    """Expose a full execution to the book while its writer waits, without changing the ledger."""
+    if (connector.name != 'okx' or order.order_type != OrderType.LIMIT_MAKER
+            or order.current_state != OrderState.OPEN or order.executed_amount_base or order.order_fills):
+        yield
+        return
+
+    # A concurrent read must not overwrite another writer or clear it on cancellation.
+    executions = {t.trade_id: t for t in trades}
+    stamp = _full_execution_ms(connector, order, trades, venue_order) if len(executions) == len(trades) else None
+    writes = getattr(order, '_spot_fill_writes', None)
+    if writes is None:
+        writes = order._spot_fill_writes = {}
+    token = object()
+    writes[token] = stamp, executions
+    try:
+        yield
+    finally:
+        del writes[token]
+        if not writes:
+            del order._spot_fill_writes
+
+
+def _writing_spot_full_fill_ms(order, writes, evidence, proof_ms):
+    pending = iter(writes.values())
+    stamp, trades = next(pending)
+    if (not stamp or order.order_fills or order.executed_amount_base
+            or not matches_fill_order(order, next(iter(trades.values())))):
+        return None
+    for other_stamp, other in pending:
+        if not other_stamp or other.keys() != trades.keys() or any(
+                not same_execution(trade, other[key]) for key, trade in trades.items()):
+            return None
+        stamp = min(stamp, other_stamp)
+    # A matching full status can be newer than the execution it confirms.
+    # Keep its existing visibility window, but still check the execution IDs.
+    if proof_ms is not None:
+        stamp = proof_ms
+    if stamp < order.last_venue_update_ms:
+        return None
+    if evidence is not None:
+        try:
+            evidence.require_progress(order.exchange_order_id, OrderState.FILLED, order.amount, updated_ms=stamp)
+            evidence.require_coverage(trades)
+        except (ProofRegressed, FillProofError):
+            return None
+    return stamp
+
+
 def pending_spot_full_fill_ms(order):
     """A visibility hint for the public book only. Never settles a fill or releases a hold."""
-    if (getattr(order, '_terminal_proof_active', False) is not True
-            and getattr(order, '_terminal_proof_pending', False) is not True):
+    writes = getattr(order, '_spot_fill_writes', None)
+    verifying = (getattr(order, '_terminal_proof_active', False) is True
+                 or getattr(order, '_terminal_proof_pending', False) is True)
+    if not (writes or verifying) or order.order_type != OrderType.LIMIT_MAKER:
         return None
     evidence = getattr(order, '_recovery_evidence', None)
-    if not isinstance(evidence, OrderEvidence) or evidence.conflicts or evidence.unresolved_ids:
+    if evidence is not None and (not isinstance(evidence, OrderEvidence) or evidence.conflicts or evidence.unresolved_ids):
         return None
-    latest = evidence.latest
-    if (latest and latest.state == OrderState.FILLED and order.order_type == OrderType.LIMIT_MAKER
+    proof_ms = None
+    latest = evidence.latest if verifying and evidence is not None else None
+    if (latest and latest.state == OrderState.FILLED
             and latest.exchange_id == order.exchange_order_id and latest.exchange_id
             and latest.filled == evidence.minimum == order.amount and evidence.observed_total <= order.amount
             and latest.updated_ms >= max(order.last_venue_update_ms, int(order.creation_timestamp * 1000))):
-        return latest.updated_ms
-    return None
+        proof_ms = latest.updated_ms
+    return _writing_spot_full_fill_ms(order, writes, evidence, proof_ms) if writes else proof_ms
 
 
 def order_evidence(order):

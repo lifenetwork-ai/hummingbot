@@ -694,3 +694,43 @@ with no missing sequences or dropped batches. One BUY replacement took
 833 ms and one SELL replacement took 615 ms from fill receipt to OPEN.
 One sample per side cannot establish a latency trend. These targeted
 runs do not cover the full release suite.
+
+## 2026-12-29 · Fill receipt before terminal proof on Demo revision 00621-df7
+
+Between 09:36:49 and 10:06:49 UTC, four `inconsistent_own_depth`
+withdrawals covered 23 distinct Spot orders. Five SELLs completed and
+18 orders were cancelled. Each group included one execution that the
+tracker had received but had yet to commit. Approximate timings use the
+submission diagnostics clock mapped to the Cloud Run log timestamp.
+
+| Withdrawal (UTC) | Orders | Receipt to withdrawal | Withdrawal to commit |
+| --- | ---: | ---: | ---: |
+| 09:52:29.783 | 5 | 4 ms | 48 ms |
+| 10:01:07.391 | 6 | 90 ms | 19 ms |
+| 10:05:06.353 | 6 | 17 ms | 23 ms |
+| 10:06:06.560 | 6 | 63 ms | 39 ms |
+
+A WebSocket execution waits for persistence before forwarding its order
+status. The earlier terminal-proof check could therefore see an OPEN
+order without knowing why the public quantity had disappeared. The
+[tracker tests](../../test/hummingbot/strategy_v2/controllers/test_spot_fill_visibility.py)
+hold the writer before lock acquisition and during persistence. A
+correlated full fill can explain missing depth only for its own order.
+The guard still subtracts the entire size. A conflicting execution,
+rollback or cancelled writer cannot grant a lasting exemption. The
+[PostgreSQL test](../../test/integration/postgres/test_pending_cancel_polling.py)
+checks the ledger from a separate session while commit is blocked.
+
+A local replay used the observed order prices, quantities and relative
+event order with synthetic book depth and execution messages. Both
+REST and WebSocket replays failed for all four groups on `1f9151c27`.
+The patched guard accepted all eight observations and rejected all
+eight controls with an additional working BUY missing. The original
+public book and raw venue messages were unavailable. Recheck withdrawal
+groups against fill timestamps after deployment to measure live impact.
+
+The final local run passed 8,243 selected unit tests and 32 focused
+PostgreSQL cases. Both `quote-guards` and `quote-timing` passed offline
+on manifest `sha256:a0a929490a91…`. All 27 exported submission batches
+were contiguous. Receipt to OPEN took 363 ms for one BUY and 273 ms
+for one SELL. These two simulated fills do not measure Demo latency.
