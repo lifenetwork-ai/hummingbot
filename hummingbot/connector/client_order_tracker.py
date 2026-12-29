@@ -403,7 +403,7 @@ class ClientOrderTracker:
             return self.fetch_fillable_order(identity) is order and matches_fill_order(order, page[0])
 
         with recorder.native_order_activity() as owner:
-            async with self._order_event_lock(identity):
+            async with self.order_event_lock(identity):
                 if not still_tracked():
                     return False
                 checked = self._checked_fills(recorder, order, page)
@@ -437,7 +437,8 @@ class ClientOrderTracker:
     def fetch_updatable_order(self, identity: str) -> Optional[InFlightOrder]:
         return self._lost_orders.get(identity) or self._in_flight_orders.get(identity)
 
-    def _order_event_lock(self, identity):
+    def order_event_lock(self, identity):
+        """Serialize one order's fills, status changes and read-only settlement checks."""
         lock = self._order_event_locks.get(identity)
         if lock is None:
             lock = self._order_event_locks[identity] = asyncio.Lock()
@@ -712,7 +713,7 @@ class ClientOrderTracker:
         ack = (spot_observation_start() if getattr(self._connector, 'name', None) == 'okx'
                and update.new_state in (OrderState.OPEN, OrderState.PARTIALLY_FILLED) else None)
         with recorder.native_order_activity() as owner:
-            async with self._order_event_lock(order.client_order_id):
+            async with self.order_event_lock(order.client_order_id):
                 terminal = update.new_state in (OrderState.CANCELED, OrderState.FILLED)
                 cleanup_terminal = terminal and recorder.cleanup_operation_id is not None
                 venue_order = (update.misc_updates or {}).get('venue_order')

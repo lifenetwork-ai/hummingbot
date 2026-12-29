@@ -605,8 +605,35 @@ class SpotOutflowGuard:
             canceled.append(order)
         return canceled
 
+    def _handoff_buy_debit(self, connector, order, scope):
+        """Price a full BUY against the wallet even after its hold moves to net outflow."""
+        key = order.client_order_id
+        projection = self.projection
+        hold = projection.reservations.get(key)
+        registered, original = self.orders.get(key, (None, None))
+        if (order.trade_type != TradeType.BUY or order.order_type != OrderType.LIMIT_MAKER
+                or order.trading_pair != projection.pair or order.executed_amount_base != order.amount
+                or not 0 < len(order.order_fills) <= MAX_ORDER_FILLS):
+            return None
+        flat = self._flat_fee(connector, order)
+        if registered is not None:
+            if (registered is not connector or original is not order or not self._creation_matches(order, scope)
+                    or hold is None or (hold.amount, hold.price, hold.flat_fee) != (order.amount, order.price, flat)):
+                return None
+        elif (order.current_state != OrderState.FILLED or key in self.terminal_pending
+              or hold is not None and hold.terminal_amount != order.amount):
+            return None
+
+        debit = ZERO
+        for identity, trade in order.order_fills.items():
+            saved = committed_fill_receipt(projection, connector, order, identity, trade)
+            if saved is None:
+                return None
+            debit += Decimal(saved[2])
+        return max(debit, projection.required_quote(order.amount, order.price, flat))
+
     def retained_buy_cost(self, connector, orders, scope, buy_notional, *, local_entries=None,
-                          retired_buys=None, inventory_headroom=None):
+                          retired_buys=None, inventory_headroom=None, filled_buys=()):
         """Read-only cost of resident orders. Never admit, acknowledge or reserve an order here."""
         projection = self.projection
         if (not orders or projection is None or self.reason_code or self.initializing or self.terminal_failures
@@ -617,8 +644,23 @@ class SpotOutflowGuard:
         local_cost = ZERO
         seen = set()
         has_live_exposure = False
+        # A fill handoff may protect only acknowledged, unfilled peers. Do
+        # not mix it with pending creates or independent cancellation proofs.
+        wallet_cost = ZERO
+        if filled_buys:
+            if local_entries or retired_buys or any(o.current_state != OrderState.OPEN for o in orders):
+                return None
+            for filled in filled_buys:
+                debit = self._handoff_buy_debit(connector, filled, scope)
+                if debit is None or filled.client_order_id in seen:
+                    return None
+                seen.add(filled.client_order_id)
+                remaining -= filled.amount * filled.price
+                wallet_cost += debit
+            if not self.terminal_pending.keys() <= seen or not projection.future_costs.keys() <= seen:
+                return None
         # Preview and dispatch stay blocked during reconciliation.
-        if self.terminal_pending:
+        elif self.terminal_pending:
             canceled = self._reserved_cancellations(connector, retired_buys, inventory_headroom)
             if canceled is None:
                 return None
@@ -669,6 +711,15 @@ class SpotOutflowGuard:
                 return None
             if key not in self.terminal_pending or retired_buys and key in retired_buys:
                 remaining -= hold.amount * hold.price
+            if filled_buys:
+                wallet_cost += projection.required_quote(hold.amount, hold.price, hold.flat_fee)
+        if filled_buys:
+            # The cap already charges each fill as reserved or spent. The
+            # wallet must independently cover every original debit exactly once.
+            if (not has_live_exposure or remaining != ZERO or not self.orders.keys() <= seen
+                    or not projection.reservations.keys() <= seen or not projection.within_limit()):
+                return None
+            return wallet_cost
         # The projection already charges fees and all live BUY reservations.
         # Also charge any unmatched proposal budget while it drains.
         return projection.covered_reservation(remaining + local_cost) if has_live_exposure and remaining >= ZERO else None
@@ -998,6 +1049,11 @@ class SpotOutflowGuard:
         self.terminal_stages[client_id] = 'fill_coverage'
         if total != expected_amount or not evidence.covered_by(fills):
             raise ValueError("Terminal cumulative fills are incomplete")
+        # A complete REST page can race the same durable native receipt as
+        # a lagging page. Reuse it only after validating both concurrent reads.
+        # Partial fills, cancellations and cutovers still require the second GET.
+        if await committed_during_read():
+            return _COMMITTED_FULL_FILL
         self.terminal_stages[client_id] = 'order_recheck'
         with _proof_stage(timing, 'proof_recheck_us'):
             final = order_status_data(await read(connector._request_order_update, order))
@@ -1041,6 +1097,67 @@ class SpotOutflowGuard:
                            reason_code='verified' if verified else 'unverified',
                            scope='cutover' if apply_terminal else 'outflow', **timing))
 
+    def _committed_empty_cancel(self, recorder, connector, order):
+        # Only a live, cached cancellation that has already passed the native
+        # recorder can finish without a write. Never use this for cutover.
+        key = order.client_order_id
+        hold = self.projection.reservations.get(key)
+        return (getattr(order, '_managed_recovery_order', False) is True
+                and order.current_state == OrderState.CANCELED
+                and not (order.order_fills or order.executed_amount_base or order.executed_amount_quote)
+                and self.owner.spot_outflow is self and self.owner.allow_new_orders
+                and not self.owner.automatic_recovery.active and recorder.cleanup_operation_id is None
+                and not self.reason_code and not self.projection.reason()
+                and hold is not None and not hold.committed and not hold.seen and hold.terminal_amount is None
+                and key not in self.projection.future_costs and key in self.terminal_pending
+                and self._creation_matches(order) and connector._settled_cache_entry(order) is True
+                and connector._order_tracker.fetch_updatable_order(key) is None
+                and order_evidence(order).matches_unfilled(order.exchange_order_id, OrderState.CANCELED))
+
+    async def _verify_committed_cancel(self, recorder, connector, order, snapshot):
+        # REST status/fills/status is complete. Join any native writer for this
+        # order only, then revalidate after the final await. No persistence here.
+        with recorder.native_order_activity() as owner:
+            async with connector._order_tracker.order_event_lock(order.client_order_id):
+                await self._check_terminal_identity(connector, order)
+                recorder.require_native_order_owner(connector, self.owner)
+                recorder.sql_manager.assert_persistence_healthy()
+                return (owner is self.owner and order_evidence(order).snapshot == snapshot
+                        and self._committed_empty_cancel(recorder, connector, order))
+
+    async def _persist_terminal_evidence(self, recorder, connector, order, first, proved_fills, snapshot):
+        client_id = order.client_order_id
+        async with recorder.native_order_write(connector, operation='outflow_terminal_proof'):
+            await self._check_terminal_identity(connector, order)
+            if order_evidence(order).snapshot != snapshot:
+                return False
+            if not self._creation_matches(order):
+                created = BuyOrderCreatedEvent(
+                    timestamp=int(first["uTime"]) / 1000, type=order.order_type, trading_pair=order.trading_pair,
+                    amount=order.amount, price=order.price, order_id=client_id, creation_timestamp=order.creation_timestamp,
+                    exchange_order_id=order.exchange_order_id,
+                )
+                cancelled = await recorder.persist_order_update(
+                    connector, [(MarketEvent.BuyOrderCreated, created)], dict(connector.tracking_states),
+                )
+                recorder.finish_recorded_order_creation(connector, created)
+                if cancelled is not None:
+                    raise cancelled
+            pending_fills = []
+            for fill in proved_fills:
+                native = order.order_fills.get(fill.trade_id)
+                # Websocket order updates may carry a different timestamp
+                # from REST fills. The recorder deduplicates the execution
+                # identity and economics while preserving the committed time.
+                if not (native is not None
+                        and native._replace(fill_timestamp=fill.fill_timestamp, is_taker=fill.is_taker) == fill
+                        and committed_fill_receipt(self.projection, connector, order, fill.trade_id, fill) is not None):
+                    pending_fills.append(fill)
+            if pending_fills:
+                await connector._order_tracker.persist_proved_trades(recorder, order, pending_fills)
+            recorder.sql_manager.assert_persistence_healthy()
+            return True
+
     async def _record_terminal_proof(self, recorder, connector, order, proof, apply_terminal, timing):
         from hummingbot.core.automatic_recovery import require_applied_order_proof
 
@@ -1048,35 +1165,12 @@ class SpotOutflowGuard:
         first, final, proved_fills, total, snapshot = proof
         self.terminal_stages[client_id] = 'recording'
         with _proof_stage(timing, 'proof_record_us'):
-            async with recorder.native_order_write(connector, operation='outflow_terminal_proof'):
-                await self._check_terminal_identity(connector, order)
-                if order_evidence(order).snapshot != snapshot:
+            if (not apply_terminal and not proved_fills and total == ZERO
+                    and self._committed_empty_cancel(recorder, connector, order)):
+                if not await self._verify_committed_cancel(recorder, connector, order, snapshot):
                     return False
-                if not self._creation_matches(order):
-                    created = BuyOrderCreatedEvent(
-                        timestamp=int(first["uTime"]) / 1000, type=order.order_type, trading_pair=order.trading_pair,
-                        amount=order.amount, price=order.price, order_id=client_id, creation_timestamp=order.creation_timestamp,
-                        exchange_order_id=order.exchange_order_id,
-                    )
-                    cancelled = await recorder.persist_order_update(
-                        connector, [(MarketEvent.BuyOrderCreated, created)], dict(connector.tracking_states),
-                    )
-                    recorder.finish_recorded_order_creation(connector, created)
-                    if cancelled is not None:
-                        raise cancelled
-                pending_fills = []
-                for fill in proved_fills:
-                    native = order.order_fills.get(fill.trade_id)
-                    # Websocket order updates may carry a different timestamp
-                    # from REST fills. The recorder deduplicates the execution
-                    # identity and economics while preserving the committed time.
-                    if not (native is not None
-                            and native._replace(fill_timestamp=fill.fill_timestamp, is_taker=fill.is_taker) == fill
-                            and committed_fill_receipt(self.projection, connector, order, fill.trade_id, fill) is not None):
-                        pending_fills.append(fill)
-                if pending_fills:
-                    await connector._order_tracker.persist_proved_trades(recorder, order, pending_fills)
-                recorder.sql_manager.assert_persistence_healthy()
+            elif not await self._persist_terminal_evidence(recorder, connector, order, first, proved_fills, snapshot):
+                return False
         if apply_terminal or getattr(order, '_managed_recovery_order', False):
             # Keep native fill-before-terminal ordering. The converter is the
             # connector's normal polling converter; it performs no second GET.

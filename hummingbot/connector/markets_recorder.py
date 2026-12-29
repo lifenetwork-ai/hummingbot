@@ -209,14 +209,17 @@ class MarketsRecorder:
             if not already_tracked:
                 owner.terminal_tasks.discard(task)
 
-    @asynccontextmanager
-    async def native_order_lock(self, market, owner, *, operation='tracker_update'):
+    def require_native_order_owner(self, market, owner):
         from hummingbot.core.order_submission_guard import SubmissionBlocked, active_guard
 
+        if (active_guard() is not owner or owner.engine is not self._sql_manager.engine
+                or self._shared_instance is not self or market not in self._markets):
+            raise SubmissionBlocked('The queued recorder event no longer belongs to the active owner.')
+
+    @asynccontextmanager
+    async def native_order_lock(self, market, owner, *, operation='tracker_update'):
         async with timed_submission_lock(self.order_writes.write(operation), 'tracker_recorder_wait_ms'):
-            if (active_guard() is not owner or owner.engine is not self._sql_manager.engine
-                    or self._shared_instance is not self or market not in self._markets):
-                raise SubmissionBlocked('The queued recorder event no longer belongs to the active owner.')
+            self.require_native_order_owner(market, owner)
             yield
 
     @asynccontextmanager

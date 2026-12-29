@@ -443,6 +443,66 @@ def test_truncated_terminal_proof_only_defers_the_affected_buy(owned, terminal_b
         assert not db.get(Order, 'b').creation_pending
 
 
+@pytest.mark.parametrize('race', [None, 'late_fill', 'unresolved', 'stop', 'wrong_guard', 'cache_evicted', 'pending_proof'])
+def test_committed_empty_cancel_does_not_queue_behind_an_unrelated_recorder_write(owned, race):
+    from hummingbot.connector.okx_account_poll import OKXAccountPolling
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    session, _ = setup(owned)
+    market = owned.market
+    guard = owned.owner.spot_outflow
+    tracker = market._order_tracker
+    order = buy(owned, session, amount='2')
+    tracker.start_tracking_order(order)
+    order.update_exchange_order_id('42')
+    market._order_update_from_data = MethodType(OkxExchange._order_update_from_data, market)
+    market._settled_cache_entry = MethodType(OKXAccountPolling._settled_cache_entry, market)
+    detail = canceled_without_fills(order)
+    market._request_order_update = AsyncMock(return_value=detail)
+    market._request_order_fills = AsyncMock(return_value={'code': '0', 'data': []})
+
+    async def exercise():
+        await tracker.process_order_update(OrderUpdate(
+            order.trading_pair, order.creation_timestamp, OrderState.OPEN, order.client_order_id, order.exchange_order_id))
+        order._managed_recovery_order = True
+        await tracker.process_order_update(market._order_update_from_data(order, detail['data'][0]))
+        assert market._settled_cache_entry(order) and guard._creation_matches(order)
+        assert order.client_order_id in guard.terminal_pending
+        market._request_order_update.reset_mock()
+        market._request_order_fills.reset_mock()
+        check = guard._check_terminal_identity
+
+        async def change_during_check(connector, item):
+            assert tracker.order_event_lock(item.client_order_id).locked()
+            await check(connector, item)
+            if race == 'late_fill':
+                order_evidence(item).minimum = Decimal('1')
+            elif race == 'unresolved':
+                order_evidence(item).unresolved_ids.add('2')
+            elif race == 'stop':
+                owned.owner.allow_new_orders = False
+            elif race == 'wrong_guard':
+                owned.owner.spot_outflow = None
+            elif race == 'cache_evicted':
+                tracker._cached_orders.pop(item.client_order_id)
+            elif race == 'pending_proof':
+                item._terminal_proof_pending = True
+
+        with patch.object(guard, '_check_terminal_identity', side_effect=change_during_check) as checked:
+            async with owned.recorder.native_order_write(market, operation='tracker_update'):
+                assert await asyncio.wait_for(guard.reconcile_terminal(), 3) is (race is None)
+            checked.assert_awaited_once()
+        assert market._request_order_update.await_count == 2
+        assert market._request_order_fills.await_count == 1
+        assert (order.client_order_id in guard.terminal_pending) is bool(race)
+        assert (order.client_order_id in guard.projection.reservations) is bool(race)
+        with owned.manager.get_new_session() as db:
+            assert db.get(Order, order.client_order_id).last_status == 'OrderCancelled'
+            assert db.query(TradeFill).count() == 0
+
+    owned.loop.run_until_complete(exercise())
+
+
 def test_slow_terminal_proof_does_not_delay_sibling_commit(owned, terminal_buys):
     guard = terminal_buys
     first_read, release_first, sibling_committed = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -992,6 +1052,42 @@ def test_terminal_fill_history_lag_rechecks_concurrent_recorder_commit(owned, ar
         assert guard.terminal_reason_code() == 'spot_outflow_terminal_fill_coverage'
     with owned.manager.get_new_session() as db:
         assert db.query(TradeFill).count() == int(arrival != 'missing')
+
+
+@pytest.mark.parametrize('case', ['matching', 'missing_commit', 'conflict', 'changed_owner'])
+def test_complete_rest_page_reuses_only_matching_concurrent_buy_commit(owned, case):
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    item, evt = fully_executed_buy(owned, commit=False)
+    guard = owned.owner.spot_outflow
+    stamp = str(int(evt.timestamp * 1000))
+    detail = dict(ordId=item.exchange_order_id, clOrdId='a', instId=item.trading_pair, side='buy',
+                  sz=str(item.amount), px=str(item.price), state='filled', accFillSz=str(item.amount),
+                  tdMode='cash', ordType='post_only', uTime=stamp)
+    fill = dict(tradeId='1', ordId=item.exchange_order_id, instId=item.trading_pair, side='buy',
+                fillSz=str(item.amount), fillPx=str(item.price), fee='-.000000573448', feeCcy='LIFE', ts=stamp)
+
+    async def page(*args, **kwargs):
+        if case != 'missing_commit':
+            owned.recorder._did_fill_order(MarketEvent.OrderFilled.value, owned.market, evt)
+        if case == 'conflict':
+            order_evidence(item).conflicts += 1
+        if case == 'changed_owner':
+            owned.owner.spot_outflow = None
+        return dict(code='0', data=[fill])
+
+    owned.market._request_order_update = AsyncMock(side_effect=[dict(code='0', data=[detail]), OSError('unavailable')])
+    owned.market._request_order_fills = AsyncMock(side_effect=page)
+    accepted = case == 'matching'
+    assert owned.loop.run_until_complete(guard.reconcile_terminal()) is accepted
+    assert owned.market._request_order_update.await_count == (1 if accepted else 2)
+    assert owned.market._request_order_fills.await_count == 1
+    assert ('a' in guard.terminal_pending) is not accepted
+    assert ('a' in guard.projection.reservations) is not accepted
+    if accepted:
+        assert guard.projection.net == item.amount * item.price
+        with owned.manager.get_new_session() as db:
+            assert db.query(TradeFill).count() == 1
 
 
 def test_committed_full_buy_avoids_rest_while_projection_clock_catches_up(owned):

@@ -55,15 +55,21 @@ class SpotRetentionProof(NamedTuple):
     quote_disputed: bool
     committed_buys_funded: bool
     sells_funded: bool
+    buy_handoff_covered: bool
 
-    def withdrawal_reason(self, *, buy, before_send, pending, scoped_transport, comparison=None, versions=(None, None)):
-        reference = self.blocker(buy=buy, before_send=before_send, pending=pending, scoped_transport=scoped_transport)
+    def withdrawal_reason(self, *, buy, before_send, pending, scoped_transport, same_side_fill=False,
+                          comparison=None, versions=(None, None)):
+        reference = self.blocker(buy=buy, before_send=before_send, pending=pending, scoped_transport=scoped_transport,
+                                 same_side_fill=same_side_fill)
         if isinstance(comparison, WalletComparison):
             comparison.observe(reference, WalletAction.KEEP, buy=buy, retention=self, before_send=before_send,
-                               pending=pending, scoped_transport=scoped_transport, versions=versions)
+                               pending=pending, scoped_transport=scoped_transport, same_side_fill=same_side_fill,
+                               versions=versions)
         return reference
 
-    def blocker(self, *, buy, before_send, pending, scoped_transport):
+    def blocker(self, *, buy, before_send, pending, scoped_transport, same_side_fill=False):
+        if same_side_fill and not (buy and self.buy_handoff_covered and not before_send and not pending):
+            return 'fill_pending'
         if scoped_transport and (self.transport_buy_cover if buy else self.transport_sell_cover):
             return None
         if before_send:
@@ -105,12 +111,13 @@ class WalletDecision:
 
 
 def decide_wallet(action, *, buy, funds=None, retention=None, versions=(None, None), independent_sell=False,
-                  before_send=False, pending=False, scoped_transport=False):
+                  before_send=False, pending=False, scoped_transport=False, same_side_fill=False):
     """Decide the wallet dependency only. No result grants transport or frees a hold."""
     if action is WalletAction.KEEP:
         if retention is None:
             return WalletDecision(action, buy, 'unverified_executor', ('reservation',), (None, None))
-        blocker = retention.blocker(buy=buy, before_send=before_send, pending=pending, scoped_transport=scoped_transport)
+        blocker = retention.blocker(buy=buy, before_send=before_send, pending=pending, scoped_transport=scoped_transport,
+                                    same_side_fill=same_side_fill)
         dependency = {'quote_balance_unverified': 'quote', 'base_balance_unverified': 'base'}.get(blocker, 'reservation')
         return WalletDecision(action, buy, blocker, (dependency,) if blocker else (), versions, retention.deadline_ns)
     if action not in (WalletAction.SIZE, WalletAction.SEND) or funds is None:

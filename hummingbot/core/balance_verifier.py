@@ -517,7 +517,8 @@ class BalanceVerifier:
                                   independent_sell_cover=independent_sell_cover,
                                   transport_buy_cover=can_wait and funded,
                                   transport_sell_cover=transport_sell_cover,
-                                  quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded)
+                                  quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded,
+                                  buy_handoff_covered=pending_fill and handoff.base_credit > 0 and funded)
 
     def spendable(self, *, spot, require_cash=False, now=None, max_age=None):
         # The engine may further limit an asset. It may also expose margin

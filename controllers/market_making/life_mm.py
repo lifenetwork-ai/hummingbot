@@ -1793,16 +1793,18 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if not resident or matched != connector.in_flight_orders.keys():
                 return reject('unmatched_orders')
 
-            def committed_cost(inventory_headroom):
-                if TradeType.BUY in filled_sides or not reserved_buys:
-                    return None
-                return retained_spot_buy_cost(connector, reserved_buys, cfg.mm_session_id, cfg.mm_generation,
-                                              buy_notional, local_entries=local_buys, retired_buys=retired_buys,
-                                              inventory_headroom=inventory_headroom)
-
             handoff = None
             if handoffs and not other_fill and len(filled_sides) == 1:
                 handoff = spot_fill_handoff(connector, cfg.trading_pair, handoffs)
+            filled_buys = handoffs if handoff and TradeType.BUY in filled_sides else ()
+
+            def committed_cost(inventory_headroom):
+                if not reserved_buys or (TradeType.BUY in filled_sides and not filled_buys):
+                    return None
+                return retained_spot_buy_cost(connector, reserved_buys, cfg.mm_session_id, cfg.mm_generation,
+                                              buy_notional, local_entries=local_buys, retired_buys=retired_buys,
+                                              inventory_headroom=inventory_headroom, filled_buys=filled_buys)
+
             settled_ladder = settled_ladder and not filled_sides
             proof = base.spot_retention_proof(
                 connector, quote, reserved_base=reserved_sell, sell_costs_known=sell_costs_known, handoff=handoff,
@@ -1819,10 +1821,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 stage = stages.get(identity)
                 # Marker writes and unscoped requests still need exact holds.
                 pending = stage == 'recording_send' or stage in SPOT_ACK_STAGES
-                if side in filled_sides:
-                    withdrawals.setdefault(identity, 'fill_pending')
-                    continue
                 reason = proof.withdrawal_reason(
+                    same_side_fill=side in filled_sides,
                     buy=side == TradeType.BUY, before_send=stage == 'before_send', pending=pending,
                     scoped_transport=identity in scoped_transports and not filled_sides, comparison=comparison, versions=versions)
                 if reason:

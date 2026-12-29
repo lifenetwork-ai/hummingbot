@@ -1314,14 +1314,14 @@ def publish_peer_completion(state):
     state.connector._order_tracker.fetch_order.return_value = None
 
 
-async def wallet_mark_with_fills(monkeypatch, side, case):
+async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free='9900'):
     from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
 
     from hummingbot.core.data_type import in_flight_order
     from hummingbot.core.entry_fill_guard import EntryFillEvidence, retain_entry_fill
     from hummingbot.core.okx_fill_proof import order_evidence, record_spot_fill_receipt
 
-    state = await ladder(monkeypatch, buys=5, skew=True)
+    state = await ladder(monkeypatch, buys=buys, skew=True)
     guard = committed_buy_guard(state, monkeypatch)
     c, connector, wallet = state.controller, state.connector, state.wallet
     owner = state.levels[0].orchestrator
@@ -1335,7 +1335,7 @@ async def wallet_mark_with_fills(monkeypatch, side, case):
     pair = c.config.trading_pair
     base = state.rows[0]
     # Amounts are identical across transports except for equity and frozen cash.
-    free = '9900'
+    free = quote_free
     if case == 'short_without_credit':
         if side == TradeType.SELL:
             free = '55'  # Covers the ladder only if the pending SELL is credited.
@@ -1383,7 +1383,7 @@ async def wallet_mark_with_fills(monkeypatch, side, case):
                 record_spot_fill_receipt(order, order.order_fills[str(i + 1)])
             evidence = EntryFillEvidence.from_orders([order])
             retain_entry_fill(wallet, pair, order.trade_type, evidence)
-            other = peers[0].order.trade_type
+            other = TradeType.SELL if side == TradeType.BUY else TradeType.BUY
             scope = ('ETH-USDT' if case == 'foreign' else pair,
                      other if case == 'wrong_side' else order.trade_type, evidence.timestamp)
             wallet.request_fill_confirmation(evidence.received_ns + int(case == 'different_receipt'),
@@ -1427,6 +1427,75 @@ async def wallet_mark_with_fills(monkeypatch, side, case):
     connector._pending_fill_checks = wallet._pending_fill_checks
     connector._mm_entry_fills = wallet._mm_entry_fills
     return state, guard, peers, now, base, signed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'tracked', 'settled', 'released', 'two_fills', 'future', 'missing_receipt', 'wrong_fee', 'wrong_scope',
+    'missing_ack', 'pending_peer', 'unrelated_terminal', 'lost_owner', 'short_fees', 'inventory', 'expired',
+    'cap', 'changed_fence', 'restored', 'missing_hold', 'mixed', 'deadline', 'stop', 'same_cost',
+])
+async def test_signed_wallet_overlap_does_not_cascade_a_proved_fill_into_nine_buy_cancels(monkeypatch, case):
+    # The ten BUYs cost 99.45 before fees and 100.4445 including the allowance.
+    # A future receipt already charges its hold. Counting it twice would exceed 101.
+    scenario = {'released': 'settled', 'pending_peer': 'tracked'}.get(case, case)
+    free = {'short_fees': '99.5', 'same_cost': '101'}.get(case, '9900')
+    state, guard, _, now, _, _ = await wallet_mark_with_fills(
+        monkeypatch, TradeType.BUY, scenario, buys=5 if case == 'mixed' else 10, quote_free=free)
+    c, projection = state.controller, guard.projection
+    filled = [level.order for level in state.levels if level.order.order_fills]
+    for order in filled:
+        trade, = order.order_fills.values()
+        if case != 'missing_receipt':
+            projection.add_fill(dict(market='okx', symbol=order.trading_pair, order_id=order.client_order_id,
+                                     exchange_trade_id=trade.trade_id, timestamp=1001000, trade_type='BUY',
+                                     amount=trade.fill_base_amount, price=trade.fill_price,
+                                     trade_fee=(AddedToCostTradeFee() if case == 'wrong_fee' else trade.fee).to_json()))
+        guard.mark_terminal_pending(order.client_order_id)
+    if case not in ('future', 'same_cost'):
+        projection.advance(1001001)
+    if case == 'released':
+        projection.confirm_terminal('buy-0', filled[0].amount)
+        guard._forget_terminal_order('buy-0')
+    elif case == 'wrong_scope':
+        filled[0]._local_quote_scope = None
+    elif case == 'missing_ack':
+        guard._recorded_creations.pop('buy-9')
+    elif case == 'pending_peer':
+        state.levels[-1].order.current_state = OrderState.PENDING_CANCEL
+    elif case == 'unrelated_terminal':
+        guard.mark_terminal_pending('other')
+    elif case == 'lost_owner':
+        guard.owner.lost = True
+    elif case == 'inventory':
+        c.config.max_base_inventory = Decimal('1000.95')
+    elif case == 'cap':
+        projection.net = projection.config.max_net_outflow_quote
+    elif case == 'restored':
+        filled[0]._restored_fill_receipts_pending = True
+    elif case == 'missing_hold':
+        projection.reservations.pop('buy-9')
+
+    before = projection.status(), set(guard.terminal_pending), set(state.wallet._pending_fill_checks)
+    c.executors_info = [level.executor.executor_info for level in state.levels]
+    plan = c.spot_quote_retention()
+    supported = case in ('tracked', 'settled', 'released', 'two_fills', 'future', 'same_cost', 'mixed', 'deadline', 'stop')
+    expected = {level.executor.config.id for level in state.levels if level.order not in filled} if supported else set()
+    assert (plan.keep if plan else set()) == expected, c.processed_data
+    if supported:
+        assert now < plan.deadline_ns <= state.wallet.balance_faults['USDT'].retention_deadline_ns
+        assert set(plan.withdrawals.values()) == {'fill_pending'}
+        stops = await state.run()
+        assert not expected.intersection(action.executor_id for action in stops)
+        assert not c.create_actions_proposal()
+        assert not okx_account_observations.balance_trusted(state.wallet, 'USDT')
+        if case == 'deadline':
+            use_wallet_clock(monkeypatch, lambda: plan.deadline_ns)
+            assert not c.spot_quote_retention()
+        elif case == 'stop':
+            stops = c.stop_quote_actions(reason='session_not_admitted')
+            assert expected <= {action.executor_id for action in stops}
+    assert before == (projection.status(), set(guard.terminal_pending), set(state.wallet._pending_fill_checks))
 
 
 @pytest.mark.asyncio

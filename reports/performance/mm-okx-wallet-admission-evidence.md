@@ -417,3 +417,40 @@ For the trailing 30 minutes, actual two-sided coverage was 99.45%,
 conditional coverage was 99.95% and conservative coverage was 92.18%.
 Unknown eligibility accounted for 139.93 seconds. These later observations
 overlap the same session and are separate from the timed capture above.
+
+## 2026-12-29 · BUY replacement and terminal proof
+
+Between 01:56:49 and 02:04:42 UTC on Demo revision `hummingbot-demo-00615-w4b`,
+19 of 45 linked Spot BUY replacements took over a second from fill receipt to
+durable OPEN. The p95 was 1,898 ms and the maximum was 2,356 ms. Only one
+SELL had a linked replacement. This sample predates the changes below.
+
+Of 38 withdrawal events, 32 reported unavailable balances and six reported
+unavailable prices. Eight included `fill_pending`. At 02:00:47 UTC one BUY
+was handing off a fill and all ten BUY levels received that reason. The
+longest replacement overlapped a separate loss of market price on both
+sides. The slowest terminal proof in that burst took 710 ms, including
+523 ms in the recording stage. That stage includes queueing and validation.
+The timing alone cannot isolate database execution time.
+
+| Local regression | Before | After |
+| --- | --- | --- |
+| One committed full BUY, ten levels, signed wallet overlap and independent cover including fees | No BUY peers retained | Nine acknowledged peers retained within the original 300 ms window. No new send permission. |
+| A matching full fill commits while the complete REST page arrives | A second status read could fail the proof | One status read and one history read suffice when the owner, execution and committed receipt still agree. |
+| A proved empty cancellation is already recorded while another order holds the recorder lock | Timed out behind the unrelated writer | Rechecks the same order under its event lock after status, history and repeat status. A changed owner, fill or pending proof preserves the reservation. |
+
+The market-price guard and outflow limits remain in effect. Compare matched
+30-minute Demo windows before attributing any change in p95 to these fixes.
+The local `quote-timing` run contained just one replacement per side.
+`rolling-refresh` observed both sides in all 116 samples without injecting
+fills. Neither run estimates production replacement latency.
+
+### A separate wait for outflow capacity
+
+At 02:35:35 UTC the same Demo revision had three working SELLs and no BUYs.
+All 93 fills in the trailing hour reconciled to 876.05 USDT of net outflow.
+The last BUY was created at 02:11:13 when net outflow was 490.62 USDT.
+During the six seconds before its 9.29 USDT fill, six earlier SELLs worth
+47.38 USDT aged out of the rolling hour. This explains how the total crossed
+500 USDT with no further BUY submissions. A faster wallet check cannot
+restore capacity while that limit binds.
