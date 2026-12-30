@@ -17,10 +17,54 @@ from hummingbot.core.event.events import MarketEvent
 from hummingbot.model.executors import Executors
 from hummingbot.model.order import Order
 from hummingbot.model.position import Position
-from hummingbot.model.runtime_journal import RuntimeCheckpoint, RuntimeJournal, financial_hash
+from hummingbot.model.runtime_journal import RuntimeCheckpoint, RuntimeJournal, advance_checkpoints, financial_hash
 from hummingbot.model.trade_fill import TradeFill
 
 owned = _owned
+
+
+@pytest.mark.parametrize('case', ['empty', 'pending', 'settled', 'positions'])
+def test_checkpoint_hash_and_fill_watermark_share_one_read(owned, case):
+    if case == 'positions':
+        infos, positions = group(owned, 1)
+        owned.recorder.checkpoint_held_positions(positions, infos)
+    with owned.manager.get_new_session() as db:
+        if case in ('pending', 'settled'):
+            db.add_all([
+                RuntimeJournal(id=3, kind='hold', event_key='hold:early', applied=False, payload={}),
+                RuntimeJournal(id=7, kind='fill', event_key='fill:first', applied=case == 'settled', payload={}),
+                RuntimeJournal(id=9, kind='fill', event_key='fill:later', applied=case == 'settled', payload={}),
+                RuntimeJournal(id=11, kind='hold', event_key='hold:late', applied=True, payload={}),
+            ])
+        db.flush()
+        expected_hash = financial_hash(db)
+        newest = db.scalar(select(RuntimeJournal.id).order_by(RuntimeJournal.id.desc()).limit(1))
+        expected_watermark = 6 if case == 'pending' else newest or 0
+        checkpoints = [SimpleNamespace(), SimpleNamespace()]
+        with queries(owned.engine) as statements:
+            advance_checkpoints(db, checkpoints)
+        for checkpoint in checkpoints:
+            assert checkpoint.financial_hash == expected_hash
+            assert checkpoint.watermark == expected_watermark
+        assert len(statements) == 1
+
+
+def test_checkpoint_progress_keeps_the_position_limit_and_rejects_a_partial_hash(owned):
+    from test.integration.postgres.test_position_checkpoint_batch import snapshot
+
+    with owned.manager.get_new_session() as db:
+        for index in range(100):
+            position = snapshot(str(index), 'BUY', '1')
+            position.controller_id = f'maker-{index}'
+            db.add(position)
+        checkpoint = SimpleNamespace()
+        advance_checkpoints(db, [checkpoint])
+        assert checkpoint.financial_hash == financial_hash(db)
+        before = vars(checkpoint).copy()
+        db.add(snapshot('overflow', 'BUY', '1'))
+        with pytest.raises(ValueError, match='bounded scope'):
+            advance_checkpoints(db, [checkpoint])
+        assert vars(checkpoint) == before
 
 
 def group(context, count=6, *, prefix='batch-held-'):

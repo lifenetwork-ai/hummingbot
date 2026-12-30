@@ -409,7 +409,7 @@ class MarketsRecorder:
             # An OPEN can reconstruct a missing Order. Its row must exist
             # before the history insert checks the foreign key.
             session.flush()
-            return self._write_acknowledgement_observations(session, acknowledgements, cancellation=cancellation,
+            return self._write_acknowledgement_observations(session, acknowledgements, terminal=cancellation,
                                                             checkpoint=checkpoint)
 
         # A received terminal holds its FIFO position through confirmed
@@ -1277,7 +1277,7 @@ class MarketsRecorder:
                     saved_state[order_id] = market_states.saved_state[order_id]
 
         if market_states is not None and defer_update:
-            # The cancellation worker owns a short-lived session. Keep the
+            # The terminal worker owns a short-lived session. Keep the
             # merged snapshot for the history statement following Order flush.
             states = MarketState.__table__
             return states.update().where(states.c.id == market_states.id).values(
@@ -1824,7 +1824,7 @@ class MarketsRecorder:
         return {row[0].id: row[0] for row in rows if row[0] is not None}, tracking_basis
 
     @staticmethod
-    def _write_acknowledgement_observations(session, acknowledgements, *, cancellation, checkpoint=None):
+    def _write_acknowledgement_observations(session, acknowledgements, *, terminal, checkpoint=None):
         """Append missing history and advance eligible attempts in the same PostgreSQL statement."""
         from hummingbot.model.runtime_journal import SubmissionAttempt
 
@@ -1832,8 +1832,8 @@ class MarketsRecorder:
                        column('status', OrderStatus.status.type), name='ack_values').data(acknowledgements)
         received = select(*batch.c).distinct().cte('received_acks')
         attempts = SubmissionAttempt.__table__
-        state = 'terminal' if cancellation else 'acknowledged'
-        protected = ('uncertain', 'terminal') if cancellation else (*_ACK_PROTECTED_ATTEMPT_STATES, 'acknowledged')
+        state = 'terminal' if terminal else 'acknowledged'
+        protected = ('uncertain', 'terminal') if terminal else (*_ACK_PROTECTED_ATTEMPT_STATES, 'acknowledged')
         observed = attempts.update().where(
             attempts.c.order_id == received.c.order_id,
             attempts.c.state.not_in(protected),
@@ -1845,7 +1845,7 @@ class MarketsRecorder:
         append = history.insert().from_select(
             ['order_id', 'timestamp', 'status'], select(*received.c).where(~recorded)
         )
-        if not cancellation and checkpoint is None:
+        if not terminal and checkpoint is None:
             # Only a committed attempt transition proves this ACK. The history
             # insert alone can also succeed for a protected or missing attempt.
             advanced = observed.returning(attempts.c.order_id).cte('observed_attempts')
@@ -2381,6 +2381,21 @@ class MarketsRecorder:
             if tag in (MarketEvent.BuyOrderCreated, MarketEvent.SellOrderCreated):
                 self._stage_order_creation(session, tag.value, market, payload, tracking_states=tracking_states,
                                            coalesce_snapshot=len(events) == 1)
+            elif (tag in (MarketEvent.BuyOrderCompleted, MarketEvent.SellOrderCompleted)
+                  and len(events) == 1 and not cleanup_terminal and self.cleanup_operation_id is None
+                  and self.durable_position_checkpoints and session.info.get('worker_order_owner') is not None
+                  and tracking_states is not None and payload.exchange_order_id):
+                # Reuse the cancel worker's fenced read and atomic terminal write.
+                # _stage_order_status still proves pending identities against fills.
+                orders, basis = self._read_acknowledgement_orders(
+                    session, [payload.order_id], tracking_states, market.display_name)
+                order, timestamp = self._stage_order_status(session, tag.value, market, payload, batch_orders=orders)
+                checkpoint = self._save_market_state_snapshot(
+                    session, self._config_file_path, market.display_name, dict(tracking_states),
+                    staged_orders=(order,), tracking_basis=basis, defer_update=True)
+                session.flush()
+                self._write_acknowledgement_observations(
+                    session, [(order.id, timestamp, tag.name)], terminal=True, checkpoint=checkpoint)
             else:
                 if self._stage_order_status(session, tag.value, market, payload, tracking_states=tracking_states,
                                             coalesce_snapshot=len(events) == 1, cleanup_terminal=cleanup_terminal,

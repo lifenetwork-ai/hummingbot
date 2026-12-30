@@ -346,13 +346,49 @@ class SpotOutflowGuard:
     def before_order(self, connector, order, row):
         self._check_order(connector, order, row, reserve=True)
 
+    def _terminal_blocks_buy(self, connector=None):
+        """A disabled cap can overlap proof of an empty cancel, never release its hold."""
+        if not self.terminal_pending:
+            return False
+        if (self.config.buy_limit_enabled or self.projection is None or self.projection.config.buy_limit_enabled
+                or self.terminal_failures or self.initializing or self.pending_overflow or self.pending or self._clock_unverified
+                or self.owner.lost or self.owner.shutdown_requested or self.binding is None
+                or not self.owner.mm_wallet_scope or self.owner.automatic_recovery.quarantined):
+            return True
+        from hummingbot.connector.markets_recorder import MarketsRecorder
+
+        market = self.owner.connectors.get('okx')
+        recorder = MarketsRecorder._shared_instance
+        if (market is None or (connector is not None and market is not connector)
+                or recorder is None or recorder.sql_manager.engine is not self.owner.engine
+                or not recorder.sql_manager.persistence_healthy):
+            return True
+        try:
+            if self.identity() != self.binding:
+                return True
+        except ValueError:
+            return True
+        # Re-evaluate every pending identity at each gate. Late trades, cache
+        # eviction or a new proof failure invalidate the exception immediately.
+        for key in self.terminal_pending:
+            registered, order = self.orders.get(key, (None, None))
+            hold = self.projection.reservations.get(key)
+            if (registered is not market or order is None or order.client_order_id != key
+                    or order.trade_type != TradeType.BUY or order.trading_pair != self.policy['trading_pair']
+                    or hold is None or (hold.amount, hold.price) != (order.amount, order.price)
+                    or market._order_tracker.order_event_lock(key).locked()
+                    or not self._committed_empty_cancel(recorder, market, order, scope=self.owner.mm_wallet_scope)):
+                return True
+        return False
+
     def terminal_recheck_for(self, order):
         """A local BUY can wait for a peer's proof, never its own or a failed proof."""
         if (not self.terminal_pending or self.terminal_failures or self.reason_code
                 or getattr(order, '_managed_before_transport', False) is not True
                 or order.trade_type != TradeType.BUY or order.trading_pair != self.policy['trading_pair']
                 or order.order_type != OrderType.LIMIT_MAKER or not order.is_pending_create
-                or order.exchange_order_id or order.client_order_id in self.terminal_pending):
+                or order.exchange_order_id or order.client_order_id in self.terminal_pending
+                or not self._terminal_blocks_buy()):
             return None
         if self._terminal_recheck is None:
             self._terminal_recheck = asyncio.Event()
@@ -379,7 +415,7 @@ class SpotOutflowGuard:
                     raise ValueError(self.projection.reason())
                 self.last_buy_denial = 'spot_outflow_projection_catching_up'
                 raise SpotOutflowPending(self.last_buy_denial)
-            if self.terminal_pending:
+            if order.client_order_id in self.terminal_pending or self._terminal_blocks_buy(connector):
                 self.last_buy_denial = 'spot_outflow_reconciling'
                 error = SpotOutflowPending(self.last_buy_denial)
                 if not dispatch:
@@ -476,7 +512,7 @@ class SpotOutflowGuard:
             if reason is None:
                 if self._clock_unverified:
                     reason = 'spot_outflow_projection_catching_up'
-                elif self.terminal_pending:
+                elif self._terminal_blocks_buy(connector):
                     reason = 'spot_outflow_reconciling'
         if reason is not None:
             self._denied_required = None
@@ -793,6 +829,10 @@ class SpotOutflowGuard:
                     self._on_terminal_pending(terminal_guard=self)
                 return
             self.mark_terminal_pending(identity)
+            if (self._terminal_recheck is not None and not self.config.buy_limit_enabled
+                    and order.current_state == OrderState.CANCELED):
+                # Recheck after the tracker releases this order's event lock.
+                asyncio.get_running_loop().call_soon(self._wake_if_unblocked)
 
     def _local_retry(self, identity):
         return self.terminal_failures.get(identity) in (
@@ -989,7 +1029,10 @@ class SpotOutflowGuard:
         self.terminal_stages.pop(client_id, None)
         self.terminal_failures.pop(client_id, None)
         self._late_fill_commits.discard(client_id)
-        if not self.terminal_pending:
+        self._wake_if_unblocked()
+
+    def _wake_if_unblocked(self):
+        if self._terminal_recheck is not None and not self._terminal_blocks_buy():
             self._wake_terminal_waiters()
 
     def _wake_terminal_waiters(self):
@@ -1162,7 +1205,7 @@ class SpotOutflowGuard:
                            reason_code='verified' if verified else 'unverified',
                            scope='cutover' if apply_terminal else 'outflow', **timing))
 
-    def _committed_empty_cancel(self, recorder, connector, order):
+    def _committed_empty_cancel(self, recorder, connector, order, *, scope=None):
         # Only a live, cached cancellation that has already passed the native
         # recorder can finish without a write. Never use this for cutover.
         key = order.client_order_id
@@ -1175,7 +1218,7 @@ class SpotOutflowGuard:
                 and not self.reason_code and not self.projection.reason()
                 and hold is not None and not hold.committed and not hold.seen and hold.terminal_amount is None
                 and key not in self.projection.future_costs and key in self.terminal_pending
-                and self._creation_matches(order) and connector._settled_cache_entry(order) is True
+                and self._creation_matches(order, scope) and connector._settled_cache_entry(order) is True
                 and connector._order_tracker.fetch_updatable_order(key) is None
                 and order_evidence(order).matches_unfilled(order.exchange_order_id, OrderState.CANCELED))
 
@@ -1301,7 +1344,7 @@ class SpotOutflowGuard:
         if self._clock_unverified:
             value.update(ready=False, recorded_net_outflow_quote=None, remaining_quote=None, non_usdt_fees={})
             reason = reason or 'spot_outflow_projection_catching_up'
-        reason = reason or ('spot_outflow_reconciling' if self.terminal_pending else None)
+        reason = reason or ('spot_outflow_reconciling' if self._terminal_blocks_buy() else None)
         ready = value["ready"] and reason is None and not self.initializing
         required = self._denied_required if ready and self.last_buy_denial == "spot_outflow_limit" else None
         if required is not None and (not self.config.buy_limit_enabled or required <= value["remaining_quote"]):

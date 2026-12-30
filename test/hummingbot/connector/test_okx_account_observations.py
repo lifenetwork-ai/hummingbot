@@ -4508,3 +4508,105 @@ async def test_base_availability_rechecks_signed_cash_without_advancing_order_sw
         assert connector._poll_order_fills.await_count == connector._request_order_status.await_count == 20
         assert poll.last_full_started == now
     assert admission_balance(connector, 'BTC').spendable(spot=True) == Decimal(available)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['higher', 'lower', 'binding', 'previously_binding', 'debit', 'margin', 'upl',
+                                  'missing_ack', 'cash', 'pending_fill', 'shared'])
+async def test_spot_mark_moving_available_equity_preserves_only_cash_bound_capacity(case):
+    from test.hummingbot.connector.okx_lifecycle_replay import managed_spot_book, mark_rows
+
+    original, changed = mark_rows(1000, 'hold_negative')
+    original['availEq'], changed['availEq'] = ('82', '81') if case == 'lower' else ('81', '82')
+    if case == 'binding':
+        changed['availEq'] = '79.999999999999'
+    elif case == 'previously_binding':
+        original['availEq'] = '79'
+    elif case == 'debit':
+        changed['upl'] = '-9.999999999999'
+    elif case == 'margin':
+        changed['ordFrozen'] = '4'
+    elif case == 'upl':
+        changed.pop('upl')
+    elif case == 'cash':
+        changed['availBal'] = '79.999999999999'
+    with managed_spot_book() as (market, owner):
+        await read_wallet(market, 1100, original)
+        snapshot = market.balance_snapshot
+        if case == 'missing_ack':
+            owner.spot_outflow._recorded_creations.clear()
+        elif case == 'pending_fill':
+            market._reading_fill_checks = frozenset({(1, None)})
+        elif case == 'shared':
+            peer = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+            peer.account_uid, peer.trading_environment = market.account_uid, market.trading_environment
+            owner.connectors[peer.name] = peer
+        await private_account_update(market, dict(uTime='1200', details=[changed]))
+        assert market.balance_snapshot is snapshot
+        assert market.frozen_quote_observation is None
+        if case in ('higher', 'lower'):
+            assert not market.balance_faults and not market._poll_notifier.is_set()
+            assert market._wallet_read_metrics.cash_capped_marks == 1
+            assert available_quote(market) == 80
+            assert market.get_balance('USDT') == Decimal('88.5')
+            assert not admission_balance(market, 'USDT').covers(1.2, 1)
+        else:
+            assert 'USDT' in market.balance_faults and market._poll_notifier.is_set()
+            assert_quote_blocked(market)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['debit', 'release', 'principal', 'lost_ack', 'cancel', 'fill', 'shared',
+                                  'overdue', 'stale', 'scheduled', 'expired', 'low_cover', 'peer_changed'])
+async def test_spot_quote_allocation_rechecks_cash_without_rescanning_an_unchanged_book(monkeypatch, case):
+    from test.hummingbot.connector.okx_lifecycle_replay import managed_spot_book, mark_rows
+
+    from hummingbot.core.data_type.in_flight_order import OrderState
+
+    now = 1000.
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic', lambda: now)
+    monkeypatch.setattr('hummingbot.connector.okx_account_poll.time', lambda: now)
+    original, changed = mark_rows(1000, 'hold_negative')
+    changed.update(availBal='81' if case == 'release' else '78', availEq='77')
+    with managed_spot_book() as (market, owner):
+        poll = market._poll_notifier
+        market._set_current_timestamp(now)
+        market._user_stream_tracker = SimpleNamespace(last_recv_time=now if case != 'stale' else 1.)
+        market._time_synchronizer.add_time_offset_ms_sample(100)
+        await read_wallet(market, 1100, original)
+        poll.last_full_started = now - (market.LONG_POLL_INTERVAL if case == 'overdue' else 6.)
+        if case == 'principal':
+            changed['cashBal'] = '101'
+        elif case == 'lost_ack':
+            owner.spot_outflow._recorded_creations.clear()
+        elif case == 'cancel':
+            market.in_flight_orders['buy'].current_state = OrderState.PENDING_CANCEL
+        elif case == 'fill':
+            market.request_fill_confirmation(1)
+        elif case == 'shared':
+            peer = OkxPerpetualDerivative(trading_pairs=[], trading_required=False)
+            peer.account_uid, peer.trading_environment = market.account_uid, market.trading_environment
+            owner.connectors[peer.name] = peer
+        elif case == 'scheduled':
+            poll.set()
+        elif case == 'expired':
+            expired = market.balance_snapshot.read_started_ns + okx_account_observations.MAX_RETENTION_READ_AGE_NS
+            monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: expired)
+        elif case == 'low_cover':
+            changed['frozenBal'] = '4.99'
+        elif case == 'peer_changed':
+            market._order_tracker.stop_tracking_order('sell')
+        await private_account_update(market, dict(uTime='1200', details=[changed]))
+        assert 'USDT' in market.balance_faults and poll.is_set()
+        if case not in ('debit', 'release'):
+            assert poll.full_poll
+            return
+        assert_quote_blocked(market)
+        assert not poll.full_poll
+        market._update_order_status = AsyncMock()
+        market._api_get = AsyncMock(return_value=dict(code='0', data=[dict(uTime='1300', details=[changed])]))
+        await market._run_status_poll(poll)
+        market._api_get.assert_awaited_once()
+        market._update_order_status.assert_not_awaited()
+        assert poll.last_full_started == now - 6
+        assert not market.balance_faults and available_quote(market) == 77

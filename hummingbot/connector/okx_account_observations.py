@@ -108,7 +108,7 @@ class _MarkPnlConflict(NamedTuple):
 
 def _mark_pnl_conflict(signed, signed_basis, current_basis, upl_changed):
     """Check both valuations against signed cash whether the basis rose or fell."""
-    # The caller has compared cashBal, availBal and availEq exactly. A small
+    # The caller has checked both cash fields and the binding limit. A small
     # move between marks alone proves nothing about their distance from cash.
     cash = signed['cash_balance']
     if current_basis < cash:
@@ -148,15 +148,15 @@ class _SpotMark:
         # infer a debit from their residual or credit any unrealized gains.
         signed_basis = signed['equity'] - self.unrealized
         current_basis = current['equity'] - upl
-        basis_changed = current_basis != signed_basis
-        if basis_changed:
+        cash_capped = current_basis != signed_basis or signed['available_equity'] != current['available_equity']
+        if cash_capped:
             conflict = _mark_pnl_conflict(signed, signed_basis, current_basis, upl != self.unrealized)
             if conflict:
                 return conflict
         if any(not 0 <= row['equity'] - row['available_equity'] <= locked for row in (signed, current)):
             return 'mark_equity_bounds'
         return Valuation(margin, frozen_floor, min(locked, _free_cash(signed), _free_cash(current)),
-                         basis_changed, signed_basis != signed['cash_balance'])
+                         cash_capped, signed_basis != signed['cash_balance'])
 
 
 @dataclass(frozen=True)
@@ -959,7 +959,13 @@ def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_m
     if not _spot_only_wallet(connector):
         return 'market_scope'
     signed = connector.account_balance_observations['USDT']
-    if (_available_change(signed, observation) != 'equity'
+    # Only an unchanged cash cap can make a moving availEq irrelevant to
+    # spending. Never credit a higher mark or carry a lower equity limit.
+    change = _available_change(signed, observation)
+    moving_limit = change == 'available_equity'
+    if moving_limit and not (0 < signed['available_cash'] == _free_cash(signed) == _free_cash(observation)):
+        return 'equity_limit'
+    if (change not in ('equity', 'available_equity') or observation['equity'] == signed['equity']
             or connector._account_balances.get('USDT') != signed['equity']
             or connector._account_available_balances.get('USDT') != signed['available_equity']):
         return 'balance_projection'
@@ -982,7 +988,7 @@ def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_m
             mark = snapshot.spot_mark
             if mark and mark.order_margin is not None and optional_decimal(details.get('ordFrozen')) != mark.order_margin:
                 return 'order_margin_conflict'
-            order_backed = min(signed_hold, current_hold) < 0 or signed_hold != current_hold
+            order_backed = moving_limit or min(signed_hold, current_hold) < 0 or signed_hold != current_hold
             if order_backed:
                 if not mark or mark.unrealized is None:
                     return 'hold_negative' if min(signed_hold, current_hold) < 0 else 'hold_changed'
@@ -992,7 +998,7 @@ def _apply_spot_mark(connector, details, observation, frozen, native_ms, event_m
                 holds = connector.spot_wallet_obligations(snapshot.spot_book)
                 if failure := valuation.blocker(holds):
                     return failure
-                if valuation.basis_changed:
+                if valuation.cash_capped:
                     connector._wallet_read_metrics.cash_capped_marks += 1
                     if valuation.signed_surplus:
                         connector._wallet_read_metrics.signed_surplus_marks += 1
@@ -1171,19 +1177,28 @@ def _cash_change(previous, current, gap_match):
     return 'freeze' if after < before else 'release'
 
 
-def _base_availability_only(connector, asset, fault, amounts, gap):
+def _spot_availability_only(connector, asset, fault, amounts, gap):
     """The signed read is mandatory. Only decide if order history is also due."""
     from hummingbot.core.order_submission_guard import spot_wallet_scope
 
     snapshot = connector.balance_snapshot
     signed = connector.account_balance_observations[asset]
     # _freeze_failure already checked unchanged principal and base equity.
-    return (gap is not None and gap >= 0 and amounts['available_cash'] != signed.get('available_cash')
-            and _signed_frozen(snapshot, signed, asset) == amounts['frozenBal']
-            and 0 <= fault.received_ns - snapshot.read_started_ns < MAX_RETENTION_READ_AGE_NS
-            and 0 < fault.private_conflict.event_ms - snapshot.venue_ms <= WALLET_CLOCK_TOLERANCE_MS
-            and _spot_only_wallet(connector) and spot_wallet_scope(connector, disputed_assets=(asset,)) is not None
-            and connector.spot_wallet_book() is not None)
+    if (gap is None or gap < 0 or amounts['available_cash'] == signed.get('available_cash')
+            or not 0 <= fault.received_ns - snapshot.read_started_ns < MAX_RETENTION_READ_AGE_NS
+            or not 0 < fault.private_conflict.event_ms - snapshot.venue_ms <= WALLET_CLOCK_TOLERANCE_MS
+            or not _spot_only_wallet(connector) or spot_wallet_scope(connector, disputed_assets=(asset,)) is None):
+        return False
+    frozen = _signed_frozen(snapshot, signed, asset)
+    if asset != 'USDT':
+        return frozen == amounts['frozenBal'] and connector.spot_wallet_book() is not None
+    # A concurrent change in valuation and allocation still blocks spending.
+    # Skip redundant order reads only for the same acknowledged book with
+    # positive BUY reservations covered under both observations.
+    if frozen is None or amounts['equity'] == signed['equity'] or amounts['frozenBal'] == frozen:
+        return False
+    holds = connector.spot_wallet_obligations(snapshot.spot_book)
+    return holds.cover_blocker(min(frozen, amounts['frozenBal']), min(_free_cash(signed), _free_cash(amounts))) is None
 
 
 def _request_balance_verification(connector, asset, currency_ms, account_ms, *, bounded_private=False, require_signed=False,
@@ -1229,9 +1244,10 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                 # A valuation can also move availEq. Refresh it before
                 # admission, but it does not itself require order history.
                 valuation_update = (amounts['equity'] != signed.get('equity')
-                                    and available_change in ('equity', 'available_equity'))
+                                    and (available_change in ('equity', 'available_equity')
+                                         or _spot_availability_only(connector, asset, fault, amounts, gap)))
             elif first_dispute and verified and asset != 'USDT':
-                base_availability_update = _base_availability_only(connector, asset, fault, amounts, gap)
+                base_availability_update = _spot_availability_only(connector, asset, fault, amounts, gap)
             routine = (verified and fault.cash_hold is not None and fault.cash_hold.exact
                        and fault.retention_deadline_ns is not None
                        and fault.retention_read_ns <= fault.received_ns < fault.retention_deadline_ns
@@ -2230,7 +2246,7 @@ def _merge_balance_detail(connector, details, *, native_ms, private, snapshot_ms
                 mark_recheck_reason = None
                 if asset == 'USDT' and frozen_changed:
                     changed.append('frozen')
-                if changed == ['equity', 'frozen']:
+                if changed in (['equity', 'frozen'], ['equity', 'available_equity', 'frozen']):
                     mark_recheck_reason = _apply_spot_mark(connector, details, observation, frozen, native_ms, event_ms)
                     if mark_recheck_reason is None:
                         return False

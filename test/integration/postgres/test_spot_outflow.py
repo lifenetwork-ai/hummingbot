@@ -23,13 +23,20 @@ from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState,
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount, TradeFeeSchema
 from hummingbot.core.event.events import BuyOrderCreatedEvent, MarketEvent, OrderCancelledEvent, OrderFilledEvent
 from hummingbot.core.mm_session import MMSession, MMSessionRequest
-from hummingbot.core.order_submission_guard import SpotOutflowPending, SubmissionBlocked, session_order_scope
+from hummingbot.core.order_submission_guard import (
+    SessionSubmissionBlocked,
+    SpotOutflowPending,
+    SubmissionBlocked,
+    session_order_scope,
+)
 from hummingbot.core.spot_outflow import SpotOutflowPolicy
 from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
 from hummingbot.core.web_assistant.connections.data_types import RESTMethod, RESTRequest
 from hummingbot.model.db_migration.postgres.io_deadline import bootstrap_io_budget
+from hummingbot.model.market_state import MarketState
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
+from hummingbot.model.runtime_journal import SubmissionAttempt
 from hummingbot.model.trade_fill import TradeFill
 
 owned = _owned
@@ -444,12 +451,11 @@ def test_truncated_terminal_proof_only_defers_the_affected_buy(owned, terminal_b
         assert not db.get(Order, 'b').creation_pending
 
 
-@pytest.mark.parametrize('race', [None, 'late_fill', 'unresolved', 'stop', 'wrong_guard', 'cache_evicted', 'pending_proof'])
-def test_committed_empty_cancel_does_not_queue_behind_an_unrelated_recorder_write(owned, race):
+def committed_empty_cancel(owned, enabled, *, check_waiter=False):
     from hummingbot.connector.okx_account_poll import OKXAccountPolling
-    from hummingbot.core.okx_fill_proof import order_evidence
 
-    session, _ = setup(owned)
+    session, _ = setup(owned, buy_limit_enabled=enabled)
+    owned.owner.mm_wallet_scope = (session.id, session.generation)
     market = owned.market
     guard = owned.owner.spot_outflow
     tracker = market._order_tracker
@@ -466,9 +472,103 @@ def test_committed_empty_cancel_does_not_queue_behind_an_unrelated_recorder_writ
         await tracker.process_order_update(OrderUpdate(
             order.trading_pair, order.creation_timestamp, OrderState.OPEN, order.client_order_id, order.exchange_order_id))
         order._managed_recovery_order = True
+        if check_waiter:
+            guard.mark_terminal_pending(order.client_order_id)
+            peer = InFlightOrder('waiter', order.trading_pair, order.order_type, TradeType.BUY,
+                                 Decimal('1'), time.time(), Decimal('10'))
+            peer._managed_before_transport = True
+            signal = guard.terminal_recheck_for(peer)
+            assert signal is not None and not signal.is_set()
         await tracker.process_order_update(market._order_update_from_data(order, detail['data'][0]))
         assert market._settled_cache_entry(order) and guard._creation_matches(order)
         assert order.client_order_id in guard.terminal_pending
+        if check_waiter:
+            await asyncio.wait_for(signal.wait(), 1)
+            assert guard.terminal_recheck_for(peer) is None
+
+    owned.loop.run_until_complete(exercise())
+    return session, order
+
+
+@pytest.mark.parametrize('case', [
+    'clean', 'enabled', 'pending_proof', 'late_fill', 'cache_evicted', 'unresolved', 'peer', 'scope',
+    'hold_changed', 'failed', 'late_at_dispatch', 'no_scope', 'late_writer', 'quarantined',
+])
+def test_only_proven_empty_cancel_can_overlap_disabled_limit_buy(owned, case, monkeypatch):
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    session, order = committed_empty_cancel(owned, enabled=case == 'enabled', check_waiter=case == 'clean')
+    guard, market = owned.owner.spot_outflow, owned.market
+    if case == 'pending_proof':
+        order._terminal_proof_pending = True
+    elif case == 'late_fill':
+        order_evidence(order).minimum = Decimal('1')
+    elif case == 'cache_evicted':
+        market._order_tracker._cached_orders.pop(order.client_order_id)
+    elif case == 'unresolved':
+        order_evidence(order).unresolved_ids.add('2')
+    elif case == 'peer':
+        guard.terminal_pending['unknown'] = None
+    elif case == 'scope':
+        owned.owner.mm_wallet_scope = (session.id, session.generation + 1)
+    elif case == 'no_scope':
+        owned.owner.mm_wallet_scope = None
+    elif case == 'late_writer':
+        lock = market._order_tracker.order_event_lock('a')
+        owned.loop.run_until_complete(lock.acquire())
+    elif case == 'quarantined':
+        owned.owner.automatic_recovery.quarantined['pending'] = {}
+    elif case == 'hold_changed':
+        guard.projection.reservations['a'].price += 1
+    elif case == 'failed':
+        guard.terminal_failures['a'] = 'proof_failed'
+
+    status = guard.status()
+    allowed = case in ('clean', 'late_at_dispatch')
+    assert status['buy_allowed'] is allowed
+    assert status['pending_terminal_orders'] == len(guard.terminal_pending)
+    assert status['reserved_quote'] > 0
+    _, reason = guard.preview_with_reason(market, Decimal('1'), Decimal('10'))
+    if not allowed:
+        assert reason == 'spot_outflow_reconciling'
+        if case == 'late_writer':
+            lock.release()
+            assert guard.status()['buy_allowed']
+            return
+        with pytest.raises(SubmissionBlocked, match='outflow'):
+            buy(owned, session, 'b')
+        return
+    assert reason is None
+    peer = buy(owned, session, 'b')
+    peer._managed_before_transport = True
+    assert guard.terminal_recheck_for(peer) is None
+    if case == 'late_at_dispatch':
+        commit = owned.owner._record_send_attempt
+
+        async def late_fill(*args, **kwargs):
+            await commit(*args, **kwargs)
+            order_evidence(order).minimum = Decimal('1')
+
+        monkeypatch.setattr(owned.owner, '_record_send_attempt', late_fill)
+        with pytest.raises(SessionSubmissionBlocked, match='spot_outflow_reconciling') as blocked:
+            owned.loop.run_until_complete(owned.owner.authorize_rest(spot_order_request(peer)))
+        assert blocked.value.blocked_gate == 'dispatch'
+        assert not guard.status()['buy_allowed']
+    else:
+        owned.loop.run_until_complete(owned.owner.authorize_rest(spot_order_request(peer)))
+    assert set(guard.terminal_pending) == {'a'}
+    assert guard.status()['reserved_quote'] == Decimal('70.7')
+
+
+@pytest.mark.parametrize('race', [None, 'late_fill', 'unresolved', 'stop', 'wrong_guard', 'cache_evicted', 'pending_proof'])
+def test_committed_empty_cancel_does_not_queue_behind_an_unrelated_recorder_write(owned, race):
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    _, order = committed_empty_cancel(owned, enabled=True)
+    market, guard = owned.market, owned.owner.spot_outflow
+    tracker = market._order_tracker
+
+    async def exercise():
         market._request_order_update.reset_mock()
         market._request_order_fills.reset_mock()
         check = guard._check_terminal_identity
@@ -1118,6 +1218,60 @@ def test_committed_full_buy_avoids_rest_while_projection_clock_catches_up(owned)
     assert guard.projection.net == item.amount * item.price
     with owned.manager.get_new_session() as db:
         assert db.query(TradeFill).count() == 1
+
+
+@pytest.mark.parametrize('uncertain', [False, True])
+def test_acked_fill_completion_batches_history_and_tracking_under_owner_fence(owned, uncertain):
+    item, _ = fully_executed_buy(owned)
+    item.current_state = OrderState.OPEN
+    if uncertain:
+        with owned.manager.get_new_session() as db, db.begin():
+            db.get(SubmissionAttempt, item.client_order_id).state = 'uncertain'
+    update = OrderUpdate(item.trading_pair, time.time(), OrderState.FILLED,
+                         client_order_id=item.client_order_id, exchange_order_id=item.exchange_order_id)
+    statements = []
+
+    def collect(conn, cursor, statement, parameters, context, executemany):
+        statements.append(' '.join(statement.split()))
+
+    event.listen(owned.engine, 'before_cursor_execute', collect)
+    try:
+        owned.loop.run_until_complete(owned.market._order_tracker._persist_order_update(owned.recorder, item, update))
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', collect)
+    with owned.manager.get_new_session() as db:
+        assert db.get(Order, item.client_order_id).last_status == 'BuyOrderCompleted'
+        assert db.query(OrderStatus).filter_by(order_id=item.client_order_id, status='BuyOrderCompleted').count() == 1
+        assert db.get(SubmissionAttempt, item.client_order_id).state == ('uncertain' if uncertain else 'terminal')
+        assert db.query(MarketState).one().saved_state[item.client_order_id] == item.to_json()
+    # Locked owner/order read, order update, batched observations and final fence.
+    assert len(statements) <= 4, [sql[:90] for sql in statements]
+    assert all('SELECT 1 FROM pg_locks' in sql for sql in (statements[0], statements[-1]))
+
+
+def test_completion_batch_rollback_keeps_ack_and_tracker(owned, monkeypatch):
+    item, _ = fully_executed_buy(owned)
+    item.current_state = OrderState.OPEN
+    update = OrderUpdate(item.trading_pair, time.time(), OrderState.FILLED,
+                         client_order_id=item.client_order_id, exchange_order_id=item.exchange_order_id)
+
+    def durable_state():
+        with owned.manager.get_new_session() as db:
+            return (db.get(Order, item.client_order_id).last_status, db.get(SubmissionAttempt, item.client_order_id).state,
+                    db.query(OrderStatus).count(), db.query(MarketState).one().saved_state)
+
+    before = durable_state()
+    write = owned.recorder._write_acknowledgement_observations
+
+    def fail_after_write(*args, **kwargs):
+        write(*args, **kwargs)
+        raise RuntimeError('rollback after terminal checkpoint')
+
+    monkeypatch.setattr(owned.recorder, '_write_acknowledgement_observations', fail_after_write)
+    with pytest.raises(RuntimeError, match='rollback after terminal checkpoint'):
+        owned.loop.run_until_complete(owned.market._order_tracker._persist_order_update(owned.recorder, item, update))
+    assert item.current_state == OrderState.OPEN
+    assert durable_state() == before
 
 
 def test_native_terminal_wakes_outflow_after_terminal_commit(owned):

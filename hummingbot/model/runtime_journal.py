@@ -21,6 +21,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -28,6 +29,7 @@ from hummingbot.model import HummingbotBase
 
 PREPARED_NO_TRANSPORT = 'prepared_no_transport'
 UNDISPATCHED = 'undispatched'
+_MAX_CHECKPOINT_POSITIONS = 100
 
 
 class RuntimeJournal(HummingbotBase):
@@ -79,6 +81,11 @@ class RuntimeCheckpoint(HummingbotBase):
 
 def financial_hash(session):
     from hummingbot.model.position import Position
+    rows = session.execute(select(Position).order_by(Position.id).limit(_MAX_CHECKPOINT_POSITIONS + 1)).scalars().all()
+    return _financial_hash(rows)
+
+
+def _financial_hash(rows):
     names = ('controller_id', 'connector_name', 'trading_pair', 'side', 'amount',
              'breakeven_price', 'realized_pnl_quote', 'volume_traded_quote', 'cum_fees_quote')
 
@@ -87,8 +94,7 @@ def financial_hash(session):
             raise ValueError('Non-finite position cannot be a recovery baseline')
         text = format(value, 'f')
         return text.rstrip('0').rstrip('.') if '.' in text else text
-    rows = session.execute(select(Position).order_by(Position.id).limit(101)).scalars().all()
-    if len(rows) > 100:
+    if len(rows) > _MAX_CHECKPOINT_POSITIONS:
         raise ValueError('Position recovery exceeds its bounded scope')
     values = [[numeric(getattr(row, name)) if name not in names[:4] else getattr(row, name)
                for name in names] for row in rows]
@@ -144,11 +150,20 @@ def advance_checkpoints(session, checkpoints):
     """Advance verified financial work on the caller's existing transaction."""
     if not checkpoints:
         return
+    from hummingbot.model.position import Position
+
     session.flush()
-    current = financial_hash(session)
-    pending = session.query(RuntimeJournal.id).filter(RuntimeJournal.kind == 'fill',
-                                                      RuntimeJournal.applied.is_(False)).order_by(RuntimeJournal.id).first()
-    watermark = pending[0] - 1 if pending else session.query(func.max(RuntimeJournal.id)).scalar() or 0
+    # Keep both index probes and the bounded position read in one statement
+    # snapshot. The watermark row survives even after the last position closes.
+    first_pending = select(RuntimeJournal.id - 1).where(
+        RuntimeJournal.kind == 'fill', RuntimeJournal.applied.is_(False)
+    ).order_by(RuntimeJournal.id).limit(1).scalar_subquery()
+    latest = select(func.max(RuntimeJournal.id)).scalar_subquery()
+    progress = select(func.coalesce(first_pending, latest, 0).label('watermark')).subquery()
+    rows = session.execute(select(progress.c.watermark, Position).select_from(progress)
+                           .outerjoin(Position, true()).order_by(Position.id).limit(_MAX_CHECKPOINT_POSITIONS + 1)).all()
+    watermark = rows[0][0]
+    current = _financial_hash([position for _, position in rows if position is not None])
     for checkpoint in checkpoints:
         checkpoint.financial_hash = current
         checkpoint.watermark = watermark

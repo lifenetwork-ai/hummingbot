@@ -18,6 +18,14 @@ class BuyObligations:
     cost: Decimal | None = None
     blocker: str | None = 'mark_reservation_unverified'
 
+    def cover_blocker(self, frozen_floor: Decimal, funding_limit: Decimal):
+        # Proved absence is not evidence explaining a changed hold.
+        if self.state is not ObligationState.VERIFIED or self.principal is None or self.cost is None:
+            return self.blocker or 'mark_reservation_unverified'
+        if not 0 < self.principal <= self.cost <= funding_limit or self.principal > frozen_floor:
+            return 'mark_reservation_short'
+        return None
+
 
 @dataclass(frozen=True, slots=True, repr=False)
 class SpotBook:
@@ -31,18 +39,12 @@ class Valuation:
     margin: Decimal
     frozen_floor: Decimal
     funding_limit: Decimal
-    basis_changed: bool
+    cash_capped: bool
     signed_surplus: bool
 
     def blocker(self, holds: BuyObligations):
-        # Preserve the original positive-reservation requirement even for an
-        # empty book. Proved absence is not evidence explaining a changed hold.
-        if holds.state is not ObligationState.VERIFIED or holds.principal is None or holds.cost is None:
-            return holds.blocker or 'mark_reservation_unverified'
-        if (not 0 < holds.principal <= holds.cost <= self.funding_limit or holds.principal > self.frozen_floor
-                or self.basis_changed and holds.principal > self.margin):
-            return 'mark_reservation_short'
-        return None
+        floor = min(self.frozen_floor, self.margin) if self.cash_capped else self.frozen_floor
+        return holds.cover_blocker(floor, self.funding_limit)
 
 
 class SpotRetentionProof(NamedTuple):
