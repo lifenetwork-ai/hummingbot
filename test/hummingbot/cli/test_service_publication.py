@@ -570,6 +570,50 @@ async def test_default_serializes_periodic_control_writes_during_active_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['display', 'split', 'outbox'])
+@pytest.mark.parametrize('previous', ['unavailable', 'backfilling'])
+async def test_funding_recovery_realigns_display_with_committed_reads(monkeypatch, mode, previous):
+    # Funding starts just after the display tick. Every one-second frame
+    # would see the previous read at age 1.02s and miss the fresh half-tick.
+    clock = MagicMock(wraps=time)
+    monkeypatch.setattr('hummingbot.cli.service.time', clock)
+    item = host(monkeypatch, MM_REPORTING_MODE=mode)
+    item.poll_reporting_outbox = MagicMock()
+    item.owner.store.publish.return_value = True
+    item.owner.store.publish_display.return_value = True
+    item.funding.configured = True
+    item.funding.state = dict(poll_interval_seconds=1, covered_until_ms=98980, last_success_ms=98980)
+    item.funding.error = 'ValueError' if previous == 'unavailable' else None
+
+    def snapshot(*, include_reporting=True):
+        return dict(phase='stopped', running=False, funding_sync=item.funding.status(now_ms=int(clock.time() * 1000)),
+                    balances={'BTC': '1'} if include_reporting else None)
+
+    item.snapshot.side_effect = snapshot
+
+    async def tick(now):
+        clock.time.return_value = clock.monotonic.return_value = now
+        await item.publish_status(0)
+        await item._display_publisher.drain()
+        assert 'funding_sync' not in item.owner.store.publish.call_args.kwargs['status']
+        return [call.args[0]['display'] for call in item.owner.store.publish_display.call_args_list]
+
+    first, = await tick(100)
+    assert first['funding_sync']['state'] == previous
+    item.funding.error = None
+    item.funding.state.update(covered_until_ms=100000, last_success_ms=100000, pending={'after': '10'})
+    assert await tick(100.25) == [first]  # A partial page is not recovery.
+    item.funding.state['pending'] = None
+    frames = await tick(100.51)
+    assert [frame['funding_sync']['state'] for frame in frames] == [previous, 'observed']
+    assert frames[-1]['funding_sync']['covered_until_ms'] == 100000
+    assert frames[-1]['balances'] == {'BTC': '1'}
+    assert await tick(101.02) == frames  # No extra write while the next poll starts.
+    item.funding.state.update(covered_until_ms=101020, last_success_ms=101020)
+    assert (await tick(101.53))[-1]['funding_sync']['covered_until_ms'] == 101020
+
+
+@pytest.mark.asyncio
 async def test_default_keeps_balances_off_control_and_schedules_daily_worker(monkeypatch):
     from hummingbot.model import reporting_outbox
 

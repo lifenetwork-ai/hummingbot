@@ -2273,13 +2273,26 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         self.control(funding_bills=bills + unrelated)
         time.sleep(2)
         assert self.sql("SELECT count(*) FROM funding_bills") == "4"
+
+        def funding_status():
+            status, body = self.admin(port, "/status")
+            return (body.get("funding_sync") or {}) if status == 200 else {}
+
+        def outage():
+            sync = funding_status()
+            return sync if sync.get("state") == "unavailable" and sync.get("error") not in (None, "owner_unavailable") else None
+
         self.control(funding_error=True)
-        poll(lambda: (self.admin(port, "/status")[1].get("funding_sync") or {}).get("state") == "unavailable",
-             description="funding outage is visible")
+        failed = poll(outage, description="funding outage is visible")
         assert self.state()["desired_state"] == "stopped" and not self.state()["status"]["running"]
+
+        def recovered():
+            sync = funding_status()
+            return (sync.get("state") == "observed" and not sync.get("error") and not sync.get("backfill_pending")
+                    and (sync.get("covered_until_ms") or 0) > (failed.get("covered_until_ms") or 0))
+
         self.control(funding_error=False)
-        poll(lambda: (self.admin(port, "/status")[1].get("funding_sync") or {}).get("state") == "observed",
-             timeout=30, description="funding read recovery")
+        poll(recovered, timeout=30, description="funding read recovery")
         config_reads = sum(row["path"] == "/api/v5/account/config" for row in self.ledger()["requests"])
         third, third_port = self.start("funding-standby", auto_migrate=False)
         assert http(third_port, "/startup")[1]["state"] == "standby"

@@ -170,9 +170,12 @@ async def test_schema_bootstrap_yields_to_loop_and_drains_before_cancelled_shutd
         return engine
 
     ensure = Mock()
+    history = Mock(return_value={})
+    monkeypatch.setenv('OKX_TRADING_ENV', 'demo')
+    monkeypatch.setenv('OKX_SITE', 'www')
     monkeypatch.setattr(SQLConnectionManager, 'initialize_postgres', initialize)
     monkeypatch.setattr(BotStateStore, 'ensure', ensure)
-    monkeypatch.setattr(BotStateStore, 'read', lambda self: None)
+    monkeypatch.setattr(BotStateStore, 'read_reporting_history', history)
     startup = asyncio.create_task(host.bootstrap())
     try:
         await asyncio.wait_for(entered.wait(), 3)
@@ -187,3 +190,4 @@ async def test_schema_bootstrap_yields_to_loop_and_drains_before_cancelled_shutd
     assert isinstance(result, asyncio.CancelledError)
     assert host.engine is engine and not host.bootstrapped
     ensure.assert_called_once()
+    history.assert_called_once_with('demo')

@@ -163,6 +163,7 @@ class ServiceHost:
         self._next_outbox = 0.
         self._display_publisher = None
         self._last_display = None
+        self._last_display_funding = None
         self._last_report_unavailable = False
         self._publication_task = None
         self.runtime_diagnostics = None
@@ -1886,6 +1887,11 @@ class ServiceHost:
         display_due = (self.reporting_mode not in ('legacy', 'drain') and
                        (self._last_display is None or self._last_display[0] != identity
                         or started - self._last_display[1] >= 1))
+        # Funding polls start after status capture. At a one-second interval
+        # every display tick can otherwise see the previous, just-overdue
+        # checkpoint. Shift the cadence once on recovery, before skipping data.
+        if sampled and not display_due and self._last_display_funding in ('waiting', 'unavailable', 'backfilling'):
+            display_due = self.funding.status(now_ms=int(observed_at * 1000))['state'] == 'observed'
         # Capture the opening sample until the verified account has cash data.
         # Risk, guard and control observations always run at the original cadence.
         skip_report = (sampled and not display_due and self._daily_signature is not None
@@ -1975,6 +1981,7 @@ class ServiceHost:
             if self._display_publisher is None:
                 self._display_publisher = DisplayPublisher(self.owner.store.publish_display)
             self._last_display = (frame['identity'], now)
+            self._last_display_funding = (frame['display'].get('funding_sync') or {}).get('state')
             self._display_publisher.offer(frame)
             if now >= self._publication_log_at:
                 self._publication_log_at = now + 60
