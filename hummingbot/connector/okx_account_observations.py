@@ -608,7 +608,7 @@ class _RestingCash:
                 return None
             row = connector.account_balance_observations[asset]
             hold = snapshot.spot_cash_hold(asset, row)
-            if hold is None or hold.max_excess:
+            if hold is None or not hold.bounded(connector, asset):
                 return None
             holds[asset] = hold
         return cls(snapshot, holds)
@@ -621,7 +621,7 @@ class _RestingCash:
             self.holds.clear()
             return
         split = _cash_split_and_gap(connector, asset, values)
-        if split[1] is None or split[1] < 0 or _cash_hold_failure(connector, asset, values, split=split):
+        if _cash_hold_failure(connector, asset, values, split=split):
             self.holds.clear()
             return
         self.holds[asset] = _SpotCashHold.from_row(values, split[1], previous=self.holds[asset])
@@ -664,7 +664,10 @@ class _RestingCash:
                 or getattr(connector, '_mm_entry_fills', None) or _spot_fill_checks(connector) != frozenset()):
             return None
         deadline = min(first + WALLET_RECHECK_WAIT_NS, snapshot.read_started_ns + MAX_RETENTION_READ_AGE_NS)
-        if now >= deadline or connector.spot_wallet_book() != snapshot.spot_book:
+        # The split discounted each observed excess from its own free floor.
+        # Recheck the worst excess against the current pair's lot at KEEP.
+        if (now >= deadline or not self.holds[base].bounded(connector, base)
+                or connector.spot_wallet_book() != snapshot.spot_book):
             return None
         for fault in evidence.faults.values():
             frame = fault.private_conflict
@@ -1035,7 +1038,11 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     if resting is not None and not resting.dispute(asset, private_conflict, received_ns):
         connector.wallet_evidence.resting_cash = resting = None
     confirmation = previous.signed_confirmation if previous else None
-    if confirmation is None and (signed_dispute or resting is not None):
+    # Even without an eligible resting book the controller must wake on
+    # resolution. A dated Spot tie cannot wake a submission waiter or
+    # grant KEEP without the independent resting_spot_cover checks.
+    spot_tie = private_conflict is not None and private_conflict.reason == 'wallet_private_tie' and connector.name == 'okx'
+    if confirmation is None and (signed_dispute or spot_tie):
         confirmation = asyncio.Event()
     # Only a strictly newer, valid wallet update can continue the original
     # hold. The latest receipt still fences any signed reads already in flight.
@@ -1252,6 +1259,9 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
     if isinstance(mark_recheck_reason, _MarkPnlConflict):
         extra.update(wallet_mark_recheck_reason='mark_pnl_conflict', wallet_mark_gap_band=mark_recheck_reason.gap_band,
                      wallet_mark_upl_changed=mark_recheck_reason.upl_changed, wallet_mark_blocker=mark_recheck_reason.blocker)
+    if reason == 'wallet_private_tie' and connector.name == 'okx' and connector.wallet_evidence.resting_cash is None:
+        book = connector.balance_snapshot.spot_book
+        extra['wallet_fault_cause'] = 'resting_book_missing' if not book or not book.terms else 'resting_cover_missing'
     if reason == 'wallet_signed_dispute' and connector.name == 'okx' and (review or asset == 'USDT'):
         extra['wallet_overlap_retention'] = overlap is not None
         if review:

@@ -58,15 +58,16 @@ class SpotRetentionProof(NamedTuple):
     buy_handoff_covered: bool
     sell_handoff_covered: bool
     require_peer_ack: bool
-    resting_basis: Literal['read', 'allocation', 'fill'] | None = None
+    resting_basis: Literal['read', 'allocation', 'allocation_dust', 'fill'] | None = None
 
     @classmethod
-    def acknowledged(cls, deadline_ns, *, buy, sell, quote_disputed):
+    def acknowledged(cls, deadline_ns, *, buy, sell, quote_disputed, discounted_base=False):
         """Independent cover only keeps eligible peers with their original venue ACK."""
         return cls(deadline_ns, can_wait_before_send=False, exact_cash_holds=False, independent_sell_cover=False,
                    transport_buy_cover=False, transport_sell_cover=False, quote_disputed=quote_disputed,
                    committed_buys_funded=buy, sells_funded=sell, buy_handoff_covered=False,
-                   sell_handoff_covered=False, require_peer_ack=True, resting_basis='allocation')
+                   sell_handoff_covered=False, require_peer_ack=True,
+                   resting_basis='allocation_dust' if discounted_base else 'allocation')
 
     def needs_ack(self, *, buy):
         return self.require_peer_ack or (not buy and self.sell_handoff_covered)

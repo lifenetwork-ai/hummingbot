@@ -119,6 +119,20 @@ async def test_only_independently_covered_resting_orders_survive_allocation_disp
         record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_resting_allocation']
         assert record.wallet_retained_buy_peers == (0 if case == 'quote_short' else 10)
         assert record.wallet_retained_sell_peers == (0 if case == 'base_short' else 10)
+    if tied and case == 'no_book':
+        # No signed book means withdrawal, but the controller should still
+        # wake on resolution instead of waiting a full controller interval.
+        recheck, = [r for r in caplog.records if getattr(r, 'reason_code', None) == 'wallet_private_tie']
+        assert recheck.wallet_fault_cause == 'resting_book_missing'
+        event, = controller._wallet_confirmations
+        assert not event.is_set()
+        await read_wallet(wallet, state.stamp + 109, base, quote)
+        assert not event.is_set() and wallet.balance_faults
+        now += 10_000_000
+        await read_wallet(wallet, state.stamp + 570, *(dict(row, uTime=str(state.stamp + 560)) for row in (base, quote)))
+        state.sync()
+        assert event.is_set() and not wallet.balance_faults
+        assert not controller.spot_quote_retention()
     if not expected:
         assert controller._quote_retention_deadline_ns == deadline
         if case == 'stop':
@@ -267,3 +281,70 @@ async def test_signed_fill_overlap_discounts_sub_lot_dust_only_at_the_execution_
     assert (plan.keep if plan else set()) == {x.executor.config.id for x in expected}
     assert not c.create_actions_proposal()
     assert before == (guard.projection.status(), set(state.wallet._pending_fill_checks))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['signed', 'private', 'intermediate'])
+@pytest.mark.parametrize('case', ['covered', 'sell_short', 'buy_cap', 'wrong_lot', 'full_lot', 'pending_fill', 'expired',
+                                  'missing_lot', 'quote_excess', 'missing_buy_ack', 'missing_sell_ack'])
+async def test_resting_allocation_deducts_base_dust_before_checking_both_sides(monkeypatch, caplog, source, case):
+    state, guard = await acknowledged_book(monkeypatch, full_ladder=True)
+    wallet, controller = state.wallet, state.controller
+    now = wallet.balance_snapshot.read_started_ns + 1_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    base, quote = state.rows
+    if case == 'quote_excess':
+        quote = dict(quote, frozenBal='1e-9')
+    excess = Decimal('1e-8') if case == 'full_lot' else Decimal('1e-9')
+    free = Decimal('1.0000000005') if case == 'sell_short' else Decimal('998')
+    dust = dict(base, availBal=str(free), availEq=str(free), frozenBal=str(1000 - free + excess))
+    with monkeypatch.context() as patch:
+        patch.setattr(guard.owner, 'connectors', {'okx': wallet})
+        await read_wallet(wallet, state.stamp + 110, dust if source == 'signed' else base, quote)
+    now += 250_000_000
+    # The latest frame cannot raise an earlier floor. Even a USDT-only tie
+    # must check the BTC discrepancy from the signed read.
+    if source == 'signed':
+        first, second = quote, dict(quote, availBal='9990', availEq='9990', frozenBal='10')
+    else:
+        first, second = (base, dust) if source == 'private' else (dust, base)
+    for offset, row in ((210, first), (220, second)):
+        await private_account_update(wallet, dict(uTime=str(state.stamp + offset),
+                                                  details=[dict(row, uTime=str(state.stamp + 200))]))
+    state.sync()
+    assert not pending_wallet_rechecks(state.connector, 'BTC-USDT')
+    if case == 'wrong_lot':
+        set_base_lot(state, lot='1e-9')
+    if case == 'missing_lot':
+        state.connector.trading_rules.pop('BTC-USDT')
+    if case == 'missing_buy_ack':
+        # The unsettled BUY intent now requires a status poll. It invalidates the signed book.
+        del state.levels[0].order._spot_wallet_ack
+        assert state.connector.spot_wallet_book() is None
+    if case == 'missing_sell_ack':
+        del state.levels[-1].order._spot_wallet_ack
+    if case == 'pending_fill':
+        state.connector._fill_confirmation_pending = True
+    if case == 'expired':
+        now += 300_000_000
+    if case == 'buy_cap':
+        controller.config.max_base_inventory = Decimal('1001')
+    before = guard.projection.status(), set(guard.terminal_pending)
+    caplog.set_level('INFO')
+    withdrawals = await state.run()
+    kept = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_resting_allocation_dust']
+    expected = {'covered': [], 'sell_short': state.levels[10:], 'missing_sell_ack': state.levels[-1:]}.get(case, state.levels)
+    if len(expected) < len(state.levels):
+        event, = kept
+        assert event.wallet_retained_buy_peers == 10
+        assert event.wallet_retained_sell_peers == 10 - len(expected)
+    else:
+        assert not kept
+    if case == 'buy_cap':
+        # Outstanding BUYs already consume the full cap. No room for the discrepancy.
+        assert controller.processed_data.get('retention_detail') == 'inventory_cap'
+    assert all(isinstance(action, StopExecutorAction) for action in withdrawals)
+    assert {a.executor_id for a in withdrawals} == {x.executor.config.id for x in expected}, controller.processed_data
+    assert not controller.create_actions_proposal()
+    assert not controller.prepare_entry_order(state.levels[0].executor.config)
+    assert before == (guard.projection.status(), set(guard.terminal_pending))

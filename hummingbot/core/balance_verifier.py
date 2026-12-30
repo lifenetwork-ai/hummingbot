@@ -410,14 +410,8 @@ class BalanceVerifier:
         return min(hold.free_floor, _amount(self.engine_limit), _amount(self.cash),
                    _amount(self.available_cash), _amount(self.available_equity))
 
-    def _fill_inventory_headroom(self, connector, headroom, hold, overlap, handoff):
-        """A sub-lot mismatch needs both currency clocks to cover the fill in one signed response."""
-        if not hold.max_excess:
-            return headroom
-        if (not overlap or not overlap.fill_checks or overlap.read_ns != self.snapshot.read_started_ns
-                or self.venue_ms != overlap.native_ms or self.venue_ms < handoff.latest_venue_ms
-                or not hold.bounded(connector, self.asset)):
-            raise SpotRetentionDenied('fill_cover_unverified')
+    @staticmethod
+    def _inventory_after_excess(headroom, hold):
         # The free floor already deducts the excess. Reserve it against
         # the inventory ceiling too, even if every outstanding BUY fills.
         with localcontext() as context:
@@ -426,6 +420,16 @@ class BalanceVerifier:
         if remaining < 0:
             raise SpotRetentionDenied('inventory_cap')
         return remaining
+
+    def _fill_inventory_headroom(self, connector, headroom, hold, overlap, handoff):
+        """A sub-lot mismatch needs both currency clocks to cover the fill in one signed response."""
+        if not hold.max_excess:
+            return headroom
+        if (not overlap or not overlap.fill_checks or overlap.read_ns != self.snapshot.read_started_ns
+                or self.venue_ms != overlap.native_ms or self.venue_ms < handoff.latest_venue_ms
+                or not hold.bounded(connector, self.asset)):
+            raise SpotRetentionDenied('fill_cover_unverified')
+        return self._inventory_after_excess(headroom, hold)
 
     def _retention_deadline_ns(self, fault, *, now, independent_sells=False, resting_deadline=None):
         """Limit an existing reservation to the first dispute and original REST read."""
@@ -490,9 +494,11 @@ class BalanceVerifier:
             if _amount(quote.engine_total) != _amount(quote.equity):
                 raise SpotRetentionDenied('wallet_amount_conflict')
             deadline, base_hold, quote_hold = cover
+            headroom = self._inventory_after_excess(headroom, base_hold)
             return SpotRetentionProof.acknowledged(
                 deadline, quote_disputed=not quote.trusted, buy=buys_covered(quote._retention_floor(quote_hold), headroom),
-                sell=sell_costs_known and reserved_base <= self._retention_floor(base_hold))
+                sell=sell_costs_known and reserved_base <= self._retention_floor(base_hold),
+                discounted_base=bool(base_hold.max_excess))
         for balance in (self, quote):
             if balance.asset not in faults:
                 balance.shared()
