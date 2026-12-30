@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -16,7 +17,13 @@ from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.mm_event import MMEvent
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
-from hummingbot.model.runtime_journal import SubmissionAttempt
+from hummingbot.model.runtime_journal import (
+    PREPARED_NO_TRANSPORT,
+    UNDISPATCHED,
+    RuntimeJournal,
+    SubmissionAttempt,
+    undispatched_payload,
+)
 from hummingbot.model.trade_fill import TradeFill
 
 MARKETS = {"spot": "okx", "perpetual": "okx_perpetual"}
@@ -25,6 +32,20 @@ TERMINAL_STATUSES = ("BuyOrderCompleted", "SellOrderCompleted", "OrderCancelled"
 
 def closed_order_predicate():
     return Order.last_status.in_([literal(status, literal_execute=True) for status in TERMINAL_STATUSES])
+
+
+def _confirmed_no_transport(row, sides):
+    """The failure callback can advance a locally rejected attempt to terminal."""
+    if row.rejection_receipt is not None or (row.id in sides and sides[row.id] is None):
+        return False
+    marker, deadline = row.rejection_payload_hash, row.rejection_deadline_ms
+    if marker is None and deadline is None:
+        # A prepared intent cannot reach REST without both marker fields.
+        return row.undispatched is None and (row.failure_attempt_state == "rejected" or row.id in sides)
+    side = sides.get(row.id)
+    return (side in ("BUY", "SELL") and re.fullmatch(r"[0-9a-f]{64}", marker or "") is not None
+            and type(deadline) is int and deadline > 0
+            and row.undispatched == undispatched_payload(row.market, side, marker, deadline))
 
 
 def _scope(kind, filters):
@@ -269,19 +290,27 @@ class AdminStore:
             OrderStatus.order_id == Order.id,
             OrderStatus.status.notin_(("PendingBuy", "PendingSell", "OrderFailure"))
         ).correlate(Order).exists()
+        # Only failed attempts need this unique-key lookup. A send marker
+        # without the originating callback's proof remains ambiguous.
+        undispatched = select(RuntimeJournal.payload).where(
+            RuntimeJournal.event_key == UNDISPATCHED + ":" + Order.id,
+            RuntimeJournal.kind == UNDISPATCHED, RuntimeJournal.order_id == Order.id,
+            RuntimeJournal.applied.is_(True),
+        ).correlate(Order).scalar_subquery()
         return query.outerjoin(SubmissionAttempt, and_(
             SubmissionAttempt.order_id == Order.id,
-            SubmissionAttempt.state == "rejected",
+            SubmissionAttempt.state.in_(("rejected", "terminal")),
             Order.last_status == "OrderFailure",
             ~conflicting_history,
         )).with_entities(*Order.__table__.c,
-                         SubmissionAttempt.order_id.label("rejected_attempt_id"),
+                         SubmissionAttempt.state.label("failure_attempt_state"),
+                         case((SubmissionAttempt.order_id.is_not(None), undispatched)).label("undispatched"),
                          SubmissionAttempt.receipt.label("rejection_receipt"),
                          SubmissionAttempt.payload_hash.label("rejection_payload_hash"),
                          SubmissionAttempt.deadline_ms.label("rejection_deadline_ms"))
 
     @staticmethod
-    def _order_view(row, sides, fill_stats=None):
+    def _order_view(row, sides, fill_stats=None, *, filled_ids=None):
         result = dict(id=row.id, connector=row.market, market="spot" if row.market == "okx" else "perpetual",
                       pair=row.symbol, side=sides.get(row.id), amount=row.amount, price=row.price,
                       order_type=row.order_type, position=row.position, leverage=row.leverage, status=row.last_status,
@@ -290,16 +319,18 @@ class AdminStore:
                       failure_reason=None, exchange_error_code=None)
         # Only describe a pre-admission rejection when the durable evidence
         # is consistent with a settled, unfilled order.
-        if (getattr(row, "rejected_attempt_id", None) is not None and not row.creation_pending
-                and not row.exchange_order_id and fill_stats is not None and row.id not in fill_stats):
+        filled_ids = fill_stats if fill_stats is not None else filled_ids
+        attempt_state = getattr(row, "failure_attempt_state", None)
+        if (attempt_state is not None and not row.creation_pending
+                and row.exchange_order_id is None and filled_ids is not None and row.id not in filled_ids):
             from hummingbot.connector.okx_order_status import order_rejection_reason
 
             receipt = row.rejection_receipt
-            reason = order_rejection_reason(receipt, row.id)
-            if reason is not None:
+            reason = order_rejection_reason(receipt, row.id) if attempt_state == "rejected" else None
+            if reason is not None and row.undispatched is None:
                 result.update(failure_reason=reason, exchange_error_code=str(receipt["order"]["sCode"]))
-            elif receipt is None and row.rejection_payload_hash is None and row.rejection_deadline_ms is None:
-                result["failure_reason"] = "prepared_no_transport"
+            elif _confirmed_no_transport(row, sides):
+                result["failure_reason"] = PREPARED_NO_TRANSPORT
         if fill_stats is not None:
             stats = fill_stats.get(row.id, {})
             filled = stats.get("amount", Decimal("0"))

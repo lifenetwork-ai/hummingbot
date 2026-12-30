@@ -1590,6 +1590,15 @@ class MarketsRecorder:
                         or order.last_status not in ('PendingBuy', 'PendingSell')
                         or filled):
                     raise ValueError('Local pre-dispatch rejection conflicts with durable evidence.')
+                # A later OrderFailure makes the attempt terminal. Retain the
+                # proof that this specific marked request never left before_rest
+                # in the same transaction, without changing the venue receipt.
+                from hummingbot.model.runtime_journal import UNDISPATCHED, RuntimeJournal, undispatched_payload
+
+                side = 'BUY' if order.last_status == 'PendingBuy' else 'SELL'
+                session.add(RuntimeJournal(
+                    event_key=UNDISPATCHED + ':' + order_id, kind=UNDISPATCHED, order_id=order_id, applied=True,
+                    payload=undispatched_payload(market_name, side, attempt.payload_hash, attempt.deadline_ms)))
         else:
             order = session.get(Order, order_id, with_for_update=True)
             attempt = None

@@ -26,6 +26,9 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from hummingbot.model import HummingbotBase
 
+PREPARED_NO_TRANSPORT = 'prepared_no_transport'
+UNDISPATCHED = 'undispatched'
+
 
 class RuntimeJournal(HummingbotBase):
     __tablename__ = 'runtime_journal'
@@ -51,6 +54,11 @@ class SubmissionAttempt(HummingbotBase):
     payload_hash = Column(Text)
     deadline_ms = Column(BigInteger)
     receipt = Column(JSONB().with_variant(JSON(), 'sqlite'))
+
+
+def undispatched_payload(market, side, payload_hash, deadline_ms):
+    """Bind the originating before-REST callback's proof to the exact send marker."""
+    return dict(market=market, side=side, payload_hash=payload_hash, deadline_ms=deadline_ms)
 
 
 def unsettled_attempt_state():

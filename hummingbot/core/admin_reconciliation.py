@@ -27,6 +27,7 @@ from hummingbot.core.okx_fill_proof import (
     valid_order_state,
     validate_fill,
 )
+from hummingbot.model.runtime_journal import PREPARED_NO_TRANSPORT
 
 
 class ReconciliationRequest(BaseModel):
@@ -155,9 +156,17 @@ async def check_market(connector, market, snapshot, request, expected, started_a
                 pending_by_id[client_id] = row
             elif client_id.startswith(prefix) and (not request.pair or row.get("instId", "").removesuffix("-SWAP") == request.pair):
                 result["reasons"].append("exchange_open_order_outside_local_scope")
+        filled_ids = {row["order_id"] for row in snapshot["fills"]}
         for local in local_orders:
             identity = dict(order_id=local["id"], pair=local["pair"])
             if local["side"] is None or local["exchange_order_id"] is None:
+                # Keep proven local failures in scope and in the fingerprint,
+                # but never count them as orders verified on the exchange.
+                if (local["side"] in ("BUY", "SELL") and local["exchange_order_id"] is None
+                        and local["status"] == "OrderFailure" and local.get("creation_pending") is False
+                        and local.get("failure_reason") == PREPARED_NO_TRANSPORT
+                        and local["id"] not in pending_by_id and local["id"] not in filled_ids):
+                    continue
                 result["reasons"].append("unresolved_local_order_identity")
                 continue
             order = InFlightOrder(client_order_id=local["id"], exchange_order_id=local["exchange_order_id"],

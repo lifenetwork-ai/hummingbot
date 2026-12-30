@@ -116,14 +116,16 @@ def local_scope(store, request, cutoff_ms):
                                             (Order.last_update_timestamp >= cutoff_ms) | ~Order.last_status.in_(TERMINAL_STATUSES))
         if request.pair:
             query = query.filter(Order.symbol == request.pair)
-        orders = query.order_by(Order.last_update_timestamp.desc(), Order.id).limit(request.max_orders + 1).all()
+        orders = store._order_read_rows(query).order_by(
+            Order.last_update_timestamp.desc(), Order.id).limit(request.max_orders + 1).all()
         truncated = len(orders) > request.max_orders
         orders = orders[:request.max_orders]
         sides = store._order_sides(session, orders)
         fills = session.query(TradeFill).filter(TradeFill.market.in_(names), TradeFill.order_id.in_([row.id for row in orders]))
         rows = fills.order_by(TradeFill.market, TradeFill.order_id, TradeFill.exchange_trade_id).limit(1001).all()
         truncated = truncated or len(rows) > 1000
-        result = dict(orders=[store._order_view(row, sides) for row in orders], fills=[dict(
+        filled_ids = {row.order_id for row in rows} if not truncated else None
+        result = dict(orders=[store._order_view(row, sides, filled_ids=filled_ids) for row in orders], fills=[dict(
             connector=row.market, order_id=row.order_id, id=row.exchange_trade_id, amount=str(row.amount), price=str(row.price),
             fee=row.trade_fee, timestamp=row.timestamp) for row in rows[:1000]], truncated=truncated,
             control_version=state.control_version, session_generation=(state.mm_session or {}).get("generation"),

@@ -49,6 +49,52 @@ def open_order_fixture():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("market", ["spot", "perpetual"])
+@pytest.mark.parametrize("conflict", [None, "venue", "fill", "unknown", "pending", "no_side", "status"])
+async def test_proven_local_failure_does_not_hide_an_unresolved_order(market, conflict):
+    now, snapshot, connector = open_order_fixture()
+    local = snapshot["orders"][0]
+    local.update(status="OrderFailure", exchange_order_id=None, creation_pending=False,
+                 failure_reason="prepared_no_transport")
+    pending = connector._api_get.return_value["data"][0]
+    if market == "perpetual":
+        local["connector"] = "okx_perpetual"
+        pending["instId"] = "LIFE-USDT-SWAP"
+        connector.trading_pairs = ["LIFE-USDT"]
+        connector.exchange_symbol_associated_to_pair.return_value = pending["instId"]
+    connector._api_get.side_effect = [{"code": "0", "data": [pending] if conflict == "venue" else []},
+                                      {"code": "0", "data": []}]
+    if conflict == "fill":
+        snapshot["fills"] = [dict(order_id=local["id"], connector=local["connector"])]
+    elif conflict == "unknown":
+        local["failure_reason"] = None
+    elif conflict == "pending":
+        local["creation_pending"] = True
+    elif conflict == "no_side":
+        local["side"] = None
+    elif conflict == "status":
+        local["status"] = "BuyOrderCreated"
+    result = await check_market(connector, market, snapshot, ReconciliationRequest(market=market), ({}, False), now)
+    assert result["state"] == ("incomplete" if conflict else "matched")
+    assert result["reasons"] == (["unresolved_local_order_identity"] if conflict else [])
+    assert result["orders_checked"] == 0
+    assert connector._api_get.await_count == (2 if market == "perpetual" else 1)
+    connector._request_order_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_local_failure_does_not_mask_a_real_venue_difference():
+    now, snapshot, connector = open_order_fixture()
+    snapshot["orders"].insert(0, dict(snapshot["orders"][0], id="order-2", status="OrderFailure",
+                                      exchange_order_id=None, creation_pending=False,
+                                      failure_reason="prepared_no_transport"))
+    connector._request_order_update.return_value["data"][0]["px"] = "0.2"
+    result = await check_market(connector, "spot", snapshot, ReconciliationRequest(market="spot"), (None, False), now)
+    assert result["state"] == "mismatch" and result["orders_checked"] == 1
+    assert result["differences"][0]["order_id"] == "order-1"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("field,value,kind", [
     ("instId", "BTC-USDT", "order_instrument"),
     ("side", "sell", "order_side"),

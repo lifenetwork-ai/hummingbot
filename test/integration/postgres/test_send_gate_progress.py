@@ -759,6 +759,66 @@ def assert_unsent_terminal(native, identity):
         assert db.get(SubmissionAttempt, identity).state == 'terminal'
 
 
+@pytest.mark.parametrize('after_marker', [False, True])
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+def test_blocked_native_order_is_not_an_unresolved_venue_order(native, after_marker, side):
+    from hummingbot.core.admin_reconciliation import ReconciliationRequest, perform_check
+    from hummingbot.model.admin_store import AdminStore
+
+    identity = 'blocked-life-' + side.name
+    authorize = native.owner.authorize_rest
+    mark = native.owner._record_send_attempt
+
+    async def change_readiness(request):
+        native.owner.mm_ready_check = lambda: False
+        return await authorize(request)
+
+    async def change_after_commit(*args, **kwargs):
+        await mark(*args, **kwargs)
+        native.owner.mm_ready_check = lambda: False
+
+    async def exercise():
+        with session_order_scope(native.session.id, native.session.generation):
+            await native.market._create_order(side, identity, 'LIFE-USDT', Decimal('5'),
+                                              OrderType.LIMIT_MAKER, Decimal('10'))
+
+    gate = ('_record_send_attempt', change_after_commit) if after_marker else ('authorize_rest', change_readiness)
+    with patch.object(native.owner, gate[0], side_effect=gate[1]):
+        native.loop.run_until_complete(exercise())
+    native.transport.call.assert_not_awaited()
+    assert_unsent_terminal(native, identity)
+    with native.manager.get_new_session() as db:
+        attempt = db.get(SubmissionAttempt, identity)
+        assert (attempt.payload_hash is not None) is after_marker
+        assert attempt.receipt is None
+
+    store = AdminStore(native.store)
+    core = SimpleNamespace(strategy=None, connector_manager=SimpleNamespace(connectors={'okx': native.market}))
+    request = ReconciliationRequest(market='spot')
+
+    def check(on_read=None):
+        with patch.object(native.market, '_api_get', AsyncMock(side_effect=on_read, return_value={'code': '0', 'data': []})):
+            return native.loop.run_until_complete(perform_check(store, core, request))
+
+    report = check()
+    assert report['state'] == 'matched', report
+    assert report['markets'][0]['orders_checked'] == 0
+    assert store.order(identity)['order']['failure_reason'] == 'prepared_no_transport'
+
+    async def contradict_proof(**kwargs):
+        with native.manager.get_new_session() as db, db.begin():
+            attempt = db.get(SubmissionAttempt, identity)
+            if after_marker:
+                attempt.deadline_ms += 1
+            else:
+                attempt.receipt = {'http_status': 504}
+        return {'code': '0', 'data': []}
+
+    assert check(contradict_proof)['markets'][0]['reasons'] == ['local_state_changed_during_check']
+    assert check()['markets'][0]['reasons'] == ['unresolved_local_order_identity']
+    assert store.order(identity)['order']['failure_reason'] is None
+
+
 @pytest.mark.parametrize('stage,cancel', [('authority', False), ('journal', False), ('authority', True)])
 def test_native_send_leaves_the_loop_live_during_postgres_io(native, stage, cancel):
     entered, release = native.loop.create_future(), threading.Event()

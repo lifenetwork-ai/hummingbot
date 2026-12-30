@@ -6,12 +6,11 @@ from hummingbot.connector.exchange.okx.okx_constants import OKX_ORDER_DETAILS_LI
 from hummingbot.connector.okx_order_terms import OrderTerms, hedge_leg, instrument_id
 from hummingbot.core.okx_fill_proof import matches_empty_cancellation
 from hummingbot.core.recovery import RecoveryBlocked, decimal, gather_venue_proof_batches
-from hummingbot.model.runtime_journal import credential_fingerprint
+from hummingbot.model.runtime_journal import PREPARED_NO_TRANSPORT, credential_fingerprint
 
 EMPTY_CANCEL_RETENTION_MS = 2 * 60 * 60 * 1000
 NATIVE_CANCELLATION = 'native_canceled_zero_fill'
 RECORDED_CANCELLATION = 'recorded_cancel_zero_fill'
-PREPARED_NO_TRANSPORT = 'prepared_no_transport'
 
 
 def change_for(candidate, timestamp, evidence=NATIVE_CANCELLATION):

@@ -1276,9 +1276,12 @@ Both the list and the detail response's `order` expose nullable `failure_reason`
 and `exchange_error_code`. For example, a confirmed OKX insufficient-funds rejection
 has `"failure_reason": "exchange_insufficient_funds"` and `"exchange_error_code": "51008"`.
 Other verified reasons include `exchange_expired_request` and `exchange_price_limit`.
-A rejected prepared attempt without transport evidence has `prepared_no_transport`
-and no exchange code. Missing, ambiguous or inconsistent evidence leaves both
-fields null. Do not infer rejection from a timeout, a missing code or a partial fill.
+A settled local rejection can retain `prepared_no_transport` and no exchange
+code after the recorder advances its attempt to `terminal`. A send marker
+requires a matching journal entry from the original callback proving that
+dispatch was blocked. A marker alone, including on older rows, is insufficient.
+Missing, ambiguous or inconsistent evidence leaves both fields null. Do not
+infer rejection from a timeout, a missing code or a partial fill.
 The read checks the entire stored order status history, even when the returned
 timeline is truncated. Only PendingBuy, PendingSell and OrderFailure are
 consistent with a pre-admission rejection. Any other recorded status suppresses
@@ -1495,6 +1498,10 @@ The check does not change orders, accounting or trading authority.
 Order comparisons include instrument, side, original quantity, type and limit
 price, plus base-currency sizing for spot market orders. Missing required terms
 make a check incomplete; changed terms between reads invalidate its snapshot.
+An unfilled `OrderFailure` with verified `prepared_no_transport`, a known side
+and no matching open order remains in the local snapshot. It does not count
+toward `orders_checked` because there is no exchange order to compare. A matching
+open order or missing proof leaves the order identity unresolved.
 
 GET `/reconciliation` reads the latest stored result; polling does not contact OKX.
 GET `/reconciliation/{check_id}` returns the specific receipt and report requested,

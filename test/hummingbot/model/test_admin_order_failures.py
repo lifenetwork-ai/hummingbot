@@ -9,14 +9,14 @@ from hummingbot.cli.admin_models import OrderView
 from hummingbot.model.admin_store import AdminStore
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
-from hummingbot.model.runtime_journal import SubmissionAttempt
+from hummingbot.model.runtime_journal import RuntimeJournal, SubmissionAttempt
 from hummingbot.model.trade_fill import TradeFill
 
 
 @pytest.fixture
 def history():
     engine = create_engine("sqlite://")
-    for model in (Order, OrderStatus, SubmissionAttempt, TradeFill):
+    for model in (Order, OrderStatus, SubmissionAttempt, RuntimeJournal, TradeFill):
         model.__table__.create(engine)
     yield AdminStore(SimpleNamespace(engine=engine, bot_id="test"))
     engine.dispose()
@@ -89,6 +89,39 @@ def test_rejected_prepared_order_without_transport_has_local_reason(history):
     seed(history, "order", transport=False)
     assert history.order("order")["order"]["failure_reason"] == "prepared_no_transport"
     assert history.order("order")["order"]["exchange_error_code"] is None
+
+
+@pytest.mark.parametrize("conflict", [
+    None, "pending", "uncertain", "missing_attempt", "late_ack", "fill", "side", "marker", "receipt", "venue_id",
+])
+def test_terminal_failure_requires_consistent_no_send_evidence(history, conflict):
+    seed(history, "order", state={"uncertain": "uncertain", "missing_attempt": None}.get(conflict, "terminal"),
+         transport=conflict == "marker", receipt={"http_status": 504} if conflict == "receipt" else None,
+         creation_pending=conflict == "pending", fill=conflict == "fill",
+         exchange_order_id="123" if conflict == "venue_id" else None)
+    statuses = ["PendingBuy", "OrderFailure"]
+    if conflict in ("side", "late_ack"):
+        statuses.append("PendingSell" if conflict == "side" else "BuyOrderCreated")
+    with Session(history.engine) as session, session.begin():
+        session.add_all(OrderStatus(order_id="order", timestamp=i, status=status) for i, status in enumerate(statuses))
+    item, = history.orders()["items"]
+    assert item["failure_reason"] == ("prepared_no_transport" if conflict is None else None)
+    assert item["exchange_error_code"] is None
+    assert history.order("order")["order"] == item
+
+
+@pytest.mark.parametrize("change", [
+    {}, {"market": "okx_perpetual"}, {"side": "BUY"}, {"payload_hash": "b" * 64}, {"deadline_ms": 1700000000051},
+])
+def test_marked_order_requires_proof_for_that_dispatch_only(history, change):
+    seed(history, "order", state="terminal")
+    payload = dict(market="okx", side="SELL", payload_hash="a" * 64, deadline_ms=1700000000050)
+    with Session(history.engine) as session, session.begin():
+        session.get(SubmissionAttempt, "order").payload_hash = payload["payload_hash"]
+        session.add(OrderStatus(order_id="order", timestamp=1, status="PendingSell"))
+        session.add(RuntimeJournal(id=1, order_id="order", event_key="undispatched:order",
+                                   kind="undispatched", applied=True, payload={**payload, **change}))
+    assert history.order("order")["order"]["failure_reason"] == (None if change else "prepared_no_transport")
 
 
 @pytest.mark.parametrize("conflict", [
