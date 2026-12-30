@@ -436,7 +436,7 @@ class OKXAccountPolling:
         return bool(self.balance_faults or self._fill_confirmation_pending or getattr(self, '_reading_fill_checks', None)
                     or self._poll_notifier.pending_cancels)
 
-    def can_refresh_wallet_only(self, *, valuation_update=False, base_availability_update=False):
+    def can_refresh_wallet_only(self, *, valuation_update=False, availability_update=False):
         """A dated Spot dispute needs fresh cash, even just after a full sweep."""
         notifier = self._poll_notifier
         elapsed = self._spot_sweep_age(notifier)
@@ -447,11 +447,11 @@ class OKXAccountPolling:
             return False
         if elapsed < self.SHORT_POLL_INTERVAL:
             return True
-        # USDT valuations and isolated base availability changes still need a
+        # USDT valuations and isolated availability changes still need a
         # signed read. Neither moves the regular or urgent order sweep clock.
         now = time()
-        return ((valuation_update or base_availability_update) and not self._fill_confirmation_pending and self._wallet_stream_fresh(now)
-                and elapsed < super()._get_poll_interval(now))
+        return ((valuation_update or availability_update) and not self._fill_confirmation_pending
+                and self._wallet_stream_fresh(now) and elapsed < super()._get_poll_interval(now))
 
     def _can_limit_wallet_poll(self, notifier):
         # Recheck at dispatch. A queued request may have aged out, lost its
@@ -502,8 +502,7 @@ class OKXAccountPolling:
         active = tracker.active_orders.copy()
         now = monotonic()
         late = [order for key, order in tracker.all_fillable_orders.items()
-                if key not in active and (not self._settled_cache_entry(order)
-                                          or now >= getattr(order, '_next_cached_fill_read', 0))]
+                if key not in active and self._fill_poll_due(order, now)]
         # A local wallet dispute can coincide with one pending ACK or
         # cancel. Keep late fills and all unresolved orders on the same path.
         selected = active
@@ -555,18 +554,45 @@ class OKXAccountPolling:
                 and not getattr(order, '_restored_fill_receipts_pending', False)
                 and self._order_tracker.fetch_cached_order(order.client_order_id) is order)
 
+    def _fill_poll_due(self, order, now):
+        return now >= getattr(order, '_next_cached_fill_read', 0) or not self._settled_cache_entry(order)
+
+    @contextmanager
+    def share_fill_read(self, order):
+        """Let routine polls join this exact read. Mandatory proofs never join an older poll."""
+        identity = id(order)
+        if identity in self._fill_reads:
+            # Leave the earlier reader and its waiters alone.
+            yield lambda: None
+            return
+        settled = self._settled_cache_entry(order)
+        started = monotonic() if settled else None
+        before = order.executed_amount_base
+        done = self._fill_reads[identity] = asyncio.get_running_loop().create_future()
+        completed = False
+
+        def complete():
+            nonlocal completed
+            completed = True
+
+        try:
+            yield complete
+            # A slow GET must not extend the interval for checking late fills.
+            if settled and completed and order.executed_amount_base == before and self._settled_cache_entry(order):
+                order._next_cached_fill_read = started + self.SHORT_POLL_INTERVAL
+        finally:
+            del self._fill_reads[identity]
+            done.set_result(completed)
+
     async def _poll_order_fills(self, order):
-        # Lost and regular polls can overlap. Only share an in-flight read
-        # for the same tracker object, never cache its result across polls.
+        # A checkpoint may have finished while this order waited in the queue.
+        if not self._fill_poll_due(order, monotonic()):
+            return
         identity = id(order)
         while identity in self._fill_reads:
             if await asyncio.shield(self._fill_reads[identity]):
                 return
-        done = self._fill_reads[identity] = asyncio.get_running_loop().create_future()
-        completed = False
-        try:
-            settled = self._settled_cache_entry(order)
-            before = order.executed_amount_base
+        with self.share_fill_read(order) as publish:
             complete = True
 
             def incomplete():
@@ -576,14 +602,8 @@ class OKXAccountPolling:
             async for page in self._trade_update_pages(order, on_invalid=incomplete):
                 if not await self._order_tracker.apply_trade_updates(order, page):
                     complete = False
-            # Only share successful reads. A waiting poll must retry a rejected
-            # page, and a settled order may only throttle a clean, unchanged read.
-            if settled and complete and order.executed_amount_base == before:
-                order._next_cached_fill_read = monotonic() + self.SHORT_POLL_INTERVAL
-            completed = complete
-        finally:
-            del self._fill_reads[identity]
-            done.set_result(completed)
+            if complete:
+                publish()
 
     @contextmanager
     def shutdown_status_reads(self, orders, cancellation):

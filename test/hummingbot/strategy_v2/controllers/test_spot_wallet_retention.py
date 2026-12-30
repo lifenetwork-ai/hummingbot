@@ -89,7 +89,7 @@ async def ladder(monkeypatch, *, buys=0, skew=False, full_ladder=False, depth=10
 
     def sync():
         for key in ('balance_snapshot', 'balance_faults', 'balance_observation_times',
-                    'account_balance_observations', 'frozen_quote_observation'):
+                    'account_balance_observations', 'frozen_quote_observation', '_last_confirmation_requested_ns'):
             setattr(connector, key, getattr(wallet, key))
         connector.get_balance.side_effect = wallet.get_balance
         connector.get_available_balance.side_effect = wallet.get_available_balance

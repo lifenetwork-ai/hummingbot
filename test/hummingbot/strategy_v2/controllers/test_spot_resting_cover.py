@@ -5,6 +5,7 @@ from test.hummingbot.connector.test_okx_account_observations import private_acco
 from test.hummingbot.strategy_v2.controllers.test_spot_wallet_evidence import acknowledged_book
 from test.hummingbot.strategy_v2.controllers.test_spot_wallet_retention import (
     acknowledge_ladder,
+    private_first_rows,
     record_pending_buy_fill,
     set_base_lot,
     use_wallet_clock,
@@ -348,3 +349,57 @@ async def test_resting_allocation_deducts_base_dust_before_checking_both_sides(m
     assert not controller.create_actions_proposal()
     assert not controller.prepare_entry_order(state.levels[0].executor.config)
     assert before == (guard.projection.status(), set(guard.terminal_pending))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'echo', 'duplicate', 'older', 'expired', 'lost_ack', 'short', 'fill', 'debit', 'changed_hold', 'changed_owner',
+    'entry_pending', 'recent_fill',
+])
+async def test_signed_quote_echo_during_private_tie_keeps_only_acknowledged_debits(monkeypatch, case):
+    state, guard = await acknowledged_book(monkeypatch, full_ladder=True)
+    wallet = state.wallet
+    native, private, signed = private_first_rows(state)
+    if case == 'short':
+        private.update(availBal='10', availEq='10')
+    await private_account_update(wallet, dict(uTime=str(native + 50), details=[private]))
+    await read_wallet(wallet, native + 100, state.rows[0], signed)
+    fault = wallet.balance_faults['USDT']
+    assert fault.signed_overlap and not fault.signed_overlap.require_peer_ack
+    now = fault.received_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    row = dict(signed)
+    if case == 'debit':
+        row['cashBal'] = '9999'
+    elif case == 'changed_hold':
+        row['frozenBal'] = '107'
+    echo = dict(uTime=str(native + (90 if case == 'older' else 120)), details=[row])
+    await private_account_update(wallet, echo)
+    if case == 'duplicate':
+        await private_account_update(wallet, echo)
+    if case == 'expired':
+        now = fault.retention_deadline_ns
+    if case == 'lost_ack':
+        del state.levels[-1].order._spot_wallet_ack
+    if case == 'changed_owner':
+        guard.owner.generation += 1
+    if case == 'fill':
+        wallet.request_fill_confirmation(now)
+    state.sync()
+    state.connector._fill_confirmation_pending = wallet._fill_confirmation_pending
+    if case == 'entry_pending':
+        state.connector._mm_entry_fills = {('BTC-USDT', TradeType.BUY): object()}
+    if case == 'recent_fill':
+        state.connector._last_confirmation_requested_ns = now
+    before = guard.projection.status()
+    actions = await state.run()
+    assert all(isinstance(action, StopExecutorAction) for action in actions)
+    assert not state.controller.create_actions_proposal() and not balance_trusted(wallet, 'USDT')
+    assert not fault.signed_confirmation.is_set() and guard.projection.status() == before
+    expected = {'echo': [], 'duplicate': [], 'lost_ack': state.levels[-1:], 'short': state.levels[:10]}.get(case, state.levels)
+    assert {a.executor_id for a in actions} == {x.executor.config.id for x in expected}, state.controller.processed_data
+    if case in ('echo', 'duplicate'):
+        assert state.controller._quote_retention_deadline_ns == fault.retention_deadline_ns
+        now += 10_000_000
+        await read_wallet(wallet, native + 150, state.rows[0], signed)
+        assert fault.signed_confirmation.is_set() and balance_trusted(wallet, 'USDT')

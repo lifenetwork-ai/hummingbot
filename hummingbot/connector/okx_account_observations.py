@@ -6,7 +6,7 @@ without changing the connector's trading balance semantics or valuing positions.
 import asyncio
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, Inexact, InvalidOperation, localcontext
 from enum import Enum, auto
 from time import monotonic_ns
@@ -228,6 +228,9 @@ class _PrivateConflict(NamedTuple):
         # A lagging REST read advances its own clock, not the private frame.
         return self._replace(signed_through=other.signed_through) == other
 
+    def same_receipt(self, other):
+        return (self.event_ms, self.native_ms, self.amounts) == (other.event_ms, other.native_ms, other.amounts)
+
     def follows_usdt_mark(self, previous):
         """Only valuation and frozen funds moved since the preceding disputed row."""
         before, after = dict(previous.amounts), dict(self.amounts)
@@ -375,7 +378,7 @@ class _BalanceFault(NamedTuple):
     def echoes_disputed_row(self, frame, snapshot):
         """Only a later private echo of the exact signed allocation can preserve the original hold."""
         overlap = self.signed_overlap
-        return (overlap is not None and overlap.require_peer_ack and not overlap.fill_checks
+        return (overlap is not None and not overlap.fill_checks
                 and overlap.private_frame is not None and self.signed_dispute
                 and self.retention_snapshot is snapshot and self.retention_read_ns is not None
                 and frame.reason == 'wallet_private_tie' and frame.native_ms == overlap.native_ms
@@ -385,7 +388,12 @@ class _BalanceFault(NamedTuple):
         # A discarded, regressed read has no snapshot. Never use the old
         # published snapshot as if it had been requested after this dispute.
         if snapshot is None or snapshot.venue_ms < max(self.account_ms, self.currency_ms):
-            if self.signed_dispute and self.retention_row and started_ns > self.received_ns:
+            # A dated Spot tie has a retention waiter too. A stale GET must
+            # not strand it until the next periodic poll. Retrying never
+            # promotes private evidence to signed evidence.
+            tie = (self.signed_confirmation is not None and self.private_conflict is not None
+                   and self.private_conflict.reason == 'wallet_private_tie')
+            if (self.signed_dispute or tie) and self.retention_row and started_ns > self.received_ns:
                 if self.lagging_retries == 0:
                     return _WalletDecision.RETRY
                 if self.lagging_retries == 1:
@@ -841,7 +849,8 @@ def spot_retention_faults(connector, base, snapshot, *, handoff=None):
                 return None, 'signed_evidence_changed'
         overlap = (faults.get('USDT') or faults[base]).signed_overlap
         checks = overlap.fill_checks
-        if overlap.resolved_checks or base in faults or overlap.read_ns != snapshot.read_started_ns:
+        if (overlap.resolved_checks or base in faults or overlap.read_ns != snapshot.read_started_ns
+                or (overlap.require_peer_ack and not checks)):
             # A retired waiter cannot stand in for a later execution, even
             # before that execution has requested its own signed poll.
             pending = getattr(connector, '_mm_entry_fills', None)
@@ -855,6 +864,12 @@ def spot_retention_faults(connector, base, snapshot, *, handoff=None):
             if not checks <= handoff.checks:
                 return None, 'fill_handoff_mismatch'
             if handoff.latest_ns > faults['USDT'].received_ns:
+                return None, 'fill_after_dispute'
+        elif overlap.require_peer_ack:
+            # A completed confirmation can leave both queues empty. Its
+            # timestamp must still precede the read underpinning this hold.
+            last_fill = getattr(connector, '_last_confirmation_requested_ns', None)
+            if type(last_fill) is not int or not 0 <= last_fill < overlap.read_ns:
                 return None, 'fill_after_dispute'
         return faults, None
     selected = {}
@@ -1058,7 +1073,14 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
             and private_conflict.event_ms > max(previous.account_ms, connector._wallet_frame_ms.get(asset, 0))):
         # Fence the in-flight GET but never let a matching WS row confirm
         # the dispute, move its deadline or relax its funding requirements.
-        faults[asset] = previous._replace(account_ms=private_conflict.event_ms, received_ns=received_ns)
+        # A USDT-only overlap initially permits a scoped pending transport.
+        # Once a private tie intervenes only ACKed peers with independent
+        # cover on both legs can stay. Keep both lower bounds and clocks.
+        overlap = previous.signed_overlap
+        if not overlap.require_peer_ack:
+            overlap = replace(overlap, require_peer_ack=True)
+        faults[asset] = previous._replace(account_ms=private_conflict.event_ms, received_ns=received_ns,
+                                          signed_overlap=overlap)
         return
     retention_read_ns = retention_started_ns = None
     failure = None
@@ -1192,11 +1214,14 @@ def _spot_availability_only(connector, asset, fault, amounts, gap):
     frozen = _signed_frozen(snapshot, signed, asset)
     if asset != 'USDT':
         return frozen == amounts['frozenBal'] and connector.spot_wallet_book() is not None
-    # A concurrent change in valuation and allocation still blocks spending.
-    # Skip redundant order reads only for the same acknowledged book with
-    # positive BUY reservations covered under both observations.
-    if frozen is None or amounts['equity'] == signed['equity'] or amounts['frozenBal'] == frozen:
+    # With unchanged equity, preserve the normal sweep for a balanced
+    # freeze/release. A residual in both rows isn't proof of a new order.
+    if frozen is None or amounts['frozenBal'] == frozen:
         return False
+    if amounts['equity'] == signed['equity'] and not (gap > 0 and snapshot.spot_cash_gaps.get(asset, 0) > 0):
+        return False
+    # Only the identical acknowledged book with BUY debits independently
+    # covered by both observations can defer the extra history scan.
     holds = connector.spot_wallet_obligations(snapshot.spot_book)
     return holds.cover_blocker(min(frozen, amounts['frozenBal']), min(_free_cash(signed), _free_cash(amounts))) is None
 
@@ -1226,7 +1251,7 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
     # A dated local dispute can use the serial reader while order GETs drain,
     # or just after a full sweep if no urgent order status needs a new sweep.
     local_wallet = signed_dispute and reason in ('wallet_signed_conflict', 'wallet_signed_dispute')
-    valuation_update = base_availability_update = False
+    valuation_update = availability_update = False
     split = signed_split = gap_match = change = None
     routine = False
     if amounts is not None:
@@ -1239,15 +1264,12 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
             # Keep the warning if any intermediate allocation was unbalanced.
             fault = _disputed_spot_fault(connector.balance_faults[asset], asset, connector.balance_snapshot)
             verified = fault is not None and _freeze_failure(connector, asset, private_conflict) is None
-            if first_dispute and verified and asset == 'USDT':
+            if first_dispute and verified:
                 signed = connector.account_balance_observations[asset]
-                # A valuation can also move availEq. Refresh it before
-                # admission, but it does not itself require order history.
-                valuation_update = (amounts['equity'] != signed.get('equity')
-                                    and (available_change in ('equity', 'available_equity')
-                                         or _spot_availability_only(connector, asset, fault, amounts, gap)))
-            elif first_dispute and verified and asset != 'USDT':
-                base_availability_update = _spot_availability_only(connector, asset, fault, amounts, gap)
+                valuation_update = (asset == 'USDT' and amounts['equity'] != signed.get('equity')
+                                    and available_change in ('equity', 'available_equity'))
+                if not valuation_update:
+                    availability_update = _spot_availability_only(connector, asset, fault, amounts, gap)
             routine = (verified and fault.cash_hold is not None and fault.cash_hold.exact
                        and fault.retention_deadline_ns is not None
                        and fault.retention_read_ns <= fault.received_ns < fault.retention_deadline_ns
@@ -1255,7 +1277,7 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                        and (change in ('freeze', 'release') or (asset == 'USDT' and change == 'equity_only')))
     if ((private_conflict or signed_dispute) and active
             or local_wallet and connector.can_refresh_wallet_only(valuation_update=valuation_update,
-                                                                  base_availability_update=base_availability_update)):
+                                                                  availability_update=availability_update)):
         queued = notifier.request_refresh(active=active, wallet=True)
         action = 'wallet' if queued else 'coalesced'
     else:
@@ -1373,11 +1395,20 @@ def _request_private_recheck(connector, details, event_ms, native_ms, *, reason,
             # Until the next signed read the staged row has no signed guard.
             # Its original WS echo therefore arrives as a private tie.
             if previous.signed_overlap and reason == 'wallet_private_tie':
-                if (frame.event_ms, frame.native_ms, frame.amounts) == (event_ms, native_ms, key.amounts):
+                if frame.same_receipt(key):
                     return
                 if previous.account_ms == event_ms and previous.echoes_disputed_row(key, connector.balance_snapshot):
                     return
             elif frame.same_frame(key):
+                return
+            elif (frame.reason == 'wallet_private_tie' and reason == 'wallet_signed_conflict'
+                  and previous.signed_confirmation is not None and previous.lagging_retries
+                  and signed_through is not None and frame.event_ms > signed_through and floor_ms == native_ms
+                  and frame.same_receipt(key)):
+                # A lagging GET changed the classification of the same WS
+                # receipt. Fence private updates without restarting its poll.
+                if not previous.needs_signed_read:
+                    connector.balance_faults[details['ccy']] = previous._replace(needs_signed_read=True)
                 return
         if not connector.balance_faults:
             resolved = connector.wallet_evidence.resolved_replays.get(details['ccy'])

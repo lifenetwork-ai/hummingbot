@@ -4557,7 +4557,9 @@ async def test_spot_mark_moving_available_equity_preserves_only_cash_bound_capac
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['debit', 'release', 'principal', 'lost_ack', 'cancel', 'fill', 'shared',
-                                  'overdue', 'stale', 'scheduled', 'expired', 'low_cover', 'peer_changed'])
+                                  'overdue', 'stale', 'scheduled', 'expired', 'low_cover', 'peer_changed',
+                                  'fixed_debit', 'fixed_release', 'fixed_short', 'fixed_partial', 'fixed_fee',
+                                  'fixed_balanced', 'fixed_signed_balanced'])
 async def test_spot_quote_allocation_rechecks_cash_without_rescanning_an_unchanged_book(monkeypatch, case):
     from test.hummingbot.connector.okx_lifecycle_replay import managed_spot_book, mark_rows
 
@@ -4567,7 +4569,17 @@ async def test_spot_quote_allocation_rechecks_cash_without_rescanning_an_unchang
     monkeypatch.setattr('hummingbot.connector.okx_account_poll.monotonic', lambda: now)
     monkeypatch.setattr('hummingbot.connector.okx_account_poll.time', lambda: now)
     original, changed = mark_rows(1000, 'hold_negative')
-    changed.update(availBal='81' if case == 'release' else '78', availEq='77')
+    changed.update(availBal='81' if case in ('release', 'fixed_release') else '78', availEq='77')
+    if case.startswith('fixed_'):
+        changed.update(eq=original['eq'], upl=original['upl'])
+    if case == 'fixed_short':
+        changed['frozenBal'] = '4.99'
+    if case == 'fixed_fee':
+        changed['availEq'] = '5'
+    if case == 'fixed_balanced':
+        changed['frozenBal'] = '22'
+    if case == 'fixed_signed_balanced':
+        original['frozenBal'] = '20'
     with managed_spot_book() as (market, owner):
         poll = market._poll_notifier
         market._set_current_timestamp(now)
@@ -4575,7 +4587,9 @@ async def test_spot_quote_allocation_rechecks_cash_without_rescanning_an_unchang
         market._time_synchronizer.add_time_offset_ms_sample(100)
         await read_wallet(market, 1100, original)
         poll.last_full_started = now - (market.LONG_POLL_INTERVAL if case == 'overdue' else 6.)
-        if case == 'principal':
+        if case == 'fixed_partial':
+            market.in_flight_orders['buy'].current_state = OrderState.PARTIALLY_FILLED
+        elif case == 'principal':
             changed['cashBal'] = '101'
         elif case == 'lost_ack':
             owner.spot_outflow._recorded_creations.clear()
@@ -4598,7 +4612,7 @@ async def test_spot_quote_allocation_rechecks_cash_without_rescanning_an_unchang
             market._order_tracker.stop_tracking_order('sell')
         await private_account_update(market, dict(uTime='1200', details=[changed]))
         assert 'USDT' in market.balance_faults and poll.is_set()
-        if case not in ('debit', 'release'):
+        if case not in ('debit', 'release', 'fixed_debit', 'fixed_release'):
             assert poll.full_poll
             return
         assert_quote_blocked(market)
@@ -4610,3 +4624,43 @@ async def test_spot_quote_allocation_rechecks_cash_without_rescanning_an_unchang
         market._update_order_status.assert_not_awaited()
         assert poll.last_full_started == now - 6
         assert not market.balance_faults and available_quote(market) == 77
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asset', ['BTC', 'USDT'])
+@pytest.mark.parametrize('case', ['newer', 'regressed', 'repeated'])
+async def test_spot_private_tie_rechecks_lagging_rest_without_waiting_for_a_clock_tick(asset, case):
+    wallet = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    original = cash(asset, 10, 1000)
+    await read_wallet(wallet, 1100, original)
+    first = cash(asset, 10, 1200)
+    await private_account_update(wallet, dict(uTime='1250', details=[first]))
+    tie = dict(uTime='1500', details=[dict(first, availBal='9', availEq='9', frozenBal='1')])
+    await private_account_update(wallet, tie)
+    waiter, = okx_account_observations.pending_wallet_rechecks(wallet, 'BTC-USDT', for_retention=True)
+    assert not okx_account_observations.pending_wallet_rechecks(wallet, 'BTC-USDT')
+    notifier = wallet._active_poll_notifier = wallet._poll_notifier
+    notifier.clear()
+    reads = []
+
+    async def confirm():
+        assert not waiter.is_set() and not admission_balance(wallet, asset).trusted
+        stamp = (1099 if case == 'regressed' else 1300) if not reads or case == 'repeated' else 1600
+        reads.append(stamp)
+        await read_wallet(wallet, stamp, original if stamp < 1100 else first)
+        if case == 'repeated':
+            await private_account_update(wallet, tie)
+
+    try:
+        await notifier.read(confirm)
+        if case == 'repeated':
+            assert reads == [1300, 1300]
+            assert not waiter.is_set() and notifier._wallet_retry is not None
+            await read_wallet(wallet, 1600, first)
+        else:
+            assert reads == [1099 if case == 'regressed' else 1300, 1600]
+        assert waiter.is_set() and not wallet.balance_faults
+        assert not notifier.refresh.is_set() and notifier._wallet_retry is None
+    finally:
+        notifier.consume_wallet_refresh()
+        wallet._active_poll_notifier = None

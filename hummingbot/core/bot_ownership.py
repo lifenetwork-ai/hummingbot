@@ -3070,10 +3070,15 @@ class BotOwnership:
 
     @staticmethod
     async def _refresh_orders(connector, orders, *, limiter=None, terminal_guard=None, local_rejection=None,
-                              wait_for_local_rejection=None, cancellation=None, worker_limit=3, retry_deadline=None):
+                              wait_for_local_rejection=None, cancellation=None, worker_limit=3, retry_deadline=None,
+                              post_checkpoint=False):
         from hummingbot.connector.markets_recorder import MarketsRecorder
+        from hummingbot.connector.okx_account_observations import venue_update_ms
         from hummingbot.connector.okx_account_poll import OKXAccountPolling
         from hummingbot.connector.okx_order_status import OKXOrderNotFoundError
+        from hummingbot.connector.okx_order_terms import OrderTerms
+        from hummingbot.core.okx_fill_proof import matches_empty_cancellation, order_evidence
+        from hummingbot.core.spot_outflow import MAX_ORDER_FILLS
 
         # Failed maker attempts remain part of terminal checkpoint proof. Read
         # every order, but do not serialize their network latency across the
@@ -3094,14 +3099,62 @@ class BotOwnership:
                 if current is not None and current is not order:
                     raise IOError('Tracked order was replaced during reconciliation.')
 
+        def empty_cancel(order):
+            if (not post_checkpoint or not isinstance(connector, OKXAccountPolling) or connector.name != 'okx'
+                    or order.current_state != OrderState.CANCELED or not order.exchange_order_id
+                    or getattr(order, '_managed_recovery_order', False) is not True
+                    or order.executed_amount_base or order.executed_amount_quote or order.order_fills
+                    or not connector._settled_cache_entry(order)):
+                return None
+            recorder = MarketsRecorder.service_recorder_for(connector)
+            if recorder is None or recorder.cleanup_operation_id is not None:
+                return None
+            evidence = order_evidence(order)
+            if evidence.matches_unfilled(order.exchange_order_id, OrderState.CANCELED):
+                return evidence.latest
+            return None
+
+        async def first_fill_page(order):
+            async with aclosing(connector._fill_pages_for_order(order, reconcile=True)) as pages:
+                page = await anext(pages)
+            check_identity(order)
+            if page:
+                # A late execution must veto an empty follow-up, even if
+                # the status read fails or history regresses on retry.
+                order_evidence(order).read_page(connector, order, page, limit=MAX_ORDER_FILLS)
+            return not page
+
+        async def refresh_empty_cancel(order, anchor):
+            # Only a routine poll may join this proof. Each checkpoint
+            # starts two fresh GETs within the existing shared limits.
+            with connector.share_fill_read(order) as publish:
+                status, empty = await gather_venue_proof_reads(
+                    shutdown_order_read(read_status, order, deadline=retry_deadline, timeout=5, limiter=limiter),
+                    shutdown_order_read(first_fill_page, order, deadline=retry_deadline, timeout=5, limiter=limiter))
+                check_identity(order)
+                raw = (status.misc_updates or {}).get('venue_order') if empty and status is not rejected else None
+                if (isinstance(raw, dict) and status.new_state == OrderState.CANCELED and empty_cancel(order) is anchor
+                        and status.client_order_id == order.client_order_id and status.exchange_order_id == anchor.exchange_id
+                        and venue_update_ms(raw) == anchor.updated_ms
+                        and matches_empty_cancellation(raw, OrderTerms.tracked(order, perpetual=False),
+                                                       exchange_id=anchor.exchange_id, working_amount=order.amount)):
+                    publish()
+                    return status, True
+                return status, False
+
         async def refresh_order(order):
             if local_rejection is not None and local_rejection(order):
                 return None
             if terminal_guard is not None and await terminal_guard.refresh_canceled_order(
                     connector, order, retry_deadline=retry_deadline, limiter=limiter):
                 return None  # Strong status/fills/status proof already applied native fills and terminal state.
+            anchor = empty_cancel(order)
+            proved_empty = False
             try:
-                status = await shutdown_order_read(read_status, order, deadline=retry_deadline, timeout=5, limiter=limiter)
+                if anchor is None:
+                    status = await shutdown_order_read(read_status, order, deadline=retry_deadline, timeout=5, limiter=limiter)
+                else:
+                    status, proved_empty = await refresh_empty_cancel(order, anchor)
             except OKXOrderNotFoundError as error:
                 return error
             if status is rejected:
@@ -3119,8 +3172,12 @@ class BotOwnership:
             read_fills = connector._all_trade_updates_for_order
             if isinstance(connector, OKXAccountPolling):
                 read_fills = partial(read_fills, reconcile=True)
-            fills = await shutdown_order_read(read_fills, order,
-                                              deadline=retry_deadline, timeout=5, limiter=limiter)
+            if proved_empty:
+                fills = []
+            else:
+                fills = await shutdown_order_read(read_fills, order, deadline=retry_deadline, timeout=5, limiter=limiter)
+                if anchor is not None:
+                    order_evidence(order).require_coverage({trade.trade_id: trade for trade in fills})
             check_identity(order)
             recorder = MarketsRecorder.service_recorder_for(connector)
             if recorder is not None:
@@ -3471,7 +3528,8 @@ class BotOwnership:
                     await self._refresh_orders(connector, remote_orders, limiter=limiter,
                                                terminal_guard=self.spot_outflow, local_rejection=local_rejection,
                                                wait_for_local_rejection=wait_for_local_rejection, cancellation=cancellation,
-                                               worker_limit=proof_workers, retry_deadline=deadline)
+                                               worker_limit=proof_workers, retry_deadline=deadline,
+                                               post_checkpoint=held_snapshot and keep_market_data and cancellation is None)
                 if cancellation is not None:
                     await asyncio.shield(cancellation)
                 while any(order.is_open and order.client_order_id not in deferred for order in orders):
