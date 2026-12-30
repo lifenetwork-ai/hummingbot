@@ -165,6 +165,39 @@ def test_btc_at_lower_inventory_band_does_not_restore_sell():
     assert 'inventory_skew_sell_suppressed' in item.quote_diagnostics['reasons']['SELL']
 
 
+@pytest.mark.parametrize('pct,reason', [
+    ('.5199', 'inventory_skew_buy_below_minimum'),
+    ('.52', 'inventory_skew_buy_suppressed'),
+    ('.53', 'inventory_skew_buy_suppressed'),
+])
+def test_upper_inventory_band_explains_missing_buy_without_increasing_its_budget(pct, reason):
+    item, _ = btc_edge_controller(pct, runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    actions = item.create_actions_proposal()
+    assert actions and all(a.executor_config.side == TradeType.SELL for a in actions)
+    assert item.quote_diagnostics['reasons']['BUY'] == [reason]
+
+
+def test_missing_lot_cannot_explain_a_rejected_buy_as_inventory_policy():
+    item, connector = btc_edge_controller('.5199')
+    rule = connector.trading_rules['BTC-USDT']
+    rule.min_base_amount_increment = Decimal('0')
+    assert item._skew_size_reason(TradeType.BUY, 'buy_0', rule, Decimal(63816),
+                                  Decimal('.000001'), Decimal(0)) == 'order_size_rejected'
+
+
+def test_skew_does_not_mask_an_invalid_buy_rounding_or_an_undersized_baseline():
+    item, connector = btc_edge_controller('.51')
+    connector.trading_rules['BTC-USDT'] = TradingRule(
+        'BTC-USDT', min_order_size=Decimal('.001'), min_base_amount_increment=Decimal('.00000001'))
+    item.update_reference()
+    item.create_actions_proposal()
+    assert item.quote_diagnostics['reasons']['BUY'] == ['order_size_rejected']
+    connector.quantize_order_amount.side_effect = lambda _, qty: qty + Decimal('.001')
+    item.create_actions_proposal()
+    assert item.quote_diagnostics['reasons']['BUY'] == ['order_size_rejected']
+
+
 @pytest.mark.parametrize('reserved,expected', [('98', True), ('99', False)])
 def test_btc_minimum_sell_respects_existing_buy_reservations(reserved, expected):
     item, _ = btc_edge_controller('.4802')

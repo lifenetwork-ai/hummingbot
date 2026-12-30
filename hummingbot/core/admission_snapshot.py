@@ -6,6 +6,18 @@ from dataclasses import dataclass, field
 _admission = ContextVar("order_admission", default=None)
 
 
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class SpotReceipt:
+    """One receiving currency with unchanged principal during an allocation dispute."""
+    connector: object
+    asset: str
+    dispute: object
+
+    def matches(self, other):
+        return (other is not None and self.connector is other.connector
+                and self.asset == other.asset and self.dispute is other.dispute)
+
+
 @dataclass(slots=True)
 class AdmissionSnapshot:
     """Observations only. A decision is never cached or shared across gates."""
@@ -16,6 +28,7 @@ class AdmissionSnapshot:
     pending_handoffs: set[str] | None = None
     balances: dict | None = field(default_factory=dict)
     spot_fees: dict | None = field(default_factory=dict)
+    spot_receipt: SpotReceipt | None = None
 
     def controllers_for(self, load):
         if self.controllers is None:
@@ -53,7 +66,16 @@ def admission_snapshot(order=None, *, dispatch=False):
         scope.pending_handoffs = None
         scope.balances = None
         scope.spot_fees = None
+        scope.spot_receipt = None
         _admission.reset(token)
+
+
+def receiving_asset(connector):
+    """The native gate can use this asset for inventory only, never for spending."""
+    scope = _admission.get()
+    if scope is not None and scope.spot_receipt is not None and scope.spot_receipt.connector is connector:
+        return scope.spot_receipt.asset
+    return None
 
 
 def current_dispatch_order():

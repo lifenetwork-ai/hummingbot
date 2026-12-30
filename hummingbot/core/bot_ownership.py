@@ -22,6 +22,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError, Timeou
 
 from hummingbot.connector.okx_account_observations import (
     WALLET_RECHECK_WAIT_SECONDS,
+    WalletEvidence,
     live_account_identity,
     pending_wallet_rechecks,
     wait_wallet_confirmations,
@@ -62,6 +63,7 @@ from hummingbot.core.order_submission_guard import (
     current_session_scope,
     has_rejection_proof,
     no_ack_or_fill,
+    spot_maker_receipt,
 )
 from hummingbot.core.position_scope import checked_position_key
 from hummingbot.core.recovery import gather_venue_proof_reads
@@ -1256,7 +1258,7 @@ class BotOwnership:
             pass
         return deadline
 
-    def _quote_wallet_rechecks(self, connector, order):
+    def _quote_wallet_rechecks(self, connector, order, *, admission_denied=False):
         from hummingbot.core.cleanup_authority import current_cleanup_scope
 
         if (current_session_scope() is None or getattr(connector, 'name', None) != 'okx'
@@ -1264,7 +1266,12 @@ class BotOwnership:
                 or order.position == PositionAction.CLOSE or not order.is_pending_create or order.exchange_order_id
                 or order.client_order_id in self.sent_intents or current_cleanup_scope() is not None):
             return ()
-        return pending_wallet_rechecks(connector, order.trading_pair)
+        pending = pending_wallet_rechecks(connector, order.trading_pair)
+        # A receipt only avoids a speculative wait. If authority actually
+        # requires both balances, keep its proof and retry outside the writer.
+        if pending and not admission_denied and spot_maker_receipt(connector, order) is not None:
+            return ()
+        return pending
 
     def _pending_buy_proof(self, *, order=None, request=None):
         guard = self.spot_outflow
@@ -1547,7 +1554,7 @@ class BotOwnership:
         client_id = data['clOrdId'] if sending else order.client_order_id
         context = deadline = identity = None
         dispatch = dispatch_context is not None
-        with admission_snapshot(order, dispatch=dispatch):
+        with admission_snapshot(order, dispatch=dispatch) as observation:
             if dispatch and (order is None or order.client_order_id != client_id
                              or not any(market is connector for market in self.connectors.values())
                              or connector.in_flight_orders.get(client_id) is not order
@@ -1610,7 +1617,15 @@ class BotOwnership:
                     if (sending and scope and connector.name == 'okx' and order.order_type == OrderType.LIMIT_MAKER
                             and order.position != PositionAction.CLOSE and order.is_pending_create):
                         pending = pending_wallet_rechecks(connector, order.trading_pair)
-                        if pending:
+                        receipt = observation.spot_receipt
+                        if receipt is not None and receipt.matches(spot_maker_receipt(connector, order)):
+                            evidence = getattr(connector, 'wallet_evidence', None)
+                            if dispatch and isinstance(evidence, WalletEvidence):
+                                if order.trade_type == TradeType.BUY:
+                                    evidence.metrics.principal_buy_dispatch += 1
+                                else:
+                                    evidence.metrics.principal_sell_dispatch += 1
+                        elif pending or receipt is not None:
                             error = MarketDataOrderWait("Spot wallet changed during native admission.")
                             error.blocked_gate = gate
                             error.blocked_reason = 'account_balance_unavailable'
@@ -2573,7 +2588,7 @@ class BotOwnership:
                 # Only a concrete outstanding proof can wake this unsent
                 # identity. A stale denial string alone cannot grant a retry.
                 if denial in (None, 'account_balance_unavailable'):
-                    error.wallet_rechecks = self._quote_wallet_rechecks(connector, order)
+                    error.wallet_rechecks = self._quote_wallet_rechecks(connector, order, admission_denied=True)
                 elif (reason == 'entry_admission_changed' and denial == 'entry_fill_pending'
                       and gate in ('intent', 'final') and order.position != PositionAction.CLOSE):
                     from hummingbot.core.entry_fill_guard import entry_fill_recheck

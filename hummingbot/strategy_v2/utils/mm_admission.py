@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Optional
 
+from hummingbot.core.admission_snapshot import receiving_asset
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.order_submission_guard import admission_balance
 from hummingbot.core.spot_wallet_policy import SpotFunds, WalletAction, WalletComparison
@@ -127,6 +128,12 @@ def entry_funds(connector, pair, *, spot, connectors=None, side=None):
     if not spot:
         return available_quote(connector, spot=False, connectors=connectors), ZERO
     funds = spot_funds(connector, pair, connectors=connectors)
+    # Only the exact native order can budget zero spending in the receiving
+    # currency. Proposals and the raw SpotFunds observation still require both.
+    if side == TradeType.BUY and receiving_asset(connector) == pair.split('-')[0]:
+        funds = SpotFunds(funds.quote, ZERO, funds.versions)
+    elif side == TradeType.SELL and receiving_asset(connector) == 'USDT':
+        funds = SpotFunds(ZERO, funds.base, funds.versions)
     action = WalletAction.SIZE if side is None else WalletAction.SEND
     unavailable = funds.quote is None or funds.base is None
     comparison = getattr(getattr(connector, 'wallet_evidence', None), 'comparison', None)

@@ -9,7 +9,7 @@ GROUPS = ('balance', 'inventory', 'bootstrap', 'guard', 'policy')
 RESTRICTIONS = {
     'insufficient_quote_balance': 'balance', 'insufficient_base_balance': 'balance',
     'reduction_fee_balance_unavailable': 'balance', 'inventory_limit': 'inventory',
-    'inventory_skew_sell_suppressed': 'inventory',
+    'inventory_skew_buy_suppressed': 'inventory', 'inventory_skew_sell_suppressed': 'inventory',
     'spot_outflow_limit': 'policy', 'volatility_paused': 'guard',
     'reference_deviation': 'guard', 'reference_out_of_bounds': 'guard',
     'quote_out_of_bounds': 'guard', 'sideways_breakout': 'guard',
@@ -21,7 +21,8 @@ RESTRICTIONS = {
     'bootstrap_quote_crossing': 'bootstrap',
 }
 NORMAL_WAITS = PENDING_QUOTE_REASONS | {
-    'allocation_limit', 'reduction_reserved', 'inventory_skew_sell_below_minimum', 'level_price_occupied',
+    'allocation_limit', 'reduction_reserved', 'level_price_occupied',
+    'inventory_skew_buy_below_minimum', 'inventory_skew_sell_below_minimum',
 }
 
 # Only bounded local codes may enter the per-minute diagnostic.

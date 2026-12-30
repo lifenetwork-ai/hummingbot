@@ -125,7 +125,11 @@ async def test_guard_wait_retires_unsent_maker_until_a_fresh_controller_proposal
         owner.mm_entry_denial = denial
         return False
 
-    owner._quote_wallet_rechecks = lambda *_: ('pending',)
+    def rechecks(connector, order, *, admission_denied):
+        assert admission_denied
+        return ('pending',)
+
+    owner._quote_wallet_rechecks = rechecks
     owner.mm_order_ready_check = blocked
     owner.mm_ready_check = lambda: False
     state.order.exchange_order_id, state.order.current_state = None, OrderState.PENDING_CREATE

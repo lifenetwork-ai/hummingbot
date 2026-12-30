@@ -4,6 +4,7 @@ import type { OverviewModel } from './model'
 import type { CapitalRiskView, LiquidityMarketView, MandateView } from './supplement'
 import {
   applyQuoteRecoveryConfirmation,
+  classifyMarketQuote,
   createQuoteRecoveryState,
   deriveTriageFinding,
 } from './triage'
@@ -53,6 +54,21 @@ describe('deriveTriageFinding', () => {
     market: 'spot', pair: 'LIFE-USDT', observation: 'fresh',
     buyOrderCount: 2, sellOrderCount: 2, twoSided: true,
   } as LiquidityMarketView
+
+  it.each(['inventory_skew_buy_suppressed', 'inventory_skew_buy_below_minimum'])(
+    'keeps guard guidance when only the BUY reason %s is available', (reason) => {
+      const idle = { pending: false, pendingCreateCount: 0, pendingCancelCount: 0, diagnosis: null }
+      const finding = classifyMarketQuote({
+        ...book, buyOrderCount: 0, twoSided: false,
+        sides: {
+          buy: { ...idle, orderCount: 0, state: 'blocked', reasonCodes: [reason] },
+          sell: { ...idle, orderCount: 2, state: 'working', reasonCodes: [] },
+        },
+      }, null)
+      expect(finding.kind).toBe('one_sided')
+      expect(finding.doNot.join(' ')).toContain('Do not reset protective state')
+    },
+  )
 
   it.each(['waiting_for_mm_readiness', 'reconciling_orders'])(
     'preserves fresh liquidity warnings during %s but rejects mismatched snapshots', (phase) => {

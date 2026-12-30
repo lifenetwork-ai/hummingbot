@@ -20,6 +20,8 @@ REASONS = {
     'uncertain_base_reserved': 'Available tokens after reservations do not cover the proposed Spot SELL and fees.',
     'uncertain_order_risk_paused': 'This side is paused while the bot verifies an unresolved exchange order.',
     'allocation_limit': 'The configured quote allocation is already reserved.',
+    'inventory_skew_buy_suppressed': 'Spot BUY is paused at the upper inventory skew boundary.',
+    'inventory_skew_buy_below_minimum': 'The Spot BUY size after inventory skew is below the exchange minimum.',
     'inventory_skew_sell_suppressed': 'Spot SELL is paused at the lower inventory skew boundary.',
     'inventory_skew_sell_below_minimum': 'The Spot SELL size after inventory skew is below the exchange minimum.',
     'order_size_rejected': 'The rounded order did not pass size or allocation checks.',
@@ -107,10 +109,8 @@ def wait_diagnosis(observation, side, codes, *, proposal, fresh, previous, delta
             action = REASONS['entry_fill_pending']
         elif set(codes) & {'insufficient_quote_balance', 'insufficient_base_balance', 'account_balance_unavailable'}:
             action = 'Check available balances and open-order reservations.'
-        elif 'inventory_skew_sell_suppressed' in codes:
-            action = REASONS['inventory_skew_sell_suppressed']
-        elif 'inventory_skew_sell_below_minimum' in codes:
-            action = REASONS['inventory_skew_sell_below_minimum']
+        elif skew := next((code for code in codes if code.startswith('inventory_skew_') and code in REASONS), None):
+            action = REASONS[skew]
         elif set(codes) & {'inventory_limit', 'allocation_limit', 'spot_outflow_limit', 'spot_outflow_blocked'}:
             action = 'Review exposure and configured limits; do not reset protective state to bypass them.'
         else:

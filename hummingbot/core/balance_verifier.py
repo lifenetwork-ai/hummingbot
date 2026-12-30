@@ -27,7 +27,7 @@ from hummingbot.connector.okx_account_observations import (
 )
 from hummingbot.connector.okx_position_evidence import position_is_fresh
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
-from hummingbot.core.admission_snapshot import current_balance_samples
+from hummingbot.core.admission_snapshot import current_balance_samples, receiving_asset
 from hummingbot.core.spot_wallet_policy import SpotRetentionProof
 
 
@@ -372,11 +372,26 @@ class BalanceVerifier:
     def _engine_only(self):
         return self.trusted and self.snapshot is None and not self.reports_cash
 
-    def spot_inventory(self):
+    def inventory_sample(self, connector, now, max_age, *, tolerance=0):
+        if connector is not None and receiving_asset(connector) == self.asset:
+            # The native order has independent evidence of principal only.
+            # Keep state(), shared(), spendable() and all fill proofs untrusted.
+            stamp = self.observation_time
+            if (self.selected_peer is not None or not self.signed_through_ms or not _timestamp(stamp)
+                    or not _timestamp(now) or not -tolerance <= now - stamp <= max_age):
+                raise ValueError('account_balance_unavailable')
+            return _amount(self.cash), stamp
+        sample = self.shared(now, max_age, tolerance=tolerance)
+        return sample.amounts[0], sample.observation_time
+
+    def spot_inventory(self, connector=None):
         """Never let margin equity understate Spot cash when checking the inventory cap."""
         total = _amount(self.engine_total)
         if self._engine_only():
             return total
+        if connector is not None and receiving_asset(connector) == self.asset:
+            principal, _ = self.inventory_sample(connector, self.captured_at, _wallet_max_age())
+            return max(total, principal)
         state = self.state()
         if state is BalanceState.VERIFIED_ZERO and total == 0:
             inventory = total
@@ -739,11 +754,11 @@ def inventory_cash(connector, assets, now, max_age=None, *, connectors=None):
         if balance._engine_only() and balance.observed_at is None:
             balances.append(None)
         else:
-            balances.append(balance.shared(now, max_age, tolerance=1))
+            balances.append(balance.inventory_sample(connector, now, max_age, tolerance=1))
     if any(b is None for b in balances):
         return None
     try:
-        return tuple(_amount(b.amounts[0]) for b in balances), min(b.observation_time for b in balances)
+        return tuple(_amount(amount) for amount, _ in balances), min(stamp for _, stamp in balances)
     except ValueError:
         return None
 

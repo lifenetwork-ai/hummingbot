@@ -5,6 +5,18 @@ import pytest
 from hummingbot.core.mm_liquidity import LiquidityObserver, liquidity_view, own_quotes
 
 
+@pytest.mark.parametrize('reason,detail', [
+    ('inventory_skew_buy_suppressed', 'upper inventory'),
+    ('inventory_skew_buy_below_minimum', 'below the exchange minimum'),
+])
+def test_buy_skew_diagnosis_reports_the_actual_policy(reason, detail):
+    value = observation(empty=True, reasons={'BUY': [reason], 'SELL': []})
+    result = sample(LiquidityObserver(), 1000, value)
+    buy = result['sides']['BUY']
+    assert buy['reason_codes'] == [reason]
+    assert detail in buy['diagnosis']['next_action']
+
+
 @pytest.mark.parametrize('reason', ['reduction_basis_unavailable', 'reduction_reserved', 'reduction_dust',
                                     'reduction_fee_unavailable', 'reduction_price_not_profitable',
                                     'uncertain_reservation_limit', 'uncertain_fee_unavailable',

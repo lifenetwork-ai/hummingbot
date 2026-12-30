@@ -14,6 +14,7 @@ from hummingbot.client.config.runtime_config import postgres_requested
 from hummingbot.connector.okx_scope import OKX_CONNECTORS
 from hummingbot.core.admission_snapshot import (  # noqa: F401
     AdmissionSnapshot,
+    SpotReceipt,
     admission_observations,
     admission_snapshot,
     current_dispatch_order,
@@ -288,6 +289,37 @@ def _spot_create_task(owner, connector, order):
             or connector.in_flight_orders.get(identity) is not order or not order.is_pending_create or not no_ack_or_fill(order)):
         return None
     return task
+
+
+def spot_maker_receipt(connector, order):
+    """Identify an already prepared cash maker receiving a disputed allocation."""
+    from hummingbot.connector.okx_account_observations import spot_principal_observation
+    from hummingbot.core.data_type.common import OrderType, PositionAction
+
+    base, _, quote = order.trading_pair.partition('-')
+    if not base or base == quote or quote != 'USDT':
+        return None
+    asset = base if order.trade_type == TradeType.BUY else quote
+    dispute = spot_principal_observation(connector, asset)
+    if dispute is None:
+        return None
+    owner = _spot_wallet_owner(connector)
+    scope, entry = current_session_scope(), current_executor_scope()
+    if (owner is None or scope is None or scope != getattr(owner, 'mm_wallet_scope', None)
+            or not isinstance(entry, dict) or current_quote_level() is None
+            or (entry.get('mm_session_id'), entry.get('mm_generation')) != scope
+            or getattr(order, '_local_quote_scope', None) != (scope, entry.get('controller_id'), entry.get('id'), current_quote_level())
+            or entry.get('trading_pair') != order.trading_pair or entry.get('side') != order.trade_type.value
+            or order.order_type != OrderType.LIMIT_MAKER or order.position == PositionAction.CLOSE
+            or order.trade_type not in (TradeType.BUY, TradeType.SELL)
+            or _spot_create_task(owner, connector, order) is None):
+        return None
+    if spot_wallet_scope(connector, disputed_assets=(base,)) is None:
+        return None
+    # An existing BUY can still require quote collateral even after a partial fill.
+    if asset == quote and any(peer.trade_type == TradeType.BUY for peer in connector.in_flight_orders.values()):
+        return None
+    return SpotReceipt(connector, asset, dispute)
 
 
 def recording_spot_send(connector, order):

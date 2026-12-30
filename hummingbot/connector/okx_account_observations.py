@@ -42,6 +42,8 @@ class WalletReadMetrics:
     cash_preserving_marks: int = 0
     fixed_hold_marks: int = 0
     order_backed_marks: int = 0
+    principal_buy_dispatch: int = 0
+    principal_sell_dispatch: int = 0
     cash_capped_marks: int = 0
     signed_surplus_marks: int = 0
     urgent_polls: int = 0
@@ -70,6 +72,8 @@ class WalletReadMetrics:
                     wallet_cash_preserving_marks_total=self.cash_preserving_marks,
                     wallet_fixed_hold_marks_total=self.fixed_hold_marks,
                     wallet_order_backed_marks_total=self.order_backed_marks,
+                    wallet_principal_buy_dispatch_total=self.principal_buy_dispatch,
+                    wallet_principal_sell_dispatch_total=self.principal_sell_dispatch,
                     wallet_cash_capped_marks_total=self.cash_capped_marks,
                     wallet_signed_surplus_marks_total=self.signed_surplus_marks,
                     wallet_urgent_polls_total=self.urgent_polls,
@@ -326,6 +330,7 @@ class _BalanceFault(NamedTuple):
     usdt_cash_capped: bool = False
     signed_overlap: _SignedOverlap | None = None
     signed_mark_echo_ns: int | None = None
+    availability_only: bool = False
 
     @property
     def retention_row(self):
@@ -451,6 +456,24 @@ def _disputed_spot_fault(fault, asset, snapshot):
             or snapshot.confirmed_times.get(asset) != conflict.native_ms):
         return None
     return fault
+
+
+def spot_principal_observation(connector, asset):
+    """Prove only the receiving currency's total, never its spending power or a fill."""
+    faults = getattr(connector, 'balance_faults', None)
+    if not isinstance(faults, dict) or faults.keys() != {asset} or not _spot_only_wallet(connector):
+        return None
+    snapshot = connector.balance_snapshot
+    fault = _disputed_spot_fault(faults[asset], asset, snapshot)
+    if (fault is None or not fault.availability_only or not fault.signed_dispute or fault.signed_overlap
+            or fault.signed_confirmation is None or fault.signed_confirmation.is_set()
+            or fault.retention_read_ns != snapshot.read_started_ns or fault.retention_deadline_ns is None
+            or not snapshot.read_started_ns <= fault.received_ns <= monotonic_ns() < fault.retention_deadline_ns
+            or confirmed_currency_ms(connector, asset) != fault.private_conflict.native_ms
+            or getattr(connector, '_mm_entry_fills', None) or _spot_fill_checks(connector) != frozenset()):
+        return None
+    last_fill = getattr(connector, '_last_confirmation_requested_ns', None)
+    return fault if type(last_fill) is int and 0 <= last_fill < snapshot.read_started_ns else None
 
 
 def _freeze_failure(connector, asset, conflict):
@@ -1050,7 +1073,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
         failure = 'frame_not_newer'
     cash_hold = None
     amounts_since_ns = allocation_since_ns = cash_split_since_ns = signed_mark_echo_ns = None
-    usdt_mark_only = usdt_cash_capped = False
+    usdt_mark_only = usdt_cash_capped = availability_only = False
     if retention_read_ns:
         # New envelopes always advance the venue fence. Remember when these
         # exact amounts first appeared, without carrying across an A-B-A change.
@@ -1074,6 +1097,17 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
             row = dict(private_conflict.amounts)
             _, gap = _cash_split_and_gap(connector, asset, row)
             cash_hold = _SpotCashHold.from_row(row, gap, previous=cash_hold)
+            # All frames since the signed read must agree on principal, equity
+            # and frozen funds. A later echo cannot erase an earlier change.
+            signed = connector.account_balance_observations.get(asset, {})
+            availability_only = (private_conflict.reason == 'wallet_signed_conflict'
+                                 and available_change in ('available_cash', 'available_equity')
+                                 and (previous is None or previous.availability_only)
+                                 and gap is not None and gap >= 0
+                                 and 0 < private_conflict.event_ms - snapshot.venue_ms <= WALLET_CLOCK_TOLERANCE_MS
+                                 and _freeze_failure(connector, asset, private_conflict) is None
+                                 and row['equity'] == signed.get('equity')
+                                 and _signed_frozen(snapshot, signed, asset) == row['frozenBal'])
             # A return to the original amounts cannot erase an intervening
             # debit or release, even if REST exactly matches the final row.
             usdt_mark_only = (asset == 'USDT' and available_change == 'equity'
@@ -1105,7 +1139,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                                   confirmation, signed_dispute, retention_read_ns, retention_started_ns=retention_started_ns,
                                   retention_snapshot=connector.balance_snapshot if retention_read_ns else None,
                                   retention_failure=failure, cash_hold=cash_hold, amounts_since_ns=amounts_since_ns,
-                                  signed_mark_echo_ns=signed_mark_echo_ns,
+                                  signed_mark_echo_ns=signed_mark_echo_ns, availability_only=availability_only,
                                   cash_split_since_ns=cash_split_since_ns,
                                   allocation_since_ns=allocation_since_ns, usdt_mark_only=usdt_mark_only,
                                   usdt_cash_capped=usdt_cash_capped)

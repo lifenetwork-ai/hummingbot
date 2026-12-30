@@ -59,6 +59,8 @@ const POLICY_GUARD_CODES = new Set([
   'spot_outflow_blocked',
   'spot_outflow_limit',
   'inventory_limit',
+  'inventory_skew_buy_suppressed',
+  'inventory_skew_buy_below_minimum',
   'inventory_skew_sell_suppressed',
   'inventory_skew_sell_below_minimum',
   'allocation_limit',

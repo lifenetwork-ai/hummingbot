@@ -63,6 +63,7 @@ class ServiceFormatter(logging.Formatter):
                      "wallet_shadow_total", "wallet_shadow_differences_total", "wallet_shadow_unsupported_total", "wallet_shadow_dropped_total",
                      "wallet_shadow_last", "wallet_shadow_quote_ms", "wallet_shadow_base_ms",
                      "wallet_cash_preserving_marks_total", "wallet_fixed_hold_marks_total", "wallet_order_backed_marks_total",
+                     "wallet_principal_buy_dispatch_total", "wallet_principal_sell_dispatch_total",
                      "wallet_cash_capped_marks_total", "wallet_signed_surplus_marks_total",
                      "wallet_urgent_polls_total", "wallet_open_peers_skipped_total", "wallet_capped_equity_matches_total",
                      "wallet_mark_echo_matches_total", "wallet_slow_retries_total", "wallet_slow_retry_confirmed_total",

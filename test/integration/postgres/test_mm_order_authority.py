@@ -841,3 +841,98 @@ def test_dispatch_respects_newer_shared_balance_after_marker(owned, monkeypatch,
             with pytest.raises(SessionSubmissionBlocked, match='entry_admission_changed'):
                 owned.loop.run_until_complete(send(rest, data))
             transport.call.assert_not_awaited()
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', ['unchanged', 'spend_changed', 'expired', 'frozen', 'authority_requires_both'])
+def test_spot_maker_uses_only_verified_spending_asset_across_native_gates(owned, side, case, monkeypatch):
+    from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
+
+    host, controller, connector, entry, order, data = prepare_opening(owned, 'okx', side)
+    host.mm_session.request = SimpleNamespace(market_mode='spot')
+    host._mm_controllers = lambda: [controller]
+    owner = owned.owner
+    owner.mm_wallet_scope = entry.mm_session_id, entry.mm_generation
+    connector.account_uid, connector.trading_environment = 'test-account', 'demo'
+    connector._last_confirmation_requested_ns = 0
+    connector._fill_confirmation_pending = False
+    connector._mm_entry_fills = {}
+    owner.spot_outflow = SpotOutflowGuard(owner, dict(trading_pair=order.trading_pair, window_seconds=60,
+                                                      max_net_outflow_quote='1000', fee_allowance_rate='.01'))
+    owned.loop.run_until_complete(owner.spot_outflow.initialize())
+    order._local_submission_in_progress = order._managed_before_transport = True
+    wallet = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
+    connector.wallet_evidence = wallet.wallet_evidence
+    rest, transport = assistant()
+    stamp = int(time.time() * 1000) - 500
+    base, quote = order.trading_pair.split('-')
+    balances = {base: 500, quote: 10000}
+    receiving, spending = (base, quote) if side == TradeType.BUY else (quote, base)
+    record = owner._record_send_attempt
+    now = time.monotonic_ns()
+    monkeypatch.setattr(okx_account_observations, 'monotonic_ns', lambda: now)
+
+    async def dispute(asset, offset):
+        free = str(balances[asset] - 1)
+        row = dict(cash(asset, balances[asset], stamp), availBal=free, availEq=free)
+        await private_account_update(wallet, dict(uTime=str(stamp + offset), details=[row]))
+        use_wallet(connector, wallet)
+
+    async def marker(*args, **kwargs):
+        nonlocal now
+        await record(*args, **kwargs)
+        if case == 'spend_changed':
+            await dispute(spending, 250)
+        elif case == 'frozen':
+            free = str(balances[receiving] - 1)
+            row = dict(cash(receiving, balances[receiving], stamp), availBal=free, availEq=free, frozenBal='1')
+            await private_account_update(wallet, dict(uTime=str(stamp + 250), details=[row]))
+            use_wallet(connector, wallet)
+        elif case == 'expired':
+            now += okx_account_observations.WALLET_RECHECK_WAIT_NS
+
+    async def submit():
+        nonlocal now
+        await read_wallet(wallet, stamp + 100, *(cash(k, v, stamp) for k, v in balances.items()))
+        now = wallet.balance_snapshot.read_started_ns + 20_000_000
+        await dispute(receiving, 200)
+        event = wallet.balance_faults[receiving].signed_confirmation
+
+        async def confirm():
+            nonlocal now
+            if case != 'authority_requires_both':
+                pytest.fail('The native order waited on the receiving allocation')
+            assert not owner.submission_admission.locked() and not owner.order_write_scope().locked()
+            transport.call.assert_not_awaited()
+            now += 10_000_000
+            await read_wallet(wallet, stamp + 300, *(cash(k, v, stamp + 300) for k, v in balances.items()))
+            use_wallet(connector, wallet)
+            assert event.is_set()
+
+        if case == 'authority_requires_both':
+            ready = owner.mm_order_ready_check
+
+            def require_both(*args):
+                if not event.is_set():
+                    owner.mm_order_readiness_reason = 'account_balance_unavailable'
+                    return False
+                return ready(*args)
+
+            monkeypatch.setattr(owner, 'mm_order_ready_check', require_both)
+        monkeypatch.setattr(event, 'wait', confirm)
+        await owner.admit_order(connector, order)
+        if case in ('unchanged', 'authority_requires_both'):
+            await send(rest, data)
+            transport.call.assert_awaited_once()
+        else:
+            with pytest.raises(SessionSubmissionBlocked):
+                await send(rest, data)
+            transport.call.assert_not_awaited()
+        assert event.is_set() == (case == 'authority_requires_both')
+        metrics = wallet.wallet_evidence.metrics.fields(now)
+        assert metrics['wallet_principal_buy_dispatch_total'] == int(case == 'unchanged' and side == TradeType.BUY)
+        assert metrics['wallet_principal_sell_dispatch_total'] == int(case == 'unchanged' and side == TradeType.SELL)
+
+    monkeypatch.setattr(owner, '_record_send_attempt', marker)
+    with session_order_scope(*owner.mm_wallet_scope, level_id=entry.level_id, executor=entry.model_dump(mode='json')):
+        owned.loop.run_until_complete(submit())

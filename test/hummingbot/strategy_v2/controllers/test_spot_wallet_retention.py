@@ -4937,3 +4937,142 @@ async def test_market_withdrawal_carries_only_recognized_book_evidence(monkeypat
     record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_withdrawal']
     payload = json.loads(ServiceFormatter('json', {}).format(record))
     assert payload.get('market_detail') == (None if detail == 'not-a-public-detail' else detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', [
+    'availability', 'echo', 'funding', 'both', 'frozen', 'principal', 'equity', 'expired',
+    'stale_read', 'fill', 'shared', 'scope', 'stop', 'risk', 'fees', 'short', 'earlier_freeze',
+    'missing_task', 'undated', 'wrong_binding', 'recent_fill', 'late_echo', 'fill_handoff', 'residual_to_balanced',
+])
+async def test_native_maker_checks_spend_and_inventory_separately(monkeypatch, side, case):
+    from hummingbot.core.bot_ownership import BotOwnership
+    from hummingbot.core.order_submission_guard import admission_balance, admission_snapshot, session_order_scope
+
+    buy = side is TradeType.BUY
+    state = await ladder(monkeypatch, buys=int(buy), depth=1, skew=True)
+    c, connector = state.controller, state.connector
+    guard = committed_buy_guard(state, monkeypatch)
+    owner = guard.owner
+    owner.mm_wallet_scope = ('session', 3)
+    order = pending_wallet_order(state, guard, 0, local=True)
+    config = state.levels[0].executor.config
+    state.levels[0].executor._open_order.order = None
+    c.executors_info = [state.levels[0].executor.executor_info]
+    host, _, _ = await setup_host()
+    host.owner = owner
+    host.mm_session = SimpleNamespace(id='session', generation=3, status='running',
+                                      request=SimpleNamespace(market_mode='spot'),
+                                      catalogue=SimpleNamespace(drawdown_policy=lambda: None))
+    host._mm_controllers = lambda: [c]
+    owner.mm_order_ready_check = host.mm_runtime_order_ready
+    connector._last_confirmation_requested_ns = 0
+    connector._fill_confirmation_pending = False
+    connector._mm_entry_fills = {}
+    now = state.wallet.balance_snapshot.read_started_ns + 50_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    receiving, spending = state.rows if buy else reversed(state.rows)
+    asset = receiving['ccy']
+
+    async def change(row, offset, **fields):
+        amount = str(Decimal(row['cashBal']) - 1)
+        changed = dict(row, availBal=amount, availEq=amount)
+        changed.update(fields)
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + offset), details=[changed]))
+        state.sync()
+
+    def check(dispatch=False):
+        with admission_snapshot(order, dispatch=dispatch):
+            return host.mm_runtime_order_ready(connector, order)
+
+    with session_order_scope('session', 3, level_id=config.level_id, executor=config.model_dump(mode='json')):
+        assert check()
+        if case == 'residual_to_balanced':
+            # Model two allocation frames 94 ms apart while the REST refresh is pending.
+            free = str(Decimal(receiving['cashBal']) - 2)
+            signed = dict(receiving, availBal=free, availEq=free)
+            await read_wallet(state.wallet, state.stamp + 125, signed, spending)
+            now = state.wallet.balance_snapshot.read_started_ns + 40_000_000
+            state.sync()
+        if case in ('both', 'funding'):
+            await change(spending, 150)
+        if case in ('earlier_freeze', 'echo'):
+            await change(receiving, 160, frozenBal='1' if case == 'earlier_freeze' else '0')
+        if case != 'funding':
+            fields = {'frozen': dict(frozenBal='1'), 'principal': dict(cashBal='10001'), 'equity': dict(eq='10001')}
+            await change(receiving, 200, **fields.get(case, {}))
+        if case == 'residual_to_balanced':
+            now += 94_000_000
+            await change(receiving, 294, availBal=receiving['cashBal'], availEq=receiving['cashBal'])
+        elif case == 'expired':
+            now += 300_000_000
+        elif case == 'stale_read':
+            now += 1_000_000_000
+        elif case == 'fill':
+            connector._fill_confirmation_pending = True
+        elif case == 'recent_fill':
+            connector._last_confirmation_requested_ns = now
+        elif case == 'fill_handoff':
+            connector._mm_entry_fills[(order.trading_pair, side)] = object()
+        elif case == 'missing_task':
+            owner._submission_order_tasks.clear()
+        elif case == 'wrong_binding':
+            guard.policy['trading_pair'] = 'OTHER-USDT'
+        elif case == 'undated':
+            connector.balance_observation_times = {}
+        elif case == 'late_echo':
+            now += 290_000_000
+            await change(receiving, 300)
+            now += 11_000_000
+        elif case == 'shared':
+            owner.connectors['okx_perpetual'] = SimpleNamespace()
+        elif case == 'scope':
+            owner.mm_wallet_scope = ('session', 4)
+        elif case == 'stop':
+            owner.allow_new_orders = False
+        elif case == 'risk':
+            c.config.max_base_inventory = Decimal('999')
+        elif case == 'fees':
+            connector.get_fee.return_value = None
+        elif case == 'short':
+            connector.get_available_balance.side_effect = lambda _: Decimal(0)
+        expected = case in ('availability', 'echo', 'residual_to_balanced')
+        if expected:
+            assert not BotOwnership._quote_wallet_rechecks(owner, connector, order)
+        assert check() is expected, (owner.mm_order_readiness_reason, owner.mm_entry_denial)
+        if not expected:
+            return
+        assert check(dispatch=True)
+        # The native observation cannot authorize a new proposal, release a
+        # reservation, change the global readiness or settle the dispute.
+        assert not host.mm_runtime_ready(controllers=[c])
+        assert not c.create_actions_proposal()
+        with pytest.raises(ValueError, match='account_balance_unavailable'):
+            admission_balance(connector, asset).spendable(spot=True)
+        assert not connector.balance_faults[asset].signed_confirmation.is_set()
+        await change(spending, 310)
+        assert BotOwnership._quote_wallet_rechecks(owner, connector, order)
+        assert not check(dispatch=True)
+
+
+@pytest.mark.asyncio
+async def test_sell_receipt_cannot_ignore_quote_collateral_for_a_partial_buy(monkeypatch):
+    from hummingbot.core.bot_ownership import BotOwnership
+    from hummingbot.core.order_submission_guard import session_order_scope
+
+    state = await ladder(monkeypatch, buys=1, depth=2, skew=True)
+    guard = committed_buy_guard(state, monkeypatch)
+    guard.owner.mm_wallet_scope = ('session', 3)
+    state.connector._last_confirmation_requested_ns = 0
+    state.connector._fill_confirmation_pending = False
+    state.connector._mm_entry_fills = {}
+    state.levels[0].order.current_state = OrderState.PARTIALLY_FILLED
+    state.levels[0].order.executed_amount_base = Decimal('.01')
+    sell = pending_wallet_order(state, guard, 1, local=True)
+    config = state.levels[1].executor.config
+    row = dict(state.rows[1], availBal='9990', availEq='9990')
+    await private_account_update(state.wallet, dict(uTime=str(state.stamp + 200), details=[row]))
+    state.sync()
+    with session_order_scope('session', 3, level_id=config.level_id, executor=config.model_dump(mode='json')):
+        assert BotOwnership._quote_wallet_rechecks(guard.owner, state.connector, sell)

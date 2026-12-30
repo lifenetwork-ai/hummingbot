@@ -303,6 +303,7 @@ class ServiceHost:
             QuoteRefreshRequired,
             current_executor_scope,
             current_quote_level,
+            spot_maker_receipt,
         )
         self.owner.mm_order_readiness_reason = None
         self.owner.mm_entry_denial = None
@@ -325,6 +326,10 @@ class ServiceHost:
                 raise QuoteRefreshRequired('level_price_occupied')
             scope = current_executor_scope()
             if order.position != PositionAction.CLOSE and isinstance(scope, dict) and not controller.reduction_enabled:
+                if (connector.name == 'okx' and len(snapshot.controllers) == 1
+                        and getattr(getattr(self.mm_session, 'request', None), 'market_mode', None) == 'spot'
+                        and controller.config.runtime_config_managed):
+                    snapshot.spot_receipt = spot_maker_receipt(connector, order)
                 denial = controller.native_entry_denial(connector, order, level_id, scope)
                 if denial is not None:
                     self.owner.mm_order_readiness_reason = 'entry_admission_changed'
@@ -436,6 +441,9 @@ class ServiceHost:
                         config = executor.config
                         if config.connector_name != "okx" or config.side.name == "BUY":
                             pending_quote += quote_collateral(config.amount * config.entry_price, config.leverage)
+            if opening and snapshot.spot_receipt is not None and snapshot.spot_receipt.asset == 'USDT':
+                # An independently funded SELL cannot vouch for any BUY collateral.
+                return pending_quote == 0 or waiting('account_balance_unavailable')
             available = self._mm_available_quote(controllers)
             if pending_quote <= available:
                 return True

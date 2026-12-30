@@ -14,6 +14,7 @@ from controllers.market_making import pmm_simple
 from hummingbot.connector import okx_account_observations
 from hummingbot.connector.okx_order_status import price_recently_rejected
 from hummingbot.connector.okx_position_evidence import PositionEvidenceUnavailable
+from hummingbot.core.admission_snapshot import receiving_asset
 from hummingbot.core.balance_verifier import SpotRetentionDenied, inventory_cash
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
@@ -948,7 +949,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if (self.config.connector_name == 'okx' and self.config.runtime_config_managed
                     and not self.config.inventory_skew.enabled):
                 connector = self.market_data_provider.get_connector_with_fallback('okx')
-                inventory_wait = bool(okx_account_observations.pending_wallet_rechecks(
+                inventory_wait = receiving_asset(connector) is None and bool(okx_account_observations.pending_wallet_rechecks(
                     connector, self.config.trading_pair, for_retention=True))
             try:
                 self._update_inventory_skew(guard_status)
@@ -1513,7 +1514,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if self.config.connector_name == "okx":
             connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
             long = admission_balance(connector, self.config.trading_pair.split("-")[0],
-                                     connectors=self.market_data_provider.connectors).spot_inventory()
+                                     connectors=self.market_data_provider.connectors).spot_inventory(connector)
             short = Decimal("0")
         else:
             long, short = self._reduction_venue(include_isolated=True)
@@ -2699,6 +2700,28 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def _meets_order_minimum(rule, price, quantity):
         return quantity > 0 and quantity >= rule.min_order_size and price * quantity >= rule.min_notional_size
 
+    def _skew_size_reason(self, side, level_id, rule, price, raw, rounded):
+        status = self._inventory_status or {}
+        if (status.get('state') != 'active' or status.get('range_mode') != 'portfolio_pct'
+                or price <= 0 or not 0 <= rounded <= raw):
+            return 'order_size_rejected'
+        if side == TradeType.SELL:
+            return 'inventory_skew_sell_below_minimum' if self._inside_sell_band() else 'inventory_skew_sell_suppressed'
+        lot = rule.min_base_amount_increment
+        if not isinstance(lot, Decimal) or not lot.is_finite() or lot <= 0:
+            return 'order_size_rejected'
+        if raw == 0 and status['buy_multiplier'] == 0 and status['base_pct'] >= (
+                status['target_base_pct'] + status['inventory_range_pct']):
+            return 'inventory_skew_buy_suppressed'
+        if raw > 0 and 0 < status['buy_multiplier'] < 1:
+            # A broken quantizer or a level too small even before skew is
+            # still an unverified size rejection, not a normal inventory wait.
+            model_price, baseline = self._baseline_price_and_amount(level_id)
+            minimum = self._minimum_quantity(rule, price)
+            if raw < minimum <= min(baseline, rule.max_order_size) and minimum * price <= baseline * model_price:
+                return 'inventory_skew_buy_below_minimum'
+        return 'order_size_rejected'
+
     def get_executor_config(self, level_id, price, amount):
         if self.reduction_enabled:
             return self._make_reduction_config(level_id, price, amount)
@@ -2719,10 +2742,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 price, raw_amount, amount = self._rounded_open_entry(connector, side, price, amount)
             rule = connector.trading_rules[self.config.trading_pair]
             if amount > raw_amount or not self._meets_order_minimum(rule, price, amount):
-                reason = 'order_size_rejected'
-                status = self._inventory_status or {}
-                if side == TradeType.SELL and amount <= raw_amount and status.get('state') == 'active' and status.get('range_mode') == 'portfolio_pct':
-                    reason = 'inventory_skew_sell_below_minimum' if self._inside_sell_band() else 'inventory_skew_sell_suppressed'
+                reason = self._skew_size_reason(side, level_id, rule, price, raw_amount, amount)
                 self._quote_reason(reason, side, level_id=level_id)
                 return None
         if not self.quote_price_valid(price):
