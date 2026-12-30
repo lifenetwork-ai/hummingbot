@@ -776,6 +776,7 @@ class ServiceHost:
                                          if self.observer_progress_at is not None else None)}
 
     async def bootstrap(self):
+        from hummingbot.cli.admin_operations import process_identity
         from hummingbot.cli.strategy_configs import STRATEGY_TYPES, config_path, list_configs
         from hummingbot.client.config.config_helpers import load_client_config_map_from_file
         from hummingbot.client.runner import bootstrap_application
@@ -789,7 +790,8 @@ class ServiceHost:
                 store = BotStateStore(engine, settings.bot_id,
                                       checkpoint_schema_pending=SQLConnectionManager._postgres_migrations_pending)
                 store.ensure()
-                return engine, store, SQLConnectionManager._postgres_migrations_pending, store.read()
+                history = store.read_reporting_history(process_identity(self)['trading_environment'])
+                return engine, store, SQLConnectionManager._postgres_migrations_pending, history
             except BaseException:
                 engine.dispose()
                 raise
@@ -804,10 +806,10 @@ class ServiceHost:
                 await asyncio.shield(database)
             except asyncio.CancelledError as error:
                 cancelled = error
-        self.engine, self.store, self.migrations_pending, initial_state = database.result()
+        self.engine, self.store, self.migrations_pending, history = database.result()
         if cancelled is not None:
             raise cancelled
-        self.observations.reporting = ((initial_state or {}).get("status") or {}).get("reporting") or {}
+        self.observations.reporting = history
         self.owner = BotOwnership(self.engine, self.settings.bot_id, stopping=self.stop.is_set,
                                   scoped_recovery=self.settings.scoped_recovery_enabled,
                                   spot_buy_pacing_slices=self.settings.spot_buy_pacing_slices,
@@ -1876,7 +1878,7 @@ class ServiceHost:
         display_due = (self.reporting_mode not in ('legacy', 'drain') and
                        (self._last_display is None or self._last_display[0] != identity
                         or started - self._last_display[1] >= 1))
-        # Capture the opening sample until we have a verified account binding.
+        # Capture the opening sample until the verified account has cash data.
         # Risk, guard and control observations always run at the original cadence.
         skip_report = (sampled and not display_due and self._daily_signature is not None
                        and self._daily_signature[-1] is not None and started < self._daily_next_write_at
@@ -1909,7 +1911,7 @@ class ServiceHost:
             # The other connector can verify the same account after the last
             # daily write without adding a currency. Retry opening cash on
             # that transition as well as on the first running publication.
-            opening_account = (opening_cash_identity(reporting) if status.get("running")
+            opening_account = (opening_cash_identity(reporting, now=time.time()) if status.get("running")
                                and session.get("status") == "running" else None)
             signature = (session.get("id"), session.get("started_at"), balance_days, opening_account)
         except (ValueError, TypeError, KeyError, OverflowError, OSError):
@@ -2373,7 +2375,13 @@ class ServiceHost:
                     # No new sends remain. Give the final detached sample a
                     # chance to commit while this process still owns its fence.
                     self._last_display = None
-                    context = (*self._prepare_status_publication(version), self._publication_lifecycle(version))
+                    # Cold Recovery may never load the stopped session. Use the
+                    # same owner-checked scope as its periodic observations.
+                    session = row.get('mm_session')
+                    recovery_row = (row if self.mm_session is None and not self.running and isinstance(session, dict)
+                                    and session.get('status') in ('stopped', 'expired') else None)
+                    context = (*self._prepare_status_publication(version, recovery_row=recovery_row),
+                               self._publication_lifecycle(version))
                     context[0]['require_snapshot_session'] = True
                     published = await asyncio.to_thread(self._write_status_publication, context[0])
                     self._complete_status_publication(published, context)

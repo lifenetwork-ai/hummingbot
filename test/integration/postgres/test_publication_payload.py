@@ -45,20 +45,31 @@ def prepare(engine, status):
     return store
 
 
-def test_service_publication_worker_retains_full_restart_checkpoint(owned, monkeypatch, run_test_worker):
+def publication_host(mode='legacy'):
+    """Inline status tests require the legacy writer. None exercises the managed default."""
     from unittest.mock import MagicMock
 
     from hummingbot.cli.service import ServiceHost
     from hummingbot.client.config.runtime_config import RuntimeSettings
+
+    env = {'DATABASE_URL': 'postgresql://unused/test'}
+    if mode is not None:
+        env['MM_REPORTING_MODE'] = mode
+    settings = RuntimeSettings.from_environment(env)
+    return ServiceHost(settings, asyncio.Event(), MagicMock())
+
+
+@pytest.mark.parametrize('mode', ['legacy', None], ids=['legacy', 'default'])
+def test_service_publication_worker_retains_full_restart_checkpoint(owned, monkeypatch, run_test_worker, mode):
     from hummingbot.core.bot_ownership import BotOwnership
 
     status = large_status()
     status['mm_liquidity']['markets'] = {'spot': {'best_bid': Decimal('123.4500')}}
     status['mm_liquidity']['_overview_recovery']['sample'] = Decimal('7.500')
     expected = json.loads(json.dumps(status, default=str))
-    host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
-                       asyncio.Event(), MagicMock())
+    host = publication_host(mode)
     host.owner = owned.owner
+    host.owner.store.reporting_mode = host.reporting_mode
     host.snapshot = lambda: status
     # The detached worker must not encode, decode and encode the same
     # private histories again before submitting the compressed checkpoint.
@@ -70,9 +81,17 @@ def test_service_publication_worker_retains_full_restart_checkpoint(owned, monke
             encodes.append(threading.get_ident())
         return dumps(value, *args, **kwargs)
 
+    async def publish():
+        await host.publish_status(1)
+        if mode is None:
+            assert host.reporting_mode == 'outbox'
+            await host._display_publisher.drain()
+            await host._outbox_task
+            assert host._display_publisher.published == 1
+
     with monkeypatch.context() as spy:
         spy.setattr(json, 'dumps', count_checkpoint)
-        owned.loop.run_until_complete(host.publish_status(1))
+        owned.loop.run_until_complete(publish())
     assert len(encodes) == 1 and encodes[0] != threading.get_ident()
     stored = owned.store.read()
     assert stored['acknowledged_version'] == 1
@@ -150,10 +169,6 @@ def test_publication_excludes_private_history_before_driver_json_decode(pg_engin
 
 
 def test_failed_checkpoint_restore_can_retry_after_normal_publication(pg_engine, monkeypatch):
-    from unittest.mock import MagicMock
-
-    from hummingbot.cli.service import ServiceHost
-    from hummingbot.client.config.runtime_config import RuntimeSettings
     from hummingbot.core.bot_ownership import BotOwnership
     from hummingbot.core.mm_liquidity import liquidity_view
 
@@ -177,8 +192,7 @@ def test_failed_checkpoint_restore_can_retry_after_normal_publication(pg_engine,
             raise OperationalError(statement, None, OSError('transient test checkpoint read'))
 
     async def observe():
-        host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
-                           asyncio.Event(), MagicMock())
+        host = publication_host()
         host.owner = BotOwnership(pg_engine, 'hummingbot')
         assert host.owner.try_acquire()
         host.phase, host.mm_session = 'stopped', SimpleNamespace(**session)
@@ -209,10 +223,6 @@ def test_failed_checkpoint_restore_can_retry_after_normal_publication(pg_engine,
 
 @pytest.mark.parametrize('checkout_race', [False, True])
 def test_optional_checkpoint_yields_last_connection_to_status_publication(owned, monkeypatch, checkout_race):
-    from unittest.mock import MagicMock
-
-    from hummingbot.cli.service import ServiceHost
-    from hummingbot.client.config.runtime_config import RuntimeSettings
     from hummingbot.model.db_migration.postgres import connection as postgres_connection
 
     status = large_status()
@@ -229,8 +239,7 @@ def test_optional_checkpoint_yields_last_connection_to_status_publication(owned,
             checkpoint_reads.append(statement)
 
     async def observe():
-        host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
-                           asyncio.Event(), MagicMock())
+        host = publication_host()
         host.owner, host.phase = owned.owner, 'stopped'
         host.mm_session = SimpleNamespace(**session)
         host.snapshot = lambda: dict(phase=host.phase, mm_session=session, mm_liquidity=host.mm_liquidity_state)
@@ -267,13 +276,11 @@ def test_optional_checkpoint_yields_last_connection_to_status_publication(owned,
         event.remove(owned.engine, 'before_cursor_execute', measure)
 
 
-@pytest.mark.parametrize('previous', ['packed', 'inline', 'other_session'])
+@pytest.mark.parametrize('previous', ['packed', 'inline', 'other_session', 'outbox'])
 @pytest.mark.parametrize('shutdown', [False, True])
 def test_cold_recovery_publication_retains_matching_checkpoint(pg_engine, previous, shutdown):
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
 
-    from hummingbot.cli.service import ServiceHost
-    from hummingbot.client.config.runtime_config import RuntimeSettings
     from hummingbot.core.bot_ownership import BotOwnership
 
     status = large_status()
@@ -287,9 +294,16 @@ def test_cold_recovery_publication_retains_matching_checkpoint(pg_engine, previo
     owner = BotOwnership(pg_engine, 'hummingbot')
     assert owner.try_acquire()
     try:
+        if previous == 'outbox':
+            store.reporting_mode = 'outbox'
         if previous != 'inline':
             assert store.publish(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
                                  version=0, status=status, save_balances=False)
+        if previous == 'outbox':
+            assert store.publish_display(dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
+                                              version=0, revision=None, session=row['mm_session'], sequence=1,
+                                              captured_at=time.time(), display=status,
+                                              lifecycle=dict(phase='running', running=None)))
         assert store.read_liquidity_checkpoint() == frame
     finally:
         owner.release()
@@ -298,13 +312,22 @@ def test_cold_recovery_publication_retains_matching_checkpoint(pg_engine, previo
     assert successor.try_acquire()
 
     async def publish():
-        host = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
-                           asyncio.Event(), MagicMock())
+        host = publication_host(store.reporting_mode)
         host.owner, host.phase = successor, 'recovery_checking'
+        successor.store.reporting_mode = host.reporting_mode
         host.snapshot = lambda: dict(phase=host.phase, mm_liquidity=host.mm_liquidity_state)
-        for _ in range(2):  # First lifecycle publication, then the background refresh.
+
+        async def publish_sample():
+            host._last_display = None
             await host._publish_observed_status(row, recovery=True)
             await host._drain_publication()
+            if host._display_publisher is not None:
+                await host._display_publisher.drain()
+                await host._outbox_task
+                assert not host._display_publisher.failed
+
+        for _ in range(2):  # First lifecycle publication, then the background refresh.
+            await publish_sample()
             assert store.read()['status']['phase'] == 'recovery_checking'
             expected = None if previous == 'other_session' else frame
             assert store.read_liquidity_checkpoint() == expected
@@ -317,8 +340,7 @@ def test_cold_recovery_publication_retains_matching_checkpoint(pg_engine, previo
             return
         fresh = dict(session_id=row['mm_session']['id'], generation=8, markets={}, _coverage_history={})
         host.mm_liquidity_state = fresh
-        await host._publish_observed_status(row, recovery=True)
-        await host._drain_publication()
+        await publish_sample()
         assert store.read_liquidity_checkpoint() == fresh
 
     try:

@@ -82,9 +82,20 @@ def verified_cash_account(reporting, identity):
     return matches[0] if len(matches) == 1 and matches[0].get('identity_verified') is True else None
 
 
-def opening_cash_identity(reporting):
+def opening_cash_balances(reporting, account, now):
+    """A sample needs current wallet evidence and at least one known cash balance."""
+    balances = {item["currency"]: dict(cash_balance=item.get("cash_balance"), observed_at=item["observed_at"])
+                for item in account["balances"] if current_balance(reporting, account, item)
+                and 0 <= now - item["observed_at"] <= 60}
+    return balances if any(row["cash_balance"] is not None for row in balances.values()) else {}
+
+
+def opening_cash_identity(reporting, *, now=None):
     """Only a single agreed wallet can pin the first session cash sample."""
     if reporting.get('balance_conflict'):
         return None
     identity = verified_account_identity(reporting)
-    return identity if verified_cash_account(reporting, identity) is not None else None
+    account = verified_cash_account(reporting, identity)
+    if account is None or (now is not None and not opening_cash_balances(reporting, account, now)):
+        return None
+    return identity

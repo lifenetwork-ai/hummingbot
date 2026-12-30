@@ -108,7 +108,7 @@ def test_session_uses_fresh_cash_observed_just_before_start(store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delayed", ["account_verification", "runtime_ready", "cash_observation"])
+@pytest.mark.parametrize("delayed", ["account_verification", "runtime_ready", "cash_observation", "stale_cash"])
 async def test_first_eligible_session_cash_bypasses_daily_write_cadence(store, delayed):
     with store.engine.connect() as connection:
         observed = connection.scalar(text("SELECT clock_timestamp()"))
@@ -123,13 +123,19 @@ async def test_first_eligible_session_cash_bypasses_daily_write_cadence(store, d
         bindings["okx_perpetual"]["account_id"] = None
     elif delayed == "runtime_ready":
         status["running"] = False
+    elif delayed == "stale_cash":
+        for balance in balances:
+            balance["observed_at"] -= 120
     else:
         for balance in balances:
             balance["cash_balance"] = None
     host = ServiceHost(RuntimeSettings.from_environment({"DATABASE_URL": "postgresql://unused/test"}), asyncio.Event(), None)
     host.owner = SimpleNamespace(owner_uuid="owner", generation=1, store=store.store)
-    host.snapshot = lambda: status
+    host.owner.store.reporting_mode = host.reporting_mode
+    host.snapshot = lambda *, include_reporting=True: status if include_reporting else dict(status, reporting={})
     await host.publish_status(0)
+    await host._display_publisher.drain()
+    await host._outbox_task
     with store.engine.connect() as connection:
         assert connection.scalar(text("SELECT count(*) FROM session_cash_baselines")) == 0
     assert host._daily_next_write_at > 0
@@ -138,8 +144,15 @@ async def test_first_eligible_session_cash_bypasses_daily_write_cadence(store, d
     status["running"] = True
     for balance, cash in zip(balances, ("9", "100")):
         balance["cash_balance"] = cash
+        balance["observed_at"] = observed.timestamp()
     await host.publish_status(0)
+    with store.engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM session_cash_baselines")) == 1
 
+    # Opening cash is synchronous even when the dashboard is still on the first sample.
+    host._last_display = None
+    await host.publish_status(0)
+    await host._display_publisher.drain()
     result = store.balance_changes(period="session", reporting_timezone="UTC", start_day=None, end_day=None)
     assert result["reason_code"] is None
     assert {row["currency"]: row["delta_cash"] for row in result["rows"]} == {"LIFE": "0", "USDT": "0"}

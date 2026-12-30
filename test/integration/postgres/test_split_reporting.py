@@ -23,7 +23,7 @@ def frame(ctx, sequence=1, **changes):
                 revision='test', session=None, sequence=sequence, captured_at=time.time() - .05,
                 lifecycle=dict(running=True, phase='running'),
                 display=dict(mm_overview={'value': sequence}, running=False, phase='stopped',
-                             mm_liquidity=dict(session_id='x', _coverage_history={'spot': [sequence]})), **changes)
+                             mm_liquidity=dict(session_id='x', _coverage_history={'spot': [sequence]}))) | changes
 
 
 def test_display_replacement_and_stale_owner(owned):
@@ -44,6 +44,71 @@ def test_display_replacement_and_stale_owner(owned):
     assert not store.read(publication=True)['status'].get('mm_overview')
     store.control(expected_version=1, desired_state='stopped')
     assert not store.publish_display(frame(owned, 3))
+
+
+def test_outbox_handoff_restores_only_historical_observations(owned):
+    from hummingbot.core.reporting import opening_cash_identity, reporting_view
+
+    store = owned.owner.store
+    store.reporting_mode = 'outbox'
+    status = dict(phase='stopping', running=False, identity={'trading_environment': 'demo'})
+    assert store.publish(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,
+                         version=1, revision='test', status=status, save_balances=False)
+    observation = dict(items=[dict(amount='0.01', observed_at=42)], observed_at=42)
+    binding = dict(environment='demo', account_id='old')
+    balance = dict(currency='LIFE', connector='okx_perpetual', cash_balance='9', observed_at=42)
+    report = dict(accounts=[dict(binding, identity_verified=True, balances=[balance]),
+                            dict(account_id='different', environment='live', balances=[])],
+                  positions={'okx_perpetual': observation}, active_connectors=['okx_perpetual'],
+                  current_position_connectors=['okx_perpetual'], ready_controller_ids=['old'],
+                  active_account_bindings={'okx_perpetual': binding})
+    assert store.publish_display(frame(owned, lifecycle=dict(phase='stopping', running=False),
+                                       display=dict(reporting=report)))
+    owned.owner.release()
+    with owned.engine.begin() as db:
+        db.execute(text("UPDATE bot_display_snapshots SET captured_at=now()-interval '1 minute'"))
+    cold = BotStateStore(owned.engine, store.bot_id)
+    assert 'reporting' not in cold.read(publication=True)['status']
+    assert not cold.read_reporting_history('live')
+    history = cold.read_reporting_history('demo')
+    assert not history.get('active_connectors') and not history.get('active_account_bindings')
+    assert not history.get('current_position_connectors') and not history.get('ready_controller_ids')
+    assert opening_cash_identity(history, now=43) is None
+    view = reporting_view(dict(database_now=43, owner_uuid='next', heartbeat_age_s=0,
+                               status=dict(running=True, reporting=history)))
+    account, = view['accounts']
+    assert account['environment'] == 'demo' and account['balances'][0]['stale']
+    position, = view['positions']
+    assert position['stale'] and position['items'] == [dict(amount='0.01', observed_at=42, stale=True)]
+    with owned.engine.begin() as db:
+        db.execute(text("UPDATE bot_display_snapshots SET owner_generation=owner_generation+1"))
+    assert not cold.read_reporting_history('demo')
+
+
+def test_missing_liquidity_during_restore_keeps_checkpoint_private_for_same_session(owned):
+    from sqlalchemy import update
+
+    from hummingbot.model.bot_state import BotState
+
+    session = dict(id='session', generation=4)
+    with owned.engine.begin() as db:
+        db.execute(update(BotState).values(mm_session=session))
+    original = dict(session_id='session', generation=4, markets={}, _coverage_history={'spot': [1]})
+    assert publish(owned)
+    assert owned.store.publish_display(frame(owned, session=session, display=dict(mm_liquidity=original)))
+    for sequence in (2, 3):
+        assert owned.store.publish_display(frame(owned, sequence, session=session,
+                                                 display=dict(mm_liquidity=None, mm_overview={'value': sequence})))
+        assert owned.store.read_liquidity_checkpoint() == original
+        for public in (True, False):
+            row = owned.store.read(publication=public)
+            assert row['status']['mm_overview'] == {'value': sequence}
+            assert row['status'].get('mm_liquidity') is None
+    session['generation'] += 1
+    with owned.engine.begin() as db:
+        db.execute(update(BotState).values(mm_session=session))
+    assert owned.store.publish_display(frame(owned, 4, session=session, display=dict(mm_liquidity=None)))
+    assert owned.store.read_liquidity_checkpoint() is None
 
 
 def test_missing_pulse_never_uses_legacy_heartbeat(owned):
@@ -109,6 +174,30 @@ def test_pulse_lock_or_expired_capture_cannot_acknowledge_progress(owned):
         assert not publish(owned)
     assert not publish(owned, observed_at=time.time() - 10)
     assert owned.store.read()['heartbeat'] == previous
+
+
+def test_fast_producer_clock_preserves_sample_age_and_rejects_invalid_times(owned, monkeypatch):
+    producer_now = time.time() + 2
+    monkeypatch.setattr(time, 'time', lambda: producer_now)
+    sample = time.time() - 1
+    assert publish(owned, observed_at=sample)
+    assert owned.store.publish_display(frame(owned, captured_at=sample))
+    row = owned.store.read(publication=True)
+    assert 1 <= row['heartbeat_age_s'] < 5
+    assert row['status']['mm_overview'] == {'value': 1}
+    with owned.engine.connect() as db:
+        age = db.scalar(text("SELECT EXTRACT(EPOCH FROM clock_timestamp()-captured_at) FROM bot_display_snapshots"))
+        assert 1 <= age < 5
+    # A delayed replay cannot advance the heartbeat even if the producer clock stalls.
+    for invalid in (time.time() + 5, time.time() - 6, sample - 1, sample):
+        assert not publish(owned, observed_at=invalid)
+    for invalid in (time.time() + 5, time.time() - 6):
+        assert not owned.store.publish_display(frame(owned, 2, captured_at=invalid))
+    producer_now += 20
+    assert not publish(owned, observed_at=producer_now)
+    assert not owned.store.publish_display(frame(owned, 2, captured_at=producer_now))
+    assert owned.store.read()['heartbeat'] == row['heartbeat']
+    assert owned.store.read(publication=True)['status']['mm_overview'] == {'value': 1}
 
 
 def test_guard_a_b_a_survives_display_coalescing_and_stable_status_does_not_touch_authority(owned):

@@ -8,7 +8,7 @@ from sqlalchemy import Column, Text, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 
 from hummingbot.core.reporting import (
-    current_balance,
+    opening_cash_balances,
     opening_cash_identity,
     reporting_view,
     verified_account_identity,
@@ -45,10 +45,8 @@ def save_session_cash_baseline(connection, bot_id, session, status):
     now = float(connection.scalar(text("SELECT EXTRACT(EPOCH FROM clock_timestamp())")))
     # Accept the verified startup balance fetched while the session was preparing.
     # Waiting for a post-start refresh can move the baseline past the first fill.
-    balances = {item["currency"]: dict(cash_balance=item.get("cash_balance"), observed_at=item["observed_at"])
-                for item in account["balances"] if current_balance(reporting, account, item)
-                and 0 <= now - item["observed_at"] <= 60}
-    if not any(item["cash_balance"] is not None for item in balances.values()):
+    balances = opening_cash_balances(reporting, account, now)
+    if not balances:
         return
     # The migration timestamp prevents assigning a new opening observation to a legacy
     # session. The first accepted snapshot remains immutable across owner takeovers.

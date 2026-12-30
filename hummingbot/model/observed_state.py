@@ -1,5 +1,6 @@
 """PostgreSQL read boundary for optional, generation-scoped status publications."""
 import json
+import time
 from functools import partial
 
 from sqlalchemy import text
@@ -13,24 +14,30 @@ MODE_KEY = '_reporting_mode'
 
 # Callers use alias b for the authority row. An expired or absent pulse has
 # no fallback to the timestamp written by a previous owner.
-MATCH = """p.bot_id=b.bot_id AND p.owner_uuid=b.owner_uuid AND p.owner_generation=b.owner_generation
+OWNER_SCOPE = """p.bot_id=b.bot_id AND p.owner_generation=b.owner_generation
     AND p.control_version=b.control_version AND p.revision IS NOT DISTINCT FROM b.revision"""
+MATCH = OWNER_SCOPE + " AND p.owner_uuid=b.owner_uuid"
 PULSE = f"(SELECT p.observed_at FROM public.bot_owner_pulses p WHERE {MATCH})"
 # A same-version profile handoff can change step and phase without changing
 # session ID. Compare the precise captured session, excluding the large catalogue.
 SESSION = """CASE WHEN jsonb_typeof(b.mm_session)='object'
     THEN b.mm_session - 'catalogue' ELSE 'null'::jsonb END"""
 LIFECYCLE = "jsonb_build_object('running', b.status->'running', 'phase', b.status->'phase')"
-DISPLAY_MATCH = MATCH + f"""
+DISPLAY_SCOPE = f"""
     AND p.session_id IS NOT DISTINCT FROM b.mm_session->>'id'
     AND p.session_generation::text IS NOT DISTINCT FROM b.mm_session->>'generation'
     AND p.display->'_session' = {SESSION} AND p.display->'_lifecycle' = {LIFECYCLE} AND p.payload_version=1"""
+DISPLAY_MATCH = MATCH + DISPLAY_SCOPE
 FRESH = "p.captured_at BETWEEN statement_timestamp() - interval '5 seconds' AND statement_timestamp()"
+# A host clock slightly ahead of PostgreSQL must not suppress every pulse.
+# Keep the older bound from both clocks, including time spent queued on the host.
+# Never re-date a delayed sample to the time the worker happened to run.
+SAMPLE_TIME = "LEAST(to_timestamp(:stamp), statement_timestamp() - :age * interval '1 second')"
 
 
 def read_extras(public):
     private = '' if public else f""", (SELECT p.checkpoint FROM public.bot_display_snapshots p
-        WHERE {DISPLAY_MATCH} AND {FRESH}) AS display_checkpoint"""
+        WHERE {DISPLAY_MATCH} AND {FRESH} AND jsonb_typeof(p.display->'mm_liquidity')='object') AS display_checkpoint"""
     return f""", {PULSE} AS pulse_at,
         (SELECT p.details FROM public.bot_owner_pulses p WHERE {MATCH}) AS pulse_details,
         (SELECT p.display FROM public.bot_display_snapshots p WHERE {DISPLAY_MATCH} AND {FRESH}) AS display_data
@@ -102,28 +109,40 @@ def publish_display(store, frame):
     data['_lifecycle'] = frame['lifecycle']
     data['_session'] = ({k: v for k, v in session.items() if k != 'catalogue'}
                         if frame['session'] is not None else None)
-    params = {key: frame[key] for key in ('owner_uuid', 'owner_generation', 'version', 'revision', 'sequence', 'captured_at')}
+    params = {key: frame[key] for key in ('owner_uuid', 'owner_generation', 'version', 'revision', 'sequence')}
     params.update(bot=store.bot_id, session=session.get('id'), generation=session.get('generation'),
+                  missing_liquidity=liquidity is None,
                   data=encode(data), history=_serialize_checkpoint(history, encode, pack=True) if history else None)
     with connect_for_optional_observation(store.engine) as db, db.begin():
         db.exec_driver_sql("SET LOCAL lock_timeout='50ms'; SET LOCAL statement_timeout='500ms'")
         # A stopped or replaced producer cannot overwrite a new owner's frame.
         # Never hold the authority lock while encoding or waiting on the display.
-        installed = db.scalar(text("""
+        params.update(stamp=frame['captured_at'], age=time.time() - frame['captured_at'])
+        if not 0 <= params['age'] <= 5:
+            return False
+        installed = db.scalar(text(f"""
             INSERT INTO public.bot_display_snapshots AS old
               (bot_id, owner_uuid, owner_generation, control_version, revision, session_id, session_generation,
                sequence, captured_at, payload_version, display, checkpoint)
             VALUES (:bot,:owner_uuid,:owner_generation,:version,:revision,:session,:generation,
-                    :sequence,to_timestamp(:captured_at),1,CAST(:data AS jsonb),CAST(:history AS jsonb))
+                    :sequence,{SAMPLE_TIME},1,CAST(:data AS jsonb),CAST(:history AS jsonb))
             ON CONFLICT (bot_id) DO UPDATE SET
               owner_uuid=excluded.owner_uuid, owner_generation=excluded.owner_generation,
               control_version=excluded.control_version, revision=excluded.revision, session_id=excluded.session_id,
               session_generation=excluded.session_generation, sequence=excluded.sequence, captured_at=excluded.captured_at,
-              payload_version=1, display=excluded.display, checkpoint=excluded.checkpoint
+              payload_version=1, display=excluded.display,
+              -- A cold recovery can publish several times before the observer restores.
+              -- Keep the previous frame private, never as current display data.
+              checkpoint=CASE WHEN :missing_liquidity AND old.payload_version=1 AND old.session_id=excluded.session_id
+                 AND old.session_generation=excluded.session_generation
+                THEN CASE WHEN jsonb_typeof(old.display->'mm_liquidity')='object'
+                     THEN (old.display->'mm_liquidity') || COALESCE(old.checkpoint,jsonb_build_object())
+                     ELSE old.checkpoint END
+                ELSE excluded.checkpoint END
             WHERE old.owner_generation < excluded.owner_generation OR
               (old.owner_generation=excluded.owner_generation AND old.owner_uuid=excluded.owner_uuid
                AND old.sequence < excluded.sequence)
-            RETURNING sequence
+            RETURNING captured_at
         """), params)
         if installed is None:
             return False
@@ -133,9 +152,10 @@ def publish_display(store, frame):
              AND revision IS NOT DISTINCT FROM :revision
              AND {LIFECYCLE} = CAST(:lifecycle AS jsonb)
              AND {SESSION} = CAST(:session_scope AS jsonb)
-             AND to_timestamp(:captured_at) BETWEEN clock_timestamp()-interval '5 seconds' AND clock_timestamp()
+             AND to_timestamp(:stamp) <= clock_timestamp()+interval '5 seconds'
+             AND :installed BETWEEN clock_timestamp()-interval '5 seconds' AND clock_timestamp()
              FOR SHARE SKIP LOCKED
-        """), dict(params, session_scope=encode(data['_session']), lifecycle=encode(data['_lifecycle']))):
+        """), dict(params, installed=installed, session_scope=encode(data['_session']), lifecycle=encode(data['_lifecycle']))):
             db.rollback()
             return False
         return True
@@ -147,11 +167,15 @@ def pulse_target(fence, *, bot_id, owner_uuid, owner_generation, version, revisi
 
     # A slow consumer must not hold up the financial fence. Probe an existing
     # row with SKIP LOCKED. The outer transaction rolls back if authority moved.
-    stage = text("""
+    # Compare source timestamps too. Replaying the same capture must not renew
+    # an adjusted heartbeat just because a later statement has a different clock.
+    stage = text(f"""
         INSERT INTO public.bot_owner_pulses AS old
             (bot_id,owner_uuid,owner_generation,control_version,revision,observed_at,details)
-        SELECT :bot,:owner,:generation,:pulse_version,:pulse_revision,to_timestamp(:stamp),CAST(:details AS jsonb)
-        WHERE to_timestamp(:stamp) BETWEEN clock_timestamp()-interval '5 seconds' AND clock_timestamp()
+        SELECT :bot,:owner,:generation,:pulse_version,:pulse_revision,sample,CAST(:details AS jsonb)
+        FROM (SELECT {SAMPLE_TIME} AS sample) observed
+        WHERE :age BETWEEN 0 AND 5 AND sample BETWEEN clock_timestamp()-interval '5 seconds' AND clock_timestamp()
+          AND to_timestamp(:stamp) <= clock_timestamp()+interval '5 seconds'
           AND (NOT EXISTS (SELECT FROM public.bot_owner_pulses WHERE bot_id=:bot)
                OR EXISTS (SELECT FROM public.bot_owner_pulses WHERE bot_id=:bot FOR UPDATE SKIP LOCKED))
         ON CONFLICT (bot_id) DO UPDATE SET owner_uuid=excluded.owner_uuid, owner_generation=excluded.owner_generation,
@@ -159,11 +183,12 @@ def pulse_target(fence, *, bot_id, owner_uuid, owner_generation, version, revisi
             details=excluded.details
         WHERE old.owner_generation < excluded.owner_generation OR
               (old.owner_generation=excluded.owner_generation AND old.owner_uuid=excluded.owner_uuid
-               AND old.observed_at < excluded.observed_at)
+               AND old.observed_at < excluded.observed_at
+               AND (NOT (old.details ? '_source_time') OR (old.details->>'_source_time')::double precision < :stamp))
         RETURNING bot_id
     """).bindparams(bot=bot_id, owner=owner_uuid, generation=owner_generation,
-                    pulse_version=version, pulse_revision=revision, stamp=observed_at,
-                    details=json.dumps(details, allow_nan=False)).columns(bot_id=Text).cte('pulse')
+                    pulse_version=version, pulse_revision=revision, stamp=observed_at, age=time.time() - observed_at,
+                    details=json.dumps(dict(details, _source_time=observed_at), allow_nan=False)).columns(bot_id=Text).cte('pulse')
     return fence.where(select(stage.c.bot_id).exists())
 
 

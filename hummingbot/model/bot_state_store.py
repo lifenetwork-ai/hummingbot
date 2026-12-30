@@ -190,6 +190,36 @@ class BotStateStore:
                 _restore_liquidity_checkpoint(status['mm_liquidity'], checkpoint)
         return result
 
+    def read_reporting_history(self, environment):
+        """Seed only stale observations at bootstrap, including after a clean owner release."""
+        if environment not in ('demo', 'live'):
+            return {}
+        params = dict(bot=self.bot_id, environment=environment)
+        scope = "b.bot_id=:bot AND b.status->'identity'->>'trading_environment'=:environment"
+        with self.engine.connect() as db:
+            # Migration standby and legacy installations may not have the display table.
+            row = db.execute(text(f"""
+                SELECT b.status->>'{observed_state.MODE_KEY}', b.status->'reporting'
+                FROM public.bot_state b WHERE {scope}
+            """), params).first()
+            if not row:
+                return {}
+            mode, history = row
+            if mode in (*observed_state.SPLIT_MODES, 'display'):
+                history = db.scalar(text(f"""
+                    SELECT p.display->'reporting' FROM public.bot_state b
+                    JOIN public.bot_display_snapshots p ON {observed_state.OWNER_SCOPE}
+                      AND (b.owner_uuid IS NULL OR p.owner_uuid=b.owner_uuid) {observed_state.DISPLAY_SCOPE}
+                    WHERE {scope} AND b.status->>'{observed_state.MODE_KEY}'=:mode
+                """), dict(params, mode=mode))
+        if (not isinstance(history, dict) or not isinstance(history.get('accounts', []), list)
+                or not all(isinstance(history.get(key, {}), dict) for key in ('positions', 'performance'))):
+            return {}
+        return dict(accounts=[a for a in history.get('accounts', [])
+                              if isinstance(a, dict) and a.get('environment') == environment],
+                    positions=history.get('positions', {}), performance=history.get('performance', {}),
+                    active_connectors=[], active_account_bindings={}, current_position_connectors=[], ready_controller_ids=[])
+
     @trace_runtime('service.liquidity_restore')
     def read_liquidity_checkpoint(self):
         """Restore the published liquidity frame without decoding unrelated status or session data."""
@@ -213,8 +243,9 @@ class BotStateStore:
                       AND p.session_id IS NOT DISTINCT FROM b.mm_session->>'id'
                       AND p.session_generation::text IS NOT DISTINCT FROM b.mm_session->>'generation'
                 """), {'bot': self.bot_id}).first()
-                if not row or not row[0]:
+                if not row or not (row[0] or row[1]):
                     return None
+                return _restore_liquidity_checkpoint(row[0] or {}, row[1])
         return _restore_liquidity_checkpoint(row[0], row[1])
 
     def ensure(self) -> None:
