@@ -22,6 +22,7 @@ from hummingbot.core.event.events import (
     SellOrderCompletedEvent,
     SellOrderCreatedEvent,
 )
+from hummingbot.core.okx_fill_proof import matches_spot_entry
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
@@ -794,11 +795,11 @@ class PositionExecutor(ExecutorBase):
 
         if (self.config.connector_name != 'okx' or not self._is_managed_maker_entry
                 or self._close_order or self._take_profit_limit_order or self._restored_pending_entry is not None
-                or self._held_position_orders or self._entry_completion_conflict):
+                or self._held_position_orders or self._entry_completion_conflict or self._current_retries):
             return None
         if self._open_order:
             if (self.status not in (RunnableStatus.RUNNING, RunnableStatus.SHUTTING_DOWN)
-                    or self._failed_orders or self._current_retries or self._completed_entry_fill() is None):
+                    or self._failed_orders or self._completed_entry_fill() is None):
                 return None
             tracked = self._open_order
         else:
@@ -808,10 +809,7 @@ class PositionExecutor(ExecutorBase):
                 return None
             tracked, = self._failed_orders
         order = tracked.order
-        if (order is None or not isinstance(order.client_order_id, str) or not order.client_order_id.strip()
-                or order.client_order_id != tracked.order_id or order.order_type != OrderType.LIMIT_MAKER
-                or order.trading_pair != self.config.trading_pair or order.trade_type != self.config.side
-                or order.price != self.config.entry_price or not 0 < order.amount <= self.config.amount):
+        if not matches_spot_entry(order, self.config, tracked.order_id):
             return None
         if self._open_order:
             if self._entry_completion is not None and self._entry_completion != (
@@ -822,6 +820,9 @@ class PositionExecutor(ExecutorBase):
             return None
         if (order.current_state == OrderState.CANCELED and isinstance(order.exchange_order_id, str)
                 and order.exchange_order_id.strip()):
+            evidence = getattr(order, '_recovery_evidence', None)
+            if evidence is not None and not evidence.matches_unfilled(order.exchange_order_id, OrderState.CANCELED):
+                return None
             return order
         if order.is_failure and proved_zero_fill_rejection(order):
             return order
@@ -1042,8 +1043,17 @@ class PositionExecutor(ExecutorBase):
                   and self._entry_completion is None and not self._entry_completion_conflict
                   and self._restored_pending_entry is None and self._open_order is None
                   and self._close_order is None and self._take_profit_limit_order is None)
+        # Keep a lookup key only on the transient stopping report. A canceled
+        # entry must never reappear among working order_ids.
+        canceled = None
+        if self.status == RunnableStatus.SHUTTING_DOWN and self._open_order is None and self._failed_orders:
+            retired = self.spot_retention_entry()
+            if (retired is not None and retired.current_state == OrderState.CANCELED
+                    and getattr(retired, '_managed_terminal_proved', False) is True):
+                canceled = (retired.client_order_id, retired.exchange_order_id)
         return {
             "level_id": self.config.level_id,
+            **({"canceled_entry": canceled} if canceled else {}),
             "current_position_average_price": None if unfilled_managed else self.entry_price,
             "side": self.config.side,
             "current_retries": self._current_retries,

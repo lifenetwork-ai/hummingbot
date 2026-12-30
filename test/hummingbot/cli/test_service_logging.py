@@ -304,6 +304,8 @@ def test_transport_and_wallet_diagnostics_include_only_bounded_request_evidence(
     record.wallet_mark_echo_matches_total = 3
     record.wallet_slow_retries_total = 2
     record.wallet_slow_retry_confirmed_total = 1
+    record.wallet_prefetch_retries_total = 4
+    record.wallet_prefetch_retry_confirmed_total = 3
     wallet = json.loads(formatter.format(record))
     assert wallet['wallet_retained_sell_peers'] == 9
     assert wallet['proof_cancel_prefetch'] is True
@@ -311,4 +313,6 @@ def test_transport_and_wallet_diagnostics_include_only_bounded_request_evidence(
     assert wallet['wallet_mark_echo_matches_total'] == 3
     assert wallet['wallet_slow_retries_total'] == 2
     assert wallet['wallet_slow_retry_confirmed_total'] == 1
+    assert wallet['wallet_prefetch_retries_total'] == 4
+    assert wallet['wallet_prefetch_retry_confirmed_total'] == 3
     assert (wallet['asset'], wallet['currency_ms'], wallet['account_ms']) == ('USDT', 100, 101)

@@ -66,6 +66,7 @@ class ServiceFormatter(logging.Formatter):
                      "wallet_cash_capped_marks_total", "wallet_signed_surplus_marks_total",
                      "wallet_urgent_polls_total", "wallet_open_peers_skipped_total", "wallet_capped_equity_matches_total",
                      "wallet_mark_echo_matches_total", "wallet_slow_retries_total", "wallet_slow_retry_confirmed_total",
+                     "wallet_prefetch_retries_total", "wallet_prefetch_retry_confirmed_total",
                      "wallet_refresh_deferrals_total", "wallet_read_p90_ms", "wallet_prefetch_after_ms", "wallet_cash_capped",
                      "wallet_episode_ms", "wallet_episode_reads", "wallet_reader_wait_ms", "wallet_rest_ms", "wallet_followup_wait_ms",
                      "wallet_wait_ms", "wallet_read_age_ms", "wallet_last_frame_age_ms", "wallet_retry_matches_total", "wallet_handoff_levels",

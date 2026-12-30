@@ -354,6 +354,32 @@ def _covered_spot_fill(order, evidence):
             and sum(fill.fill_base_amount for fill in order.order_fills.values()) == order.amount)
 
 
+def matches_spot_entry(order, entry, identity):
+    """Check the first maker entry against its executor's immutable quote budget."""
+    return (order is not None and isinstance(identity, str) and bool(identity.strip())
+            and order.client_order_id == identity and order.order_type == OrderType.LIMIT_MAKER
+            and order.trading_pair == entry.trading_pair and order.trade_type == entry.side
+            and order.price == entry.entry_price and 0 < order.amount <= entry.amount)
+
+
+def settled_spot_cancel(connector, entry, reference):
+    """Revalidate a stopping report against the exact terminal cache entry after archive."""
+    if not isinstance(reference, tuple) or len(reference) != 2:
+        return None
+    identity, venue = reference
+    if not isinstance(venue, str) or not venue.strip() or not isinstance(identity, str) or not identity.strip():
+        return None
+    order = connector._order_tracker.fetch_cached_order(identity)
+    if (not matches_spot_entry(order, entry, identity) or order.exchange_order_id != venue
+            or order.current_state != OrderState.CANCELED or order.order_fills
+            or order.executed_amount_base != 0 or order.executed_amount_quote != 0
+            or connector._settled_cache_entry(order) is not True):
+        return None
+    evidence = getattr(order, '_recovery_evidence', None)
+    if evidence is not None and evidence.matches_unfilled(venue, OrderState.CANCELED):
+        return order
+
+
 def settled_spot_fill(connector, order):
     """Read-only terminal proof while the executor report still owns the full reservation."""
     evidence = getattr(order, '_recovery_evidence', None)

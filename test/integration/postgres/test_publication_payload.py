@@ -422,6 +422,62 @@ def test_publication_rechecks_bucket_basis_after_speculative_work(owned, monkeyp
     assert owned.store.read()['status'] == updated
 
 
+def test_changed_steady_checkpoint_needs_only_probe_and_final_fence(owned):
+    status = large_status()
+    args = dict(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,
+                version=1, save_balances=False)
+    assert owned.store.publish(**args, status=status)
+    status['mm_liquidity']['_coverage_buckets']['spot'].pop('0')
+    statements = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        if 'bot_state' in statement or 'bot_liquidity_checkpoints' in statement:
+            statements.append(statement)
+
+    event.listen(owned.engine, 'before_cursor_execute', capture)
+    try:
+        assert owned.store.publish(**args, status=status)
+    finally:
+        event.remove(owned.engine, 'before_cursor_execute', capture)
+    assert len(statements) == 2
+    assert 'UPDATE bot_liquidity_checkpoints' in statements[0] and 'UPDATE bot_state' not in statements[0]
+    assert 'UPDATE bot_state' in statements[1] and 'SKIP LOCKED' in statements[1]
+    assert BotStateStore(owned.engine, owned.store.bot_id).read()['status'] == status
+
+
+@pytest.mark.parametrize('reject', ['halt', 'rollover', 'authority', 'late_stop'])
+def test_steady_checkpoint_rolls_back_with_rejected_status(owned, monkeypatch, reject):
+    from hummingbot.model.admin_store import AdminStore
+
+    status = large_status()
+    session = dict(id='session', generation=7, profile_id='follow_market', status='running')
+    status.update(running=True, mm_session=session)
+    with owned.engine.begin() as connection:
+        connection.execute(update(BotState).values(mm_session=session))
+    args = dict(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,
+                version=1, save_balances=False, require_snapshot_session=True)
+    assert owned.store.publish(**args, status=status)
+    before = owned.store.read()
+    status['mm_liquidity']['_coverage_buckets']['spot'].pop('0')
+
+    def stop(*_):
+        with owned.engine.begin() as connection:
+            connection.execute(update(BotState).values(control_version=2))
+
+    if reject == 'late_stop':
+        monkeypatch.setattr(AdminStore, 'record_observation', staticmethod(stop))
+    else:
+        change = {'halt': dict(recovery_state=dict(halt=True)),
+                  'rollover': dict(mm_session={**session, 'generation': 8}),
+                  'authority': dict(owner_generation=owned.owner.generation + 1)}[reject]
+        with owned.engine.begin() as connection:
+            connection.execute(update(BotState).values(**change))
+    assert not owned.store.publish(**args, status=status)
+    after = BotStateStore(owned.engine, owned.store.bot_id).read()
+    assert after['heartbeat'] == before['heartbeat']
+    assert after['status'] == before['status']
+
+
 def test_changed_checkpoint_is_packed_without_rebuilding_buckets_in_postgres(owned):
     status = large_status()
     args = dict(owner_uuid=owned.owner.owner_uuid, owner_generation=owned.owner.generation,
@@ -443,7 +499,10 @@ def test_changed_checkpoint_is_packed_without_rebuilding_buckets_in_postgres(own
     statement, size = writes[0]
     assert 'UPDATE bot_liquidity_checkpoints' in statement
     assert 'ON CONFLICT' not in statement
-    assert 'jsonb_set' not in statement and 'jsonb_build_object' not in statement
+    # The authority probe projects guard metadata before the update. The
+    # checkpoint itself must still be a single prepacked parameter.
+    checkpoint_update = statement[statement.index('UPDATE bot_liquidity_checkpoints'):]
+    assert 'jsonb_set' not in statement and 'jsonb_build_object' not in checkpoint_update
     assert size < 80_000
     with owned.engine.connect() as connection:
         assert set(connection.scalar(select(BotLiquidityCheckpoint.payload))) == {'history_zlib_v1'}

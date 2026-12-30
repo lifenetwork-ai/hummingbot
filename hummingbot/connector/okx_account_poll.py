@@ -283,7 +283,7 @@ class OKXAccountPolling:
             return self._api_get(path_url=OKX_BALANCE_PATH, is_auth_required=True)
 
         evidence = self.wallet_evidence
-        need = WalletReadNeed.capture(self)
+        need = WalletReadNeed.capture(self, allow_prefetch=True)
         delay = need.retry_delay(self) if need is not None else None
         if delay is None or self._active_poll_notifier is not self._poll_notifier:
             return await request()
@@ -303,7 +303,7 @@ class OKXAccountPolling:
                     and spot_wallet_scope(self, disputed_assets=evidence.faults) == scope
                     and evidence.snapshot is need.previous
                     and all(evidence.faults.get(asset) is fault for asset, fault in need.disputes)
-                    and WalletReadNeed.capture(self) == need
+                    and WalletReadNeed.capture(self, allow_prefetch=True) == need
                     and need.retry_delay(self) is not None
                     and monotonic_ns() + evidence.p90_ns < need.deadline_ns
                     and self.throttler.execute_task(OKX_BALANCE_PATH).has_capacity_for(2))

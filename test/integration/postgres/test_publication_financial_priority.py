@@ -285,6 +285,31 @@ def test_speculative_receipt_and_balances_never_escape_a_rejected_publication(st
         assert connection.scalar(select(func.count()).select_from(DailyBalanceSnapshot)) == 0
 
 
+def test_warm_checkpoint_waits_for_pending_stop_receipt(stop_publication, monkeypatch):
+    from hummingbot.model.admin_store import AdminStore
+    from hummingbot.model.bot_state import BotLiquidityCheckpoint
+
+    store, owner, status, receipt = stop_publication
+    args = dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
+                version=receipt['effective_version'], save_balances=False)
+    first = dict(status, engine={'clock_running': True}, mm_liquidity={'_coverage_history': {'spot': []}})
+    assert store.publish(**args, status=first)
+    assert AdminStore(store).command_by_id(receipt['id'])['status'] == 'applying'
+    with store.engine.connect() as connection:
+        token = connection.scalar(select(BotLiquidityCheckpoint.token))
+    record = AdminStore.record_observation
+
+    def check_before_record(connection, *fields):
+        assert connection.scalar(select(BotLiquidityCheckpoint.token)) == token
+        record(connection, *fields)
+
+    monkeypatch.setattr(AdminStore, 'record_observation', staticmethod(check_before_record))
+    status['mm_liquidity'] = {'_coverage_history': {'spot': [[1, 2]]}}
+    assert store.publish(**args, status=status)
+    assert AdminStore(store).command_by_id(receipt['id'])['status'] == 'succeeded'
+    assert store.read()['status']['mm_liquidity'] == status['mm_liquidity']
+
+
 def test_publication_does_not_overwrite_a_concurrently_finalized_receipt(stop_publication):
     from hummingbot.model.admin_command import AdminCommand
     from hummingbot.model.admin_store import AdminStore

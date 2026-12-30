@@ -183,6 +183,10 @@ outcomes before the new policy is enabled.
   split exceeds cash by less than one lot, require matching currency clocks
   covering the fill in the same response. Deduct the excess from both
   free base and inventory headroom. Keep all submission checks in force.
+- [x] Replay a [cancel before the next executor report](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py)
+  for both sides. After archive, require the exact settled zero-fill order
+  in the tracker cache. Reject late fills, changed scope and conflicting
+  resident evidence. Keep charging the old reservation during the handoff.
 
 For rollout, compare retained BUY and SELL counts in
 `mm_spot_resting_allocation` and `mm_spot_resting_fill` with
@@ -216,6 +220,12 @@ inactive pending explicit review of the safety evidence.
 - [x] Make every waiter re-evaluate on wake. Preserve the original deadline
   across requeues. A retry, newer frame or replay cannot restart a hold.
   No SQL transaction or writer slot may be held while waiting for REST.
+- [x] Replay a [stalled prefetch](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py)
+  before a private frame. Budget at most one serial retry within the old
+  deadline. Sample the successful GET separately from total elapsed time.
+- [x] Verify the [steady publication path](../../test/integration/postgres/test_publication_payload.py)
+  uses two SQL statements on an idle receipt queue when balances are not due.
+  Check rollback on HALT, session change, lost ownership and concurrent Stop.
 - [x] **Red.** Inject a change before queuing, while waiting for the writer,
   during the marker commit and immediately before dispatch in
   [PostgreSQL send-gate tests](../../test/integration/postgres/test_send_gate_progress.py).

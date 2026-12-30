@@ -899,3 +899,37 @@ Local checks passed 5,294 targeted tests and 212 distinct PostgreSQL cases
 across two runs. The offline `quote-timing`, `spot-outflow` and
 `rolling-refresh` scenarios passed. The timing scenario recorded just one
 replacement per side (704 ms BUY, 732 ms SELL), too few to estimate p95.
+
+## 2026-12-30 · Demo 00631-27m and local handoff replay
+
+The 03:14:53–03:28:58 UTC capture linked 68 distinct canceled orders to
+wallet withdrawal decisions. Of those, 45 reached the fee floor and 10
+the spread floor. Four exhausted the signed read lifetime, four reached the
+dispute deadline, three lost entry identity and two were pending a fill or
+creation. These counts cover only orders matched to a withdrawal trace.
+
+At 03:20:07.866 a SELL was recorded canceled. At .906 its executor had
+no reported entry ID and all three BUYs were withdrawn. The trace does
+not identify the executor's archive state. A [local replay](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py)
+reproduces that outcome for either side when archiving overtakes a
+stopping report. With the change, five funded peers survive on a six-order
+book only when the canceled entry still has matching proof. A late fill,
+scope change or lost cache entry invalidates the plan.
+
+In the [clocked replay](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py)
+the prefetch at +578 ms stalls. One serial retry with a 100 ms response
+finishes before the +899 ms frame. The frame still blocks new risk.
+Compare `wallet_prefetch_retries_total` with
+`wallet_prefetch_retry_confirmed_total` and signed reads per submit on
+rollout. The separate 301 ms wait across three GETs still requires
+withdrawal if independent evidence expires.
+
+PostgreSQL integration measured three statements before and two after
+for a changed warm checkpoint with idle receipts and no balance write.
+The 1,433 ms Demo publication occurred separately. Measure its latency
+again after deployment before attributing any timing gain to this change.
+
+Local checks passed 8,817 targeted tests, 217 distinct PostgreSQL cases
+across overlapping runs, 2,048 lifecycle sequences and offline
+`rolling-refresh`, `inventory-skew` and `spot-outflow` on the same image.
+Full release validation and post-deployment observation remain open.

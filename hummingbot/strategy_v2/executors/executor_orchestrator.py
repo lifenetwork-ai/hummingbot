@@ -1461,18 +1461,15 @@ class ExecutorOrchestrator:
     def spot_retention_entries(self, controller_id, entries):
         """Resolve fill handoffs and stale reports on the owner loop."""
         resolved = {}
-        seen = set()
         for executor in self.active_executors.get(controller_id, ()):
             identity = executor.config.id
             if identity not in entries:
                 continue
-            if (identity in seen or not isinstance(executor, PositionExecutor)
+            if (identity in resolved or not isinstance(executor, PositionExecutor)
                     or executor.config != entries[identity] or executor.config.controller_id != controller_id):
                 raise ValueError('Ambiguous Spot entry')
-            seen.add(identity)
-            order = executor.spot_retention_entry()
-            if order is not None:
-                resolved[identity] = order
+            # A resident executor without proof vetoes any older report.
+            resolved[identity] = executor.spot_retention_entry()
         return resolved
 
     def spot_entries(self, controller_id, ids):

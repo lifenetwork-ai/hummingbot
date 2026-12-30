@@ -262,17 +262,26 @@ class BotStateStore:
             return result
 
     @trace_runtime('service.checkpoint_write')
-    def _write_liquidity_checkpoint(self, connection, token, payload, *, expected_token):
+    def _write_liquidity_checkpoint(self, connection, token, payload, *, expected_token, basis=None):
         value = cast(bindparam('liquidity_checkpoint_payload', payload), JSONB)
         existing = select(BotLiquidityCheckpoint.bot_id).where(BotLiquidityCheckpoint.bot_id == self.bot_id)
         if expected_token is not None:
-            # The publication basis already identified this row. Skip a busy
-            # writer and fail the publication if its reference has changed.
-            target = existing.where(BotLiquidityCheckpoint.token == expected_token).with_for_update(skip_locked=True)
+            target = existing.where(BotLiquidityCheckpoint.token == expected_token)
+            if basis is not None:
+                # Read authority without locking bot_state. Stage the common
+                # update only for our previous reference and idle receipts.
+                basis = basis.cte('publication_basis')
+                target = target.where(select(basis.c.checkpoint_ref).where(
+                    basis.c.checkpoint_ref == expected_token, ~basis.c.observation_pending).exists())
             statement = update(BotLiquidityCheckpoint).where(
-                BotLiquidityCheckpoint.bot_id.in_(target), BotLiquidityCheckpoint.token == expected_token,
-            ).values(token=token, payload=value)
-            return connection.execute(statement.returning(BotLiquidityCheckpoint.bot_id)).first() is not None
+                BotLiquidityCheckpoint.bot_id.in_(target.with_for_update(skip_locked=True)),
+                BotLiquidityCheckpoint.token == expected_token,
+            ).values(token=token, payload=value).returning(BotLiquidityCheckpoint.bot_id)
+            if basis is not None:
+                staged = statement.cte('staged_checkpoint')
+                return connection.execute(select(
+                    basis, select(staged.c.bot_id).exists().label('checkpoint_staged'))).mappings().first()
+            return connection.execute(statement).first() is not None
         unlocked = existing.with_for_update(skip_locked=True).cte('liquidity_checkpoint_target')
         # The MVCC read distinguishes a missing row from a locked row. The
         # latter must not reach ON CONFLICT, which would wait for its writer.
@@ -349,12 +358,36 @@ class BotStateStore:
                 checkpoint_exists = select(BotLiquidityCheckpoint.bot_id).where(
                     BotLiquidityCheckpoint.bot_id == BotState.bot_id, BotLiquidityCheckpoint.token == reference).exists()
                 statement = statement.add_columns(checkpoint_exists.label('checkpoint_exists'))
-            previous = connection.execute(statement).mappings().first()
+            # On steady ticks the private checkpoint changes every second.
+            # Combine the speculative write and probe, keeping the final
+            # ownership fence separate from compression and checkpoint I/O.
+            if payload is not None and cached and not unchanged and not save_balances:
+                token = uuid4().hex
+                try:
+                    previous = self._write_liquidity_checkpoint(
+                        connection, token, payload, expected_token=cached[0], basis=statement)
+                except OperationalError as error:
+                    if not _optional_statement_timeout(error):
+                        raise
+                    transaction.rollback()
+                    return False
+                if previous is not None and not previous['checkpoint_staged']:
+                    if previous['checkpoint_ref'] == cached[0] and not previous['observation_pending']:
+                        # Locked, missing or replaced. Never upsert through a
+                        # failed compare-and-swap. Reprobe on the next tick.
+                        self._published_checkpoint = None
+                        transaction.rollback()
+                        return False
+                    token = None
+            else:
+                previous = connection.execute(statement).mappings().first()
             if previous is None or (previous['halt_basis'] is True and status.get('running') is True):
+                transaction.rollback()
                 return False
             if require_snapshot_session and not _publication_session_matches(status.get('mm_session'), previous['mm_session']):
                 # A scheduled snapshot can predate a same-version rollover,
                 # even when the database worker starts after the transition.
+                transaction.rollback()
                 return False
 
             def same_json(column, value, name):
@@ -392,7 +425,7 @@ class BotStateStore:
             # ownership fence. If the fence loses, roll back both publications.
             if unchanged and cached[0] == previous_token and previous['checkpoint_exists']:
                 token = previous_token
-            elif payload is not None:
+            elif payload is not None and token is None:
                 token = uuid4().hex
                 try:
                     written = self._write_liquidity_checkpoint(

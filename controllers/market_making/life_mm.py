@@ -27,7 +27,7 @@ from hummingbot.core.engine_diagnostics import (
 )
 from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_wait, refresh_entry_fills, spot_fill_handoff
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
-from hummingbot.core.okx_fill_proof import settled_spot_fill, spot_fill_handoff_deadline
+from hummingbot.core.okx_fill_proof import settled_spot_cancel, settled_spot_fill, spot_fill_handoff_deadline
 from hummingbot.core.order_submission_guard import (
     SPOT_ACK_STAGES,
     MarketReadinessBlocked,
@@ -1579,7 +1579,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             terminal = self._spot_retention_entries(configs)
             scope = self.config.mm_session_id, self.config.mm_generation
             rejected = {identity for identity, order in terminal.items()
-                        if proved_zero_fill_rejection(order) and order.client_order_id not in connector.in_flight_orders
+                        if order is not None and proved_zero_fill_rejection(order) and order.client_order_id not in connector.in_flight_orders
                         and matches_quote_scope(order, configs[identity], scope)}
             if not rejected:
                 raise
@@ -1714,6 +1714,16 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                             if row.is_active or row.status == RunnableStatus.SHUTTING_DOWN})
                     candidate = resolved.get(entry.id)
                     empty_stopping_report = identities == [] and (stopping or denial == 'executor_stopping')
+                    reference = executor.custom_info.get('canceled_entry')
+                    if stopping and identities == [] and reference is not None:
+                        # Archiving can overtake publication. The lookup key
+                        # cannot override an invalid or replaced resident leg.
+                        settled = settled_spot_cancel(connector, entry, reference)
+                        resident_entry = entry.id in resolved
+                        if (settled is None or resident_entry and candidate is not settled
+                                or not matches_quote_scope(settled, entry, (cfg.mm_session_id, cfg.mm_generation))):
+                            return reject_entry(entry, 'resident_cancel_unverified' if resident_entry else 'archived_cancel_unverified')
+                        candidate = settled
                     if (candidate is not None and candidate.client_order_id not in retired
                             and candidate.client_order_id not in matched
                             and (not candidate.exchange_order_id or candidate.exchange_order_id not in venue_ids)):

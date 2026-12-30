@@ -36,6 +36,8 @@ class WalletReadMetrics:
     mark_echo_matches: int = 0
     slow_retries: int = 0
     slow_retry_confirmed: int = 0
+    prefetch_retries: int = 0
+    prefetch_retry_confirmed: int = 0
     capped_equity_matches: int = 0
     cash_preserving_marks: int = 0
     fixed_hold_marks: int = 0
@@ -62,6 +64,8 @@ class WalletReadMetrics:
                     wallet_mark_echo_matches_total=self.mark_echo_matches,
                     wallet_slow_retries_total=self.slow_retries,
                     wallet_slow_retry_confirmed_total=self.slow_retry_confirmed,
+                    wallet_prefetch_retries_total=self.prefetch_retries,
+                    wallet_prefetch_retry_confirmed_total=self.prefetch_retry_confirmed,
                     wallet_capped_equity_matches_total=self.capped_equity_matches,
                     wallet_cash_preserving_marks_total=self.cash_preserving_marks,
                     wallet_fixed_hold_marks_total=self.fixed_hold_marks,
@@ -1353,13 +1357,19 @@ class WalletReadNeed:
     last_fill_ns: int
 
     @classmethod
-    def capture(cls, connector):
+    def capture(cls, connector, *, allow_prefetch=False):
         evidence = connector.wallet_evidence
         start = evidence.in_flight_ns
-        if (not start or not getattr(connector, 'account_uid', None) or not evidence.lock.locked() or not evidence.faults or None in evidence.faults
+        if (not start or not getattr(connector, 'account_uid', None) or not evidence.lock.locked() or None in evidence.faults
                 or _spot_fill_checks(connector) != frozenset()):
             return None
         deadline = start + WALLET_RECHECK_WAIT_NS
+        if not evidence.faults:
+            # Speculation is eligible only in the serial GET itself. A sweep
+            # cannot skip a confirmation on the strength of a prefetch.
+            if not allow_prefetch or not evidence.prefetching:
+                return None
+            deadline = min(deadline, evidence.snapshot.read_started_ns + MAX_RETENTION_READ_AGE_NS)
         for fault in evidence.faults.values():
             if not fault.signed_dispute or fault.signed_confirmation is None or fault.received_ns >= start:
                 return None
@@ -1408,9 +1418,13 @@ class WalletReadNeed:
     def retry_delay(self, connector):
         """Fit two serial p90 trips into the earliest original retention window."""
         evidence = connector.wallet_evidence
-        if (evidence.episode_reads != 1 or not evidence.p90_ns
-                or not (len(self.disputes) == 1 or len(self.disputes) == 2 and 'USDT' in evidence.faults)
-                or self.started_ns < evidence.retry_after_ns or not _spot_only_wallet(connector)):
+        if not evidence.p90_ns or self.started_ns < evidence.retry_after_ns or not _spot_only_wallet(connector):
+            return None
+        if self.disputes:
+            if (evidence.episode_reads != 1
+                    or not (len(self.disputes) == 1 or len(self.disputes) == 2 and 'USDT' in evidence.faults)):
+                return None
+        elif not connector.in_flight_orders:
             return None
         for asset, fault in self.disputes:
             if (_disputed_spot_fault(fault, asset, self.previous) is None or fault.cash_hold is None
@@ -1454,12 +1468,14 @@ class WalletEvidence:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     in_flight_ns: int | None = None
     prefetched_read_ns: int | None = None
+    prefetching: bool = False
     durations: deque[int] = field(default_factory=lambda: deque(maxlen=16))
     p90_ns: int = 0
     first_read_ns: int | None = None
     episode_rest_ns: int = 0
     episode_reads: int = 0
     retry_after_ns: int = 0
+    retry_started_ns: int | None = None
     retry_need: WalletReadNeed | None = None
     resting_cash: _RestingCash | None = None
 
@@ -1525,14 +1541,21 @@ class WalletEvidence:
 
     def start_retry(self, need, interval):
         # Charge both trips. Do not consume a poll or renew the logical read.
-        self.retry_after_ns = monotonic_ns() + int(interval * 1e9)
+        self.retry_started_ns = monotonic_ns()
+        self.retry_after_ns = self.retry_started_ns + int(interval * 1e9)
         self.retry_need = need
-        self.metrics.slow_retries += 1
+        if need.disputes:
+            self.metrics.slow_retries += 1
+        else:
+            self.metrics.prefetch_retries += 1
         self._count_request()
 
     async def read(self, notifier, request):
+        self.prefetching = bool(notifier.wallet_refresh and not self.faults and self.prefetched_read_ns
+                                and self.prefetched_read_ns == self.snapshot.read_started_ns)
         notifier.consume_wallet_refresh()
         self.retry_need = None
+        self.retry_started_ns = None
         self.in_flight_ns = started = monotonic_ns()
         self._count_request()
         try:
@@ -1542,7 +1565,10 @@ class WalletEvidence:
             if self.metrics.started_ns is not None:
                 self.episode_rest_ns += max(0, finished - max(started, self.metrics.started_ns))
             self.in_flight_ns = None
-        return started, finished - started, response
+            self.prefetching = False
+        # One successful trip sizes the next retry. The logical read fence
+        # and total wait still include the interrupted request.
+        return started, finished - (self.retry_started_ns or started), response
 
     def diagnostics(self, now_ns):
         return dict(**self.metrics.fields(now_ns), **self.wait_fields(now_ns), **self.comparison.fields(),
@@ -1770,7 +1796,10 @@ async def refresh_account_balances(connector, request):
             raise
         if snapshot_ms is not None:
             if evidence.retry_need is not None and evidence.retry_need.covered(connector):
-                evidence.metrics.slow_retry_confirmed += 1
+                if evidence.retry_need.disputes:
+                    evidence.metrics.slow_retry_confirmed += 1
+                else:
+                    evidence.metrics.prefetch_retry_confirmed += 1
             evidence.observe_latency(duration_ns)
             connector._account_update_ms = max(connector._account_update_ms, snapshot_ms)
     else:

@@ -2316,6 +2316,82 @@ async def test_wallet_recheck_after_cancel_distinguishes_peer_from_late_completi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, 3], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['settled', 'late_fill', 'conflict', 'unproved', 'expired', 'lost_cache',
+                                  'wrong_scope', 'wrong_venue', 'pending', 'retry', 'resident_conflict',
+                                  'resident_late', 'resident_retry', 'resident_scope', 'resident_proof'])
+async def test_wallet_wait_across_cancel_archive_and_next_report(monkeypatch, index, case):
+    from hummingbot.core.okx_fill_proof import order_evidence
+
+    state = await ladder(monkeypatch, buys=3, depth=3, full_ladder=True, skew=True)
+    c, connector = state.controller, state.connector
+    level = state.levels[index]
+    actor, order, owner = level.executor, level.order, level.orchestrator
+    entry = actor.config
+    owner.active_executors[c.config.id] = [x.executor for x in state.levels]
+    c.bind_spot_entries(lambda ids: owner.spot_entries(c.config.id, ids),
+                        lambda entries: owner.spot_retention_entries(c.config.id, entries))
+    order._local_quote_scope = (('session', 3), c.config.id, entry.id, entry.level_id)
+    actor.early_stop(keep_position=True)
+    del connector.in_flight_orders[order.client_order_id]
+    order.current_state = OrderState.CANCELED
+    order._managed_terminal_proved = case != 'unproved'
+    evidence = order_evidence(order)
+    evidence.observe(dict(ordId=order.exchange_order_id, uTime=str(state.stamp + 150)), OrderState.CANCELED, Decimal(0))
+    connector._order_tracker.fetch_cached_order.side_effect = lambda key: (
+        order if key == order.client_order_id and case != 'lost_cache' else None)
+    connector._settled_cache_entry.side_effect = lambda item: okx_account_poll.OKXAccountPolling._settled_cache_entry(
+        connector, item)
+    actor.process_order_canceled_event(0, connector, SimpleNamespace(order_id=order.client_order_id))
+    if case == 'retry':
+        actor._current_retries = 1
+    # The controller is still using the empty SHUTTING_DOWN report while
+    # archiving and the next private wallet frame overtake publication.
+    c.executors_info = [x.executor.executor_info for x in state.levels]
+    assert c.executors_info[index].custom_info['order_ids'] == []
+    await actor.control_task()
+    assert actor.is_closed
+    if case == 'resident_late':
+        evidence.minimum = Decimal('.01')
+    elif case == 'resident_scope':
+        order._local_quote_scope = (('session', 2), c.config.id, entry.id, entry.level_id)
+    elif case == 'resident_proof':
+        evidence.conflicts += 1
+    elif case == 'resident_retry':
+        actor._current_retries = 1
+    elif case == 'resident_conflict':
+        actor._failed_orders.append(TrackedOrder('other'))
+    else:
+        owner._retire_archived_executors(c.config.id, (actor,))
+    now = state.wallet.balance_snapshot.read_started_ns + 100_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    await state.dispute(frame_offset=200, availBal='998', availEq='998', frozenBal='2')
+    if case == 'late_fill':
+        order.executed_amount_base = Decimal('.01')
+    elif case == 'conflict':
+        evidence.conflicts += 1
+    elif case == 'expired':
+        now += 301_000_000
+    elif case == 'wrong_scope':
+        order._local_quote_scope = (('session', 2), c.config.id, entry.id, entry.level_id)
+    elif case == 'wrong_venue':
+        order.exchange_order_id = 'changed'
+    elif case == 'pending':
+        order._terminal_proof_pending = True
+    plan = c.spot_quote_retention()
+    if case == 'settled':
+        assert plan and plan.keep == {x.executor.config.id for x in state.levels if x is not level}
+        assert {a.executor_id for a in c.apply_spot_retention(plan)} <= {entry.id}
+    else:
+        assert plan is None or not plan.keep
+        if case in ('resident_proof', 'resident_late', 'resident_scope', 'resident_retry', 'resident_conflict'):
+            assert c.processed_data['retention_detail'] == 'resident_cancel_unverified'
+        elif case == 'lost_cache':
+            assert c.processed_data['retention_detail'] == 'archived_cancel_unverified'
+    assert not c.create_actions_proposal()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['callback', 'stale', 'partial', 'foreign', 'missing', 'duplicate', 'wrong_order',
                                   'wrong_scope', 'no_venue', 'lost', 'retry', 'unconfirmed', 'empty_identity',
                                   'sell', 'sell_over_budget', 'unsent', 'exchange_rejected', 'sent', 'no_proof',
