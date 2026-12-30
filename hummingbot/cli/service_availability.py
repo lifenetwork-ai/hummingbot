@@ -22,7 +22,7 @@ class ServiceAvailability:
         self.healthy = {}
         self.logged = {}
 
-    def fail(self, scope, reason, error=None, *, operator=False, retry=False):
+    def fail(self, scope, reason, error=None, *, operator=False, retry=False, capture_error=None):
         now = time.time()
         if scope not in self.incidents and len(self.incidents) >= 15:
             scope = "other"
@@ -38,12 +38,19 @@ class ServiceAvailability:
             active_fallback=None, operator_action_required=operator)
         if (previous.get("reason_code") != reason or previous.get("operator_action_required") != operator
                 or time.monotonic() - self.logged.get(scope, 0) >= 60):
+            error_type = type(error).__name__ if error is not None else "-"
+            # The optional writer returns a category after the control commit.
+            # Never forward arbitrary status text or a database error message.
+            if scope == "daily_balances" and capture_error in (
+                    "capture_deferred", "TimeoutError", "OperationalError", "DataError", "IntegrityError",
+                    "KeyError", "TypeError", "ValueError", "OverflowError", "ZoneInfoNotFoundError"):
+                error_type = capture_error
             logging.getLogger(__name__).log(
                 logging.ERROR if operator else logging.WARNING,
                 "Service incident scope=%s reason=%s type=%s operator=%s",
-                scope, reason, type(error).__name__ if error else "-", operator,
+                scope, reason, error_type, operator,
                 extra={"event": "service_incident", "scope": scope, "reason_code": reason,
-                       "error_type": type(error).__name__ if error else "-"})
+                       "error_type": error_type})
             self.logged[scope] = time.monotonic()
         return delay
 

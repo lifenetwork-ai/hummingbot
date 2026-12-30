@@ -16,11 +16,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from contextvars import Context
 from copy import deepcopy
-from datetime import datetime, timezone
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from aiohttp import web
 
@@ -30,7 +28,7 @@ from hummingbot.client.config.defaults import DEFAULT_ENV_CONFIG
 from hummingbot.core.admission_snapshot import admission_observations, admission_snapshot
 from hummingbot.core.engine_diagnostics import EngineDiagnostics, trace_runtime
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
-from hummingbot.core.reporting import current_accounts, opening_cash_identity
+from hummingbot.core.reporting import DailyBalanceCoverage
 
 # Leave time to drain already-dispatched I/O before declaring the observer stalled.
 STOP_OBSERVER_WAIT_SECONDS = 20
@@ -161,6 +159,7 @@ class ServiceHost:
         self._publication_log_at = 0.
         self._outbox_task = None
         self._next_outbox = 0.
+        self._outbox_idle_until = 0.
         self._display_publisher = None
         self._last_display = None
         self._last_display_funding = None
@@ -1895,7 +1894,7 @@ class ServiceHost:
         # Capture the opening sample until the verified account has cash data.
         # Risk, guard and control observations always run at the original cadence.
         skip_report = (sampled and not display_due and self._daily_signature is not None
-                       and self._daily_signature[-1] is not None and started < self._daily_next_write_at
+                       and self._daily_signature.opening_account is not None and started < self._daily_next_write_at
                        and not self._last_report_unavailable and not recovery_row)
         snapshot = self.snapshot(include_reporting=False) if skip_report else self.snapshot()
         if not skip_report:
@@ -1912,30 +1911,16 @@ class ServiceHost:
         if not sampled and 'mm_liquidity' in snapshot:
             status['mm_liquidity'] = copy_liquidity_checkpoint(snapshot['mm_liquidity'])
         now = time.monotonic()
-        try:
-            zone_name = status.get("reporting_timezone", "Asia/Ho_Chi_Minh")
-            zone = ZoneInfo(zone_name)
-            session = status.get("mm_session") or {}
-            reporting = status.get("reporting") or {}
-            balance_days = frozenset((account["account_id"], account["environment"], balance["currency"], zone_name,
-                                      datetime.fromtimestamp(float(balance["observed_at"]), timezone.utc)
-                                      .astimezone(zone).date(), balance.get("cash_balance") is not None)
-                                     for account in current_accounts(reporting)
-                                     for balance in account["balances"])
-            # The other connector can verify the same account after the last
-            # daily write without adding a currency. Retry opening cash on
-            # that transition as well as on the first running publication.
-            opening_account = (opening_cash_identity(reporting, now=time.time()) if status.get("running")
-                               and session.get("status") == "running" else None)
-            signature = (session.get("id"), session.get("started_at"), balance_days, opening_account)
-        except (ValueError, TypeError, KeyError, OverflowError, OSError):
-            # Leave malformed samples to the isolated writer; do not bypass its
-            # retry deadline or turn optional projection into an owner failure.
-            signature = None
-        if skip_report:
-            signature = self._daily_signature
-        due = (not skip_report and not status.get("reporting_unavailable") and now >= self._daily_retry_at
-               and (now >= self._daily_next_write_at or signature != self._daily_signature))
+        signature = self._daily_signature
+        due = False
+        if not skip_report and not status.get("reporting_unavailable") and now >= self._daily_retry_at:
+            try:
+                signature = DailyBalanceCoverage.capture(status, now=time.time())
+                due = now >= self._daily_next_write_at or signature.adds_to(self._daily_signature)
+            except (ValueError, TypeError, KeyError, OverflowError, OSError):
+                # Leave malformed samples to the isolated writer without bypassing the retry deadline.
+                signature = None
+                due = now >= self._daily_next_write_at or self._daily_signature is not None
         fields = dict(owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
                       version=version, status=status, revision=self.revision, save_balances=due)
         if sampled:
@@ -1997,7 +1982,8 @@ class ServiceHost:
         self._published_lifecycle = lifecycle
         if due:
             if status.get("daily_snapshot_error"):
-                delay = self.availability.fail("daily_balances", "daily_snapshot_unavailable", retry=True)
+                delay = self.availability.fail("daily_balances", "daily_snapshot_unavailable", retry=True,
+                                               capture_error=status["daily_snapshot_error"])
                 self._daily_retry_at = now + delay
             else:
                 self.availability.clear("daily_balances")
@@ -2061,7 +2047,13 @@ class ServiceHost:
             self._publication_context = context
 
             async def write():
-                published = await asyncio.to_thread(self._write_status_publication, context[0])
+                try:
+                    published = await asyncio.to_thread(self._write_status_publication, context[0])
+                finally:
+                    # Also wake after a lost commit reply. The worker must
+                    # check durable pending rows even if capture is uncertain.
+                    if context[0]['save_balances']:
+                        self._outbox_idle_until = 0.
                 # Use the gap after releasing control's checkout. Waiting for
                 # the next tick would race the next control read for capacity.
                 if published:
@@ -2080,15 +2072,21 @@ class ServiceHost:
         if self._outbox_task is not None and not self._outbox_task.done():
             return
         now = time.monotonic()
-        if now < self._next_outbox:
+        if now < max(self._next_outbox, self._outbox_idle_until):
             return
         self._next_outbox = now + 5.
+        # Arm before starting the read so a racing capture can clear the
+        # deadline. An empty result must never overwrite a newer wakeup.
+        if self.reporting_mode == 'outbox':
+            self._outbox_idle_until = now + 30.
 
         async def work():
             from hummingbot.cli.display_publication import optional_write
             from hummingbot.model.reporting_outbox import drain
             try:
                 stats = await optional_write(drain, self.owner.store)
+                if stats['pending']:
+                    self._outbox_idle_until = 0.
                 if stats['failed'] or stats['oldest'] > 60:
                     self.availability.fail('daily_projection', 'daily_snapshot_unavailable',
                                            operator=bool(stats['failed']))
@@ -2098,6 +2096,7 @@ class ServiceHost:
                     self.log.info('Daily projection delivered=%d pending=%d retrying=%d failed=%d oldest_s=%.3f',
                                   stats['delivered'], stats['pending'], stats['retrying'], stats['failed'], stats['oldest'])
             except Exception as error:
+                self._outbox_idle_until = 0.
                 self.availability.fail('daily_projection', 'daily_snapshot_unavailable', error)
         self._outbox_task = asyncio.create_task(work())
 

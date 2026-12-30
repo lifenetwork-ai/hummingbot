@@ -426,14 +426,17 @@ async def test_daily_persistence_is_cadenced_but_new_currencies_are_not_hidden()
 
 
 @pytest.mark.asyncio
-async def test_optional_snapshot_error_retains_reason_and_backs_off_instead_of_retrying_each_tick():
+@pytest.mark.parametrize("kind,expected", [("ValueError", "ValueError"), ("TimeoutError", "TimeoutError"),
+                                           ("capture_deferred", "capture_deferred"), ("private Sql data", "-")])
+async def test_optional_snapshot_error_retains_reason_and_backs_off_instead_of_retrying_each_tick(caplog, kind, expected):
     item = host()
     item.owner = MagicMock()
+    item.poll_reporting_outbox = MagicMock()
     item.snapshot = lambda: {}
 
     def publish(**kwargs):
         if kwargs["save_balances"]:
-            kwargs["status"]["daily_snapshot_error"] = "ValueError"
+            kwargs["status"]["daily_snapshot_error"] = kind
         return True
 
     item.owner.store.publish.side_effect = publish
@@ -441,6 +444,9 @@ async def test_optional_snapshot_error_retains_reason_and_backs_off_instead_of_r
     await item.publish_status(1)
     assert [call.kwargs["save_balances"] for call in item.owner.store.publish.call_args_list] == [True, False]
     assert item.availability.snapshot()["incidents"][0]["reason_code"] == "daily_snapshot_unavailable"
+    incident, = [r for r in caplog.records if getattr(r, "event", "") == "service_incident"]
+    assert incident.error_type == expected
+    assert "private Sql data" not in caplog.text
 
 
 @pytest.mark.asyncio

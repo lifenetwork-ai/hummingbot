@@ -1145,3 +1145,41 @@ def test_blocked_submission_records_only_known_reasons_and_preserves_dispatch_ca
     row, = [item for item in tracer.snapshot()['submission_recent'] if item['operation'] == 'order.submit']
     assert (row['blocked_gate'], row['blocked_reason']) == (gate, expected)
     assert 'wallet_pending' not in row and 'private' not in json.dumps(row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/v5/trade/cancel-order", "/api/v5/trade/cancel-batch-orders"])
+async def test_cancel_timing_separates_authority_and_transport_without_sampling_placement(monkeypatch, path):
+    from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+    from hummingbot.core.api_throttler.data_types import RateLimit
+    from hummingbot.core.web_assistant.rest_assistant import RESTAssistant
+
+    now = [1_000_000_000]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    throttle = AsyncThrottler([RateLimit(path, 1, 2)])
+
+    async def authorize(request):
+        now[0] += 350_000_000
+
+    async def send(request):
+        now[0] += 700_000_000
+        return SimpleNamespace(status=200)
+
+    monkeypatch.setattr(gates, 'before_rest', authorize)
+    rest = RESTAssistant(SimpleNamespace(call=send), throttle)
+    with tracer.span('order.cancel', order='fixture'):
+        async with throttle._lock:
+            pending = asyncio.create_task(rest.execute_request_and_get_response(
+                'https://example.invalid' + path, path, method=RESTMethod.POST, data={}, is_auth_required=True))
+            await asyncio.sleep(0)
+            now[0] += 50_000_000
+        assert (await pending).status == 200
+    slow, = tracer._slow
+    assert slow['duration_ms'] == 1100
+    assert slow['cancel_throttle_ms'] == 50
+    assert slow['cancel_authority_ms'] == 350
+    assert slow['cancel_headers_ms'] == 700
+    assert not tracer._order_dispatch_samples
+    assert not tracer.snapshot()['submission_recent']
+    assert len(throttle._task_logs) == 1

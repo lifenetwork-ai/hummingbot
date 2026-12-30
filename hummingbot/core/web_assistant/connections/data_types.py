@@ -12,6 +12,8 @@ import ujson
 if TYPE_CHECKING:
     from hummingbot.core.web_assistant.connections.ws_connection import WSConnection
 
+OKX_CANCEL_PATHS = frozenset({"/api/v5/trade/cancel-order", "/api/v5/trade/cancel-batch-orders"})
+
 
 class RESTMethod(Enum):
     GET = "GET"
@@ -43,6 +45,11 @@ class RESTRequest:
     def is_okx_order_submission(self) -> bool:
         return (self.is_auth_required and self.method is RESTMethod.POST
                 and urlsplit(self.url).path == '/api/v5/trade/order')
+
+    @property
+    def is_okx_order_cancellation(self) -> bool:
+        return (self.is_auth_required and self.method is RESTMethod.POST
+                and urlsplit(self.url).path in OKX_CANCEL_PATHS)
 
 
 @dataclass

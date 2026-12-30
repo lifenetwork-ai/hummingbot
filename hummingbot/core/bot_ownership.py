@@ -75,6 +75,7 @@ from hummingbot.core.utils.read_retry import (
     shutdown_order_read,
     transient_read,
 )
+from hummingbot.core.web_assistant.connections.data_types import OKX_CANCEL_PATHS as CANCEL_PATHS
 from hummingbot.model.bot_state import BOT_STATE_OBSERVATION_COLUMNS, BotState
 from hummingbot.model.bot_state_store import BotStateStore
 from hummingbot.model.db_migration.postgres.connection import (
@@ -87,7 +88,6 @@ from hummingbot.model.db_migration.postgres.locks import OWNER_KEY, OWNER_NAMESP
 from hummingbot.model.order import Order
 
 ORDER_PATH = "/api/v5/trade/order"
-CANCEL_PATHS = {"/api/v5/trade/cancel-order", "/api/v5/trade/cancel-batch-orders"}
 ACCOUNT_PATHS = {"/api/v5/account/set-leverage", "/api/v5/account/set-position-mode"}
 # Add one early retry for brief row locks, then return to the existing cadence.
 # All waiting orders share the same cooldown.

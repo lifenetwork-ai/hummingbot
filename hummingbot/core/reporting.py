@@ -1,5 +1,8 @@
 """Read-only views of persisted observations, independent of HTTP adapters."""
 import copy
+from dataclasses import dataclass
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from hummingbot.connector.okx_account_observations import shared_account_identity
 
@@ -99,3 +102,44 @@ def opening_cash_identity(reporting, *, now=None):
     if account is None or (now is not None and not opening_cash_balances(reporting, account, now)):
         return None
     return identity
+
+
+@dataclass(frozen=True, slots=True)
+class DailyBalanceCoverage:
+    """Evidence already offered by a successful daily publication. No amounts or trading authority."""
+
+    session: tuple
+    currency_days: frozenset
+    fresh_days: frozenset
+    cash_days: frozenset
+    opening_account: tuple | None
+
+    @classmethod
+    def capture(cls, status, *, now):
+        zone_name = status.get("reporting_timezone", "Asia/Ho_Chi_Minh")
+        zone = ZoneInfo(zone_name)
+        session = status.get("mm_session") or {}
+        reporting = status.get("reporting") or {}
+        days, fresh, cash = set(), set(), set()
+        for account in current_accounts(reporting):
+            for balance in account["balances"]:
+                observed = float(balance["observed_at"])
+                key = (account["account_id"], account["environment"], balance["currency"], zone_name,
+                       datetime.fromtimestamp(observed, zone).date())
+                days.add(key)
+                if 0 <= now - observed <= 60:
+                    fresh.add(key)
+                    if balance.get("cash_balance") is not None:
+                        cash.add(key)
+        opening = (opening_cash_identity(reporting, now=now) if status.get("running")
+                   and session.get("status") == "running" else None)
+        return cls((session.get("id"), session.get("started_at")), frozenset(days), frozenset(fresh), frozenset(cash), opening)
+
+    def adds_to(self, previous):
+        # A temporary dispute can remove rows or the verified opening identity.
+        # Neither the gap nor its reversal adds evidence to an already covered day.
+        return (previous is None or self.session != previous.session
+                or not self.currency_days <= previous.currency_days
+                or not self.fresh_days <= previous.fresh_days
+                or not self.cash_days <= previous.cash_days
+                or self.opening_account is not None and self.opening_account != previous.opening_account)

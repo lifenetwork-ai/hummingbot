@@ -786,3 +786,134 @@ async def test_permanent_capacity_loss_drops_display_within_one_interval():
     await asyncio.wait_for(publisher.drain(), 2)
     assert publisher.failed == 1
     assert 1 < write.call_count < 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['dispute', 'missing', 'cash_lost', 'new_currency', 'new_account', 'session',
+                                    'new_day', 'timezone', 'cash_restored', 'fresh', 'interval', 'fenced', 'failed'])
+async def test_daily_publication_reacts_to_new_evidence_not_temporary_gaps(monkeypatch, change):
+    item = host(monkeypatch)
+    item.reporting_mode = 'outbox'
+    item.running, item.phase = True, 'running'
+    item.mm_session = SimpleNamespace(id='s', generation=1)
+    item.poll_reporting_outbox = MagicMock()
+    identity = dict(account_id='wallet', environment='demo')
+    rows = [dict(currency=asset, connector='okx', observed_at=time.time() - 1, cash_balance='100')
+            for asset in ('LIFE', 'USDT')]
+    account = dict(identity, identity_verified=True, balances=rows)
+    report = dict(active_connectors=['okx'], active_account_bindings={'okx': identity}, accounts=[account])
+    status = dict(running=True, phase='running', mm_session=dict(id='s', status='running', started_at=1),
+                  reporting=report, reporting_timezone='UTC')
+    item.snapshot.return_value = status
+    if change == 'cash_restored':
+        rows[0]['cash_balance'] = None
+    if change == 'fresh':
+        rows[0]['observed_at'] -= 120
+
+    def publish(**fields):
+        if item.owner.store.publish.call_count == 1:
+            if change == 'failed':
+                fields['status']['daily_snapshot_error'] = 'capture_deferred'
+            return change != 'fenced'
+        return True
+
+    item.owner.store.publish.side_effect = publish
+
+    async def frame():
+        item._last_display = None
+        await item.publish_status(0)
+        if item._display_publisher is not None:
+            await item._display_publisher.drain()
+        return item.owner.store.publish.call_args.kwargs['save_balances']
+
+    assert await frame()
+    if change in ('dispute', 'missing', 'cash_lost'):
+        report['balance_conflict'] = True
+        rows[0]['present_in_latest_snapshot'] = change != 'missing'
+        rows[0]['cash_balance'] = None if change == 'cash_lost' else '100'
+        assert not await frame()
+        report['balance_conflict'] = False
+        rows[0].update(present_in_latest_snapshot=True, cash_balance='100')
+        assert not await frame()
+        assert item._display_publisher.published == 3
+        return
+    if change == 'new_currency':
+        rows.append(dict(rows[1], currency='LINK'))
+    elif change == 'new_account':
+        account['account_id'] = identity['account_id'] = 'another'
+    elif change == 'session':
+        status['mm_session']['id'] = 'next'
+    elif change == 'new_day':
+        rows[0]['observed_at'] += 86400
+    elif change == 'timezone':
+        status['reporting_timezone'] = 'Asia/Ho_Chi_Minh'
+    elif change == 'cash_restored':
+        rows[0]['cash_balance'] = '10'
+    elif change == 'fresh':
+        rows[0]['observed_at'] = time.time() - 1
+    elif change == 'interval':
+        item._daily_next_write_at = 0
+    elif change == 'failed':
+        assert not await frame()
+        item._daily_retry_at = 0
+    assert await frame()
+    assert not await frame()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["idle", "pending", "failure", "drain"])
+async def test_outbox_idle_polls_back_off_only_after_a_successful_empty_read(monkeypatch, state):
+    item = host(monkeypatch, MM_REPORTING_MODE='drain' if state == 'drain' else 'outbox')
+    clock = MagicMock(wraps=time)
+    monkeypatch.setattr('hummingbot.cli.service.time', clock)
+    drain = MagicMock(return_value=dict(pending=int(state == 'pending'), failed=0, oldest=0, retrying=0, delivered=0))
+    if state == 'failure':
+        drain.side_effect = TimeoutError()
+    monkeypatch.setattr('hummingbot.model.reporting_outbox.drain', drain)
+    for tick in range(60):
+        clock.monotonic.return_value = 1000 + tick
+        item.poll_reporting_outbox()
+        await item._outbox_task
+    assert drain.call_count == (2 if state == 'idle' else 12)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_read", [False, True])
+@pytest.mark.parametrize("lost_reply", [False, True])
+async def test_outbox_idle_deadline_cannot_hide_a_new_capture(monkeypatch, during_read, lost_reply):
+    item = host(monkeypatch, MM_REPORTING_MODE='outbox')
+    item.owner.store.publish.return_value = True
+    if lost_reply:
+        item.owner._read_owner_async = AsyncMock()
+        item.owner.store.publish.side_effect = OperationalError(None, None, OSError(), connection_invalidated=True)
+    item._offer_display = MagicMock()
+    clock = MagicMock(wraps=time)
+    monkeypatch.setattr('hummingbot.cli.service.time', clock)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def read(*args):
+        started.set()
+        await release.wait()
+        return dict(pending=0, failed=0, oldest=0, retrying=0, delivered=0)
+
+    worker = AsyncMock(side_effect=read)
+    monkeypatch.setattr('hummingbot.cli.display_publication.optional_write', worker)
+    clock.monotonic.return_value = 1000
+    item.poll_reporting_outbox()
+    await asyncio.wait_for(started.wait(), 2)
+    if not during_read:
+        release.set()
+        await item._outbox_task
+    try:
+        clock.monotonic.return_value = 1001
+        await item.publish_status(0)
+        assert item.owner.store.publish.call_args.kwargs['save_balances']
+        assert ('status_publication' in item.availability.incidents) is lost_reply
+    finally:
+        release.set()
+        await item._outbox_task
+    assert worker.await_count == 1
+    clock.monotonic.return_value = 1005
+    item.poll_reporting_outbox()
+    await item._outbox_task
+    assert worker.await_count == 2

@@ -77,6 +77,9 @@ _SUBMISSION_TIMING_OPERATIONS = {
     'receipt_persistence_ms': 'order.place',
     'tracker_ack_ms': 'order.place',
     'tracker_recorder_wait_ms': 'order.place',
+    'cancel_throttle_ms': 'order.cancel',
+    'cancel_authority_ms': 'order.cancel',
+    'cancel_headers_ms': 'order.cancel',
 }
 _LATENCY_SAMPLE_LIMIT = 1024
 # Attribute contention consuming a fifth of the 250 ms dispatch budget.

@@ -106,7 +106,9 @@ class RESTAssistant:
 
         reservation = self._throttler.execute_task(limit_id=throttler_limit_id)
         trace_order = request.is_okx_order_submission
-        async with timed_submission_lock(reservation, 'throttle_wait_ms') if trace_order else reservation:
+        wait_field = 'throttle_wait_ms' if trace_order else 'cancel_throttle_ms'
+        trace_wait = trace_order or request.is_okx_order_cancellation
+        async with timed_submission_lock(reservation, wait_field) if trace_wait else reservation:
             if trace_order:
                 response = await self.call(request=request, timeout=timeout, reservation=reservation)
             else:
@@ -143,8 +145,11 @@ class RESTAssistant:
             failed_rest,
         )
         trace_order = request.is_okx_order_submission
+        trace_transport = trace_order or request.is_okx_order_cancellation
+        authority_field = 'final_authority_ms' if trace_order else 'cancel_authority_ms'
+        headers_field = 'wire_headers_ms' if trace_order else 'cancel_headers_ms'
         with submission_timing('ready_to_dispatch_ms', finish_on_exit=False) if trace_order else nullcontext() as dispatched:
-            with submission_timing('final_authority_ms') if trace_order else nullcontext():
+            with submission_timing(authority_field) if trace_transport else nullcontext():
                 try:
                     context = await before_rest(request)
                 except SubmissionBlocked:
@@ -159,7 +164,7 @@ class RESTAssistant:
             if context is not None:
                 timeout = min(timeout, 5) if timeout is not None else 5
             dispatch = observe_spot_quote_dispatch(request)
-            with submission_timing('wire_headers_ms') if trace_order else nullcontext():
+            with submission_timing(headers_field) if trace_transport else nullcontext():
                 with spot_transport_scope(dispatch) if dispatch else nullcontext():
                     resp = await wait_for(self._connection.call(request), timeout)
             observe_spot_quote_response(dispatch)

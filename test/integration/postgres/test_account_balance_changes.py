@@ -382,3 +382,47 @@ def test_session_opening_honors_signed_wallet_omission(store, spot_missing, newe
         result = connection.scalar(text('SELECT balances FROM session_cash_baselines'))
     assert result['USDT']['cash_balance'] == '50'
     assert result['LIFE']['cash_balance'] == ('0' if newer else '500')
+
+
+@pytest.mark.asyncio
+async def test_outbox_does_not_resample_a_covered_day_on_each_wallet_recheck(store, monkeypatch):
+    from hummingbot.model import reporting_outbox
+
+    with store.engine.connect() as db:
+        observed = db.scalar(text("SELECT clock_timestamp()"))
+    session = set_session(store, observed)
+    account = dict(account_id="uid", environment="demo")
+    balances = [dict(currency=asset, connector="okx", cash_balance="100", source="okx_account_balance",
+                     observed_at=observed.timestamp()) for asset in ("LIFE", "USDT")]
+    report = dict(active_connectors=["okx"], active_account_bindings={"okx": account},
+                  accounts=[dict(account, identity_verified=True, balances=balances)])
+    sample = dict(running=True, mm_session=session, reporting_timezone="UTC", reporting=report)
+    host = ServiceHost(RuntimeSettings.from_environment({"DATABASE_URL": "postgresql://unused/test"}), asyncio.Event(), None)
+    host.owner = SimpleNamespace(owner_uuid="owner", generation=1, store=store.store)
+    host.reporting_mode = store.store.reporting_mode = "outbox"
+    host.snapshot = lambda *, include_reporting=True: sample
+    monkeypatch.setattr(host, "poll_reporting_outbox", lambda: None)
+
+    async def publish_frame(conflict):
+        report["balance_conflict"] = conflict
+        balances[0]["present_in_latest_snapshot"] = not conflict
+        host._last_display = None
+        await host.publish_status(0)
+        await host._display_publisher.drain()
+
+    await publish_frame(False)
+    deadline = host._daily_next_write_at
+    for phase in (True, False, True, False):
+        # Real balance changes within the same day must not create more outbox
+        # deliveries merely because a peer's private allocation is disputed.
+        balances[1]["cash_balance"] = str(int(balances[1]["cash_balance"]) - 1)
+        await publish_frame(phase)
+    with store.engine.connect() as db:
+        assert db.scalar(text("SELECT count(*) FROM reporting_outbox")) == 1
+        opening = db.scalar(text("SELECT balances FROM session_cash_baselines"))
+        assert opening["USDT"]["cash_balance"] == "100"
+    assert host._daily_next_write_at == deadline
+
+    host._daily_next_write_at = 0
+    await publish_frame(False)
+    assert reporting_outbox.drain(store.store)["delivered"] == 2
