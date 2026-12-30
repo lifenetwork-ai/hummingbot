@@ -34,6 +34,7 @@ async def test_deferred_migration_keeps_startup_healthy_and_blocks_trading_until
         host.owner.try_acquire.assert_called_once()
         await host.observe_once()
         assert migrate.call_count == 2  # Completed bootstrap never enters the quote hot path.
+        assert all(call.kwargs['require_reporting'] for call in migrate.call_args_list)
     host.start_strategy.assert_not_awaited()
 
 

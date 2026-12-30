@@ -14,6 +14,7 @@ DEFAULT_ENV_CONFIG = MappingProxyType({
     "LOG_LEVEL": "INFO",
     "ENGINE_DIAGNOSTICS_ENABLED": "false",
     "MM_SCOPED_RECOVERY_ENABLED": "false",
+    "MM_REPORTING_MODE": "outbox",
     "MM_AUTO_RECOVERY_ENABLED": "true",
     "MM_SPOT_BUY_PACING_SLICES": "1",
     "ADMIN_API_ENABLED": "false",

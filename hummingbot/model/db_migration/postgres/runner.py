@@ -74,7 +74,7 @@ def _type_matches(actual, expected, dialect) -> bool:
     return str(actual.compile(dialect=dialect)) == str(expected.compile(dialect=dialect))
 
 
-def _validate_reporting(connection, tables, errors):
+def _validate_reporting(connection, tables, errors, *, required):
     """Allow an unmigrated predecessor, never a partially installed projection."""
     shared = dict(bot_id='text', owner_uuid='text', owner_generation='bigint', control_version='bigint',
                   revision='text?')
@@ -87,7 +87,9 @@ def _validate_reporting(connection, tables, errors):
                                  due_at=f'{stamp}?', error_code='text?', completed_at=f'{stamp}?'),
     }
     if not tables.intersection(expected):
-        if HISTORY_TABLE in tables and connection.scalar(text("""
+        if required:
+            errors.append('missing reporting tables, apply 033_split_reporting.sql')
+        elif HISTORY_TABLE in tables and connection.scalar(text("""
                 SELECT 1 FROM public.hbot_schema_migrations WHERE name='033_split_reporting.sql'""")):
             errors.append('missing reporting tables')
         return
@@ -107,14 +109,14 @@ def _validate_reporting(connection, tables, errors):
         errors.append('incompatible reporting tables')
 
 
-def validate_schema(connection: Connection, *, allow_missing_liquidity_checkpoint=False) -> bool:
+def validate_schema(connection: Connection, *, allow_missing_liquidity_checkpoint=False, require_reporting=False) -> bool:
     """Read-only catalog validation; safe with a DML-only runtime role."""
     reject_legacy_schema(connection)
     inspector = inspect(connection)
     tables = set(inspector.get_table_names(schema="public"))
     metadata = get_declarative_base().metadata
     errors = []
-    _validate_reporting(connection, tables, errors)
+    _validate_reporting(connection, tables, errors, required=require_reporting)
     for table in metadata.sorted_tables:
         if table.name not in tables:
             if allow_missing_liquidity_checkpoint and table.name == LIQUIDITY_CHECKPOINT_TABLE:
@@ -314,6 +316,7 @@ def bootstrap_postgres(
     engine: Engine, *, auto_migrate: bool, scripts: Optional[Path] = None,
     lock_wait: float = 60, statement_timeout: float = 30, total_timeout: float = BOOTSTRAP_TIMEOUT,
     legacy_cutover: bool = False, allow_standby: bool = False, allow_missing_liquidity_checkpoint: bool = False,
+    require_reporting: bool = False,
 ) -> bool:
     """Run a batch under one physical session lock, then always validate its schema.
 
@@ -379,7 +382,7 @@ def bootstrap_postgres(
                     # An applied manifest never enters the DDL path.
                     if not pending:
                         set_statement_budget(catalog=True)
-                        validate_schema(connection)
+                        validate_schema(connection, require_reporting=require_reporting)
                         if time.monotonic() >= deadline:
                             raise PostgreSQLBootstrapError("PostgreSQL bootstrap deadline exceeded.", retryable=True)
                         return True
@@ -430,7 +433,8 @@ def bootstrap_postgres(
                 current_script = "schema validation"
                 set_statement_budget(catalog=not legacy_cutover)
                 schema_complete = validate_schema(
-                    connection, allow_missing_liquidity_checkpoint=allow_missing_liquidity_checkpoint and not auto_migrate)
+                    connection, require_reporting=require_reporting,
+                    allow_missing_liquidity_checkpoint=allow_missing_liquidity_checkpoint and not auto_migrate)
                 if time.monotonic() >= deadline:
                     raise PostgreSQLBootstrapError("PostgreSQL bootstrap deadline exceeded.", retryable=True)
                 if legacy_cutover:

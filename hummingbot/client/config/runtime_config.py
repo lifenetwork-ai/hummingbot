@@ -49,7 +49,7 @@ class RuntimeSettings:
     engine_diagnostics_enabled: bool = False
     scoped_recovery_enabled: bool = False
     spot_buy_pacing_slices: int = int(DEFAULT_ENV_CONFIG["MM_SPOT_BUY_PACING_SLICES"])
-    reporting_mode: str = 'legacy'
+    reporting_mode: str = DEFAULT_ENV_CONFIG["MM_REPORTING_MODE"]
     auto_recovery_enabled: bool = DEFAULT_ENV_CONFIG["MM_AUTO_RECOVERY_ENABLED"] == "true"
 
     @classmethod
@@ -91,7 +91,7 @@ class RuntimeSettings:
         def flag(name: str) -> bool:
             return parse_boolean(values.get(name, DEFAULT_ENV_CONFIG[name]), name)
 
-        reporting_mode = values.get("MM_REPORTING_MODE", "legacy").strip().lower()
+        reporting_mode = values.get("MM_REPORTING_MODE", DEFAULT_ENV_CONFIG["MM_REPORTING_MODE"]).strip().lower()
         if reporting_mode not in {"legacy", "shadow", "display", "split", "outbox", "drain"}:
             raise RuntimeConfigurationError("Invalid MM_REPORTING_MODE.")
         return cls(database_url=url, reporting_mode=reporting_mode, enable_auto_migration=flag("ENABLE_AUTO_MIGRATION"),

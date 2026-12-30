@@ -460,9 +460,11 @@ async def test_checkpoint_day_rollover_and_fenced_rejection_do_not_hide_first_ob
 
 
 @pytest.mark.asyncio
-async def test_final_shutdown_with_live_decimal_liquidity_uses_normal_publication_format():
+@pytest.mark.parametrize("mode", ["legacy", "outbox"])
+async def test_final_shutdown_with_live_decimal_liquidity_uses_normal_publication_format(mode):
     from decimal import Decimal
     item = host()
+    item.reporting_mode = mode
     item.mm_liquidity_state = dict(session_id='session', observed_at=1000.5,
                                    markets={'spot': dict(bid_notional=Decimal('1.123456789012345678901234'),
                                                          best_bid=Decimal('.099'))})
@@ -471,8 +473,14 @@ async def test_final_shutdown_with_live_decimal_liquidity_uses_normal_publicatio
     item.owner.store.publish.side_effect = lambda **fields: json.dumps(fields['status'], allow_nan=False)
     item.stop_core = AsyncMock(return_value=True)
     assert await item.close()
-    value = item.owner.store.publish.call_args.kwargs['status']['mm_liquidity']
-    assert value['markets']['spot']['bid_notional'] == '1.123456789012345678901234'
+    control = item.owner.store.publish.call_args.kwargs['status']
+    if mode == 'legacy':
+        value = control['mm_liquidity']
+        assert value['markets']['spot']['bid_notional'] == '1.123456789012345678901234'
+    else:
+        assert 'mm_liquidity' not in control
+        value = item.owner.store.publish_display.call_args.args[0]['display']['mm_liquidity']
+        assert value['markets']['spot']['bid_notional'] == Decimal('1.123456789012345678901234')
     assert value['observed_at'] == 1000.5
     item.owner.release.assert_called_once()
 

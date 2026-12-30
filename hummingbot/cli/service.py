@@ -26,6 +26,7 @@ from aiohttp import web
 
 from hummingbot.cli.funding_observer import FundingDrainTimeout, FundingObserver
 from hummingbot.cli.service_availability import ENGINE_HEALTH_REASONS
+from hummingbot.client.config.defaults import DEFAULT_ENV_CONFIG
 from hummingbot.core.admission_snapshot import admission_observations, admission_snapshot
 from hummingbot.core.engine_diagnostics import EngineDiagnostics, trace_runtime
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
@@ -156,7 +157,7 @@ class ServiceHost:
         self._daily_signature = None
         self._daily_next_write_at = 0
         self._daily_retry_at = 0
-        self.reporting_mode = getattr(settings, 'reporting_mode', 'legacy')
+        self.reporting_mode = getattr(settings, 'reporting_mode', DEFAULT_ENV_CONFIG['MM_REPORTING_MODE'])
         self._publication_log_at = 0.
         self._outbox_task = None
         self._next_outbox = 0.
@@ -1365,7 +1366,8 @@ class ServiceHost:
             self.observer_wait_until = time.monotonic() + BOOTSTRAP_TIMEOUT
             try:
                 complete = await asyncio.to_thread(bootstrap_postgres, self.engine, auto_migrate=True,
-                                                   allow_standby=True, total_timeout=BOOTSTRAP_TIMEOUT)
+                                                   allow_standby=True, total_timeout=BOOTSTRAP_TIMEOUT,
+                                                   require_reporting=self.reporting_mode != 'legacy')
             finally:
                 self.observer_wait_until = None
                 self.observer_progress_at = time.monotonic()
@@ -2024,7 +2026,10 @@ class ServiceHost:
         # Reuse the existing thread executor, with one physical publication at a
         # time. Cancellation does not release its slot or the process's owner.
         task = self._publication_task
-        if not wait and self.reporting_mode in ('legacy', 'shadow', 'drain') and (
+        # A stopped observer without a loaded session has no MM guard changes
+        # or opening cash to preserve. Recovery and health polls can continue.
+        idle = not self.running and self.mm_session is None
+        if not wait and (idle or self.reporting_mode in ('legacy', 'shadow', 'drain')) and (
                 self._publication_lock.locked() or (task is not None and not task.done())):
             return  # The next observer tick can capture a fresher snapshot.
         async with self._publication_lock:

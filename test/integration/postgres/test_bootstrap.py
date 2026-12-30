@@ -252,6 +252,25 @@ def test_legacy_names_fail_without_creating_parallel_tables(pg_engine, canonical
     assert set(inspect(pg_engine).get_table_names()) == ({"Order", "orders"} if canonical_also_present else {"Order"})
 
 
+def test_default_writer_needs_reporting_schema_before_owner_startup(pg_engine, tmp_path, monkeypatch):
+    for script in SCRIPTS.glob('*.sql'):
+        if script.name != '033_split_reporting.sql':
+            (tmp_path / script.name).write_bytes(script.read_bytes())
+    assert bootstrap_postgres(pg_engine, auto_migrate=True, scripts=tmp_path)
+    monkeypatch.setattr(SQLConnectionManager, '_postgres_engine', None)
+    monkeypatch.setattr(SQLConnectionManager, '_postgres_migrations_pending', False)
+    monkeypatch.setattr(SQLConnectionManager, '_scm_trade_fills_instance', None)
+    env = {"DATABASE_URL": os.environ["HBOT_TEST_POSTGRES_URL"]}
+    try:
+        with pytest.raises(PostgreSQLBootstrapError, match="033_split_reporting"):
+            SQLConnectionManager.initialize_postgres(RuntimeSettings.from_environment(env), allow_migration_standby=True)
+        legacy = RuntimeSettings.from_environment(dict(env, MM_REPORTING_MODE='legacy'))
+        SQLConnectionManager.initialize_postgres(legacy, allow_migration_standby=True)
+    finally:
+        if SQLConnectionManager._postgres_engine is not None:
+            SQLConnectionManager._postgres_engine.dispose()
+
+
 def test_connection_manager_uses_pg_without_file_or_orm_ddl(pg_engine):
     settings = RuntimeSettings.from_environment({"DATABASE_URL": os.environ["HBOT_TEST_POSTGRES_URL"],
                                                 "ENABLE_AUTO_MIGRATION": "true"})

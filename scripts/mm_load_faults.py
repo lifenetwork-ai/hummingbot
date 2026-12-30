@@ -7,7 +7,6 @@ import traceback
 from datetime import datetime
 from decimal import Decimal
 
-from scripts.mm_load_preparation import observed_row
 from scripts.test_e2e_offline import docker, poll
 
 
@@ -155,7 +154,7 @@ def fault_windows(harness, bot, port, client, report, run_window, verify, *, on_
 
         def defense_states():
             return [(row.get('spread_policy') or {}).get('defense') or {}
-                    for row in observed_row(harness)['status'].get('mm_markets', [])]
+                    for row in harness.observed_state()['status'].get('mm_markets', [])]
 
         def working():
             return [row for row in harness.ledger()['orders'] if row['state'] in ('live', 'partially_filled')]
@@ -283,7 +282,7 @@ def fault_windows(harness, bot, port, client, report, run_window, verify, *, on_
 
     def verified_database_restart(sent, generation, started_at):
         def recovered():
-            row = observed_row(harness)
+            row = harness.observed_state()
             observation = row['status'].get('availability') or {}
             return (row.get('owner_uuid') and row['owner_generation'] > generation and row['status'].get('running')
                     and float(observation.get('observed_at') or 0) >= started_at

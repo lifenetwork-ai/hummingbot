@@ -37,7 +37,8 @@ class SQLConnectionManager(TransactionBase):
         engine = create_postgres_engine(settings)
         try:
             complete = bootstrap_postgres(engine, auto_migrate=settings.enable_auto_migration,
-                                          allow_standby=allow_migration_standby)
+                                          allow_standby=allow_migration_standby,
+                                          require_reporting=settings.reporting_mode != "legacy")
         except BaseException:
             engine.dispose()
             raise

@@ -265,7 +265,10 @@ def test_service_keeps_both_ports_reserved_during_process_launch(pg_engine, tmp_
             log.close()
 
 
-def test_stopped_service_bootstrap_standby_handover_and_durable_control(pg_engine, tmp_path):
+def test_stopped_service_bootstrap_standby_handover_and_durable_control(pg_engine, tmp_path, monkeypatch):
+    from sqlalchemy import text
+
+    monkeypatch.delenv('MM_REPORTING_MODE', raising=False)
     processes = []
     try:
         first, port, log = start_service(tmp_path / "revision-one")
@@ -279,6 +282,9 @@ def test_stopped_service_bootstrap_standby_handover_and_durable_control(pg_engin
                 return row
 
         owner = eventually(published_owner)
+        with pg_engine.connect() as db:
+            assert db.scalar(text("SELECT status->>'_reporting_mode' FROM bot_state WHERE bot_id='hummingbot'")) == "outbox"
+        assert owner["heartbeat"] is not None and "_reporting_mode" not in owner["status"]
         assert owner["desired_state"] == "stopped" and not owner["status"]["running"]
         assert health(port, "/live")[0] == 200 and health(port, "/ready")[0] == 503
         second, second_port, second_log = start_service(tmp_path / "revision-two", auto_migrate=False)

@@ -6,12 +6,11 @@
 
 The split writer eliminates the measured heartbeat invalidation of the send
 proof. It trades extra SQL round trips for less work on the observer and
-less WAL on large active frames. Keep `legacy` as the default until the
-migration, reader compatibility and Demo gates pass. Prefer `split` with
-direct daily balances for the first steady-state comparison. Reserve
-`outbox` for a deployment where daily projection contention warrants
-durable decoupling. Leave fees, executor history and funding on their
-existing committed sources.
+less WAL on large active frames. The original deployment used `legacy`.
+The operator subsequently selected `outbox` on Demo and as the managed
+runtime default. Set `legacy` explicitly on older installations until
+migration 033 and compatible readers are in place. Fees, executor
+history and funding retain their existing committed sources.
 
 ## Method
 
@@ -150,7 +149,7 @@ the maximum. The lock column includes the whole failed display attempt.
 - The CI report merger verified all 44 offline E2E scenarios across
   three shards (15, 15 and 14) on the same local linux/amd64 image,
   `sha256:bc18595769ca70bf31d88a9d1042f41e18e9ee4977e99bffb6bd29303a6a7af1`.
-  These exercised the default legacy writer. No previous release image
+  These exercised the then-default legacy writer. No previous release image
   was supplied for a cross-version upgrade qualification.
 - The intermediate outbox image failed a 300 s warm-up while two E2E and
   two integration suites were active. Read p95 was 638.49 ms and p99
@@ -215,7 +214,7 @@ python scripts/test_mm_load.py --image hummingbot-cloudrun:local \
 On 2026-12-30 [implementation commit `394c3fed8`](https://github.com/lifenetwork-ai/hummingbot/commit/394c3fed841b2a803380c8191f4ad002a5e0361d)
 passed [CI](https://github.com/lifenetwork-ai/hummingbot/actions/runs/52715057355)
 and Cloud Build. Revision `hummingbot-demo-00633-bb6` received 100% of
-traffic. Both revisions used the default legacy writer. Deployment kept
+traffic. Both revisions used the then-default legacy writer. Deployment kept
 the Cloud Run settings unchanged.
 
 The startup log had one liquidity observation timeout at 08:51:07 UTC,
@@ -243,9 +242,42 @@ included `service.observe` at 1.43 s and `service.checkpoint_write` at
 110 ms. Warning counts lack denominators for total fills and wallet updates.
 The two windows do not establish a change in trading performance.
 
+## Demo verification in outbox mode
+
+On 2026-12-30, the same deployed image switched to an explicit
+`MM_REPORTING_MODE=outbox` on `hummingbot-demo-00634-mlw`. The revision
+received all Demo traffic. The code change making this the fallback for
+an absent variable was tested locally. The running service used its explicit
+setting throughout the observation.
+
+- Cloud Logging from 09:30:15 to 10:00:15 UTC contained one session and
+  one owner generation. No HALT or engine loop stall was logged. There
+  were seven slow stage warnings and five slow Spot BUY replacement warnings.
+  Three HTTP 503 responses occurred by 09:30:33 UTC, two on submission
+  diagnostics and one on status. Subsequent health checks returned HTTP 200
+  on all three probes.
+- All 21 successful daily balance reads around this window returned
+  `fresh` with 20 distinct latest update timestamps. The oldest latest
+  observation at read time was 91.15 seconds old. Local polling had a gap
+  from 09:48 to 09:56 UTC. Cloud Logging recorded 26 `daily_balances`
+  warnings with no error type and three deferred display writes. These
+  reads cannot establish delivery of every individual sample.
+- The dashboard window ending at 10:00:29 UTC was measurement-ready.
+  Spot quotes worked on both sides for 1,778.95 of 1,800 seconds (98.83%).
+  There were 1,654.94 eligible seconds, 1,653.62 of them two-sided
+  (99.92%). No seconds were classified as restricted. Eligibility was
+  unverified for 145.06 seconds, giving 91.87% conservative eligible coverage.
+  The profile changed from `sideways` to `follow_token`.
+- Submission diagnostics ran from 09:40:48 to 09:49:00 UTC before local
+  collection was interrupted. The 78 captured batches had no missing
+  sequences. Proposal to first write p95 was 277 ms for 56 BUY samples
+  and 197 ms for 53 SELL samples. The engine reported 16 BUY
+  fill-to-open intervals with a p95 of 2.31 seconds. These replacements
+  lack independent venue records in this capture. This partial sample
+  cannot establish a latency improvement over the legacy window.
+
 ## Remaining rollout gates
 
-Shadow comparison and split-mode timings require separate approval for
-a Demo configuration change. Keep the live order latency, coverage,
-mixed-revision handoff and matched candidate windows open until measured.
-No Live rollout is included.
+Demo moved directly from `legacy` to `outbox` on revision `00634-mlw`.
+Separate shadow and split comparisons, matched latency and coverage
+windows and mixed-revision handoff remain open. No Live rollout is included.

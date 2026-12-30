@@ -17,10 +17,11 @@ sys.path.insert(0, str(ROOT))
 
 from test.e2e.offline.load_incidents import capture_limit  # noqa: E402
 
+from hummingbot.client.config.defaults import DEFAULT_ENV_CONFIG  # noqa: E402
 from scripts.mm_load_budgets import memory_retention, soak_violations, violations  # noqa: E402
 from scripts.mm_load_faults import fault_windows  # noqa: E402
 from scripts.mm_load_ledger import funding_ledger_violations, ledger_violations, venue_position_exposure  # noqa: E402
-from scripts.mm_load_preparation import observed_row, prepare_history  # noqa: E402
+from scripts.mm_load_preparation import prepare_history  # noqa: E402
 from scripts.mm_load_processes import merge_metrics  # noqa: E402
 from scripts.test_e2e_offline import Harness, docker, pin_manifest, poll  # noqa: E402
 
@@ -212,7 +213,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="hummingbot-cloudrun:local")
     parser.add_argument("--profile", choices=("probe", "sequence", "mixed", "bursts", "soak", "faults", "all"), default="probe")
-    parser.add_argument('--reporting-mode', choices=('legacy', 'shadow', 'display', 'split', 'outbox', 'drain'), default='legacy',
+    parser.add_argument('--reporting-mode', choices=('legacy', 'shadow', 'display', 'split', 'outbox', 'drain'),
+                        default=DEFAULT_ENV_CONFIG['MM_REPORTING_MODE'],
                         help='Publication mode on the isolated service, recorded with the run')
     parser.add_argument("--probe-seconds", type=int, default=60)
     parser.add_argument("--balance-changes-probe", action="store_true",
@@ -504,7 +506,7 @@ def main():
                 from scripts.mm_load_preparation import _no_unexpected_restart
                 _no_unexpected_restart(bot)
                 if args.enhancements:
-                    evidence["active_outflow_initial"] = (observed_row(harness)["status"].get("spot_outflow") or {})
+                    evidence["active_outflow_initial"] = (harness.observed_state()["status"].get("spot_outflow") or {})
                     assert evidence["active_outflow_initial"].get("fill_count", 0) >= args.history_rows // 2
                 client = harness.prefix + "-load-client"
                 client_mounts = ["--mount", f"type=bind,source={trace_directory},target=/trace-output"] if args.trace else []
@@ -559,7 +561,7 @@ def main():
                                if "/orders?" in path or "/fills?" in path or path.endswith("/performance")), "History/performance query count grew with page size"
                     assert data["exchange_account_reads"] <= 2 * duration / 5 + 10, "FE polls multiplied exchange account calls"
                     if args.enhancements:
-                        status = observed_row(harness)["status"]
+                        status = harness.observed_state()["status"]
                         data["enhancement_state"] = {key: status.get(key) for key in ("spot_outflow", "mm_markets")}
                         routes = data["runtime"]["route_queries"]
                         assert routes["/api/v1/admin/sessions/{id}/events"]["max"] == 2

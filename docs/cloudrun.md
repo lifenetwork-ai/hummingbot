@@ -540,6 +540,21 @@ With automatic migration enabled, a replacement can serve standby status
 from the inline snapshot while the predecessor owns the database. Migration
 025 runs after the predecessor releases ownership.
 
+Managed PostgreSQL defaults to `MM_REPORTING_MODE=outbox` when the variable
+is absent. An explicit service environment value takes precedence. On Cloud
+Run, set it on the service or in [the service manifest](../deploy/cloudrun/service.example.yaml).
+Local processes can use [the example environment file](../.env.example).
+
+Apply migration `033_split_reporting.sql` and upgrade all readers before
+the first outbox writer takes ownership. Use `legacy` explicitly during a
+staged upgrade of an older database. Outbox mode separates owner pulses
+and sampled display snapshots from control state. A worker projects accepted
+daily balance samples. Orders, fills, risk checks and opening cash remain
+on their existing commit paths. For rollback, switch to `drain`, verify a
+fresh inline heartbeat and checkpoint, then wait for pending and failed
+deliveries to reach zero before choosing `legacy`. See the
+[reporting modes and rollout checks](plans/MM_TRADING_STATE_REPORTING_TDD_PLAN.md#implementation-and-gates).
+
 For an upgrade whose required schema cannot validate beside the old owner, use
 a stopped-writer maintenance window. API Stop preserves the engine process and
 its ownership lock. Save the exact service configuration and verify Stop is

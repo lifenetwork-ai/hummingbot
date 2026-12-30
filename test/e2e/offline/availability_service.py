@@ -9,6 +9,7 @@ sys.path.insert(0, "/home/hummingbot")
 
 import hummingbot.cli.admin_observations as observations  # noqa: E402
 import hummingbot.model.admin_reporting as reporting  # noqa: E402
+import hummingbot.model.reporting_outbox as outbox  # noqa: E402
 from controllers.market_making.life_mm import LifeMMController  # noqa: E402
 from hummingbot.cli.service import main  # noqa: E402
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange  # noqa: E402
@@ -25,7 +26,6 @@ def faults():
 
 
 capture = observations.capture_reporting
-save = reporting.save_daily_balances
 claim = AdminStore.claim_check
 rules = OkxExchange._update_trading_rules
 control_tick = LifeMMController._wait_for_control_tick
@@ -37,10 +37,16 @@ def capture_reporting(*args):
     return capture(*args)
 
 
-def save_daily_balances(*args):
-    if faults().get("daily_error"):
-        raise ValueError("offline injected optional snapshot failure")
-    return save(*args)
+def fail_daily_capture(write):
+    # Interrupt the producer only. Already accepted samples retain their
+    # accepted_at timestamp and must remain deliverable during the fault.
+    def capture_sample(*args, **kwargs):
+        if faults().get("daily_error") and "accepted_at" not in kwargs:
+            FAULTS.with_suffix(".daily-triggered").touch()
+            raise ValueError("offline injected optional snapshot failure")
+        return write(*args, **kwargs)
+
+    return capture_sample
 
 
 def claim_check(*args):
@@ -67,7 +73,8 @@ async def wait_for_control_tick(self):
 
 
 observations.capture_reporting = capture_reporting
-reporting.save_daily_balances = save_daily_balances
+reporting.save_daily_balances = fail_daily_capture(reporting.save_daily_balances)
+outbox.enqueue = fail_daily_capture(outbox.enqueue)
 AdminStore.claim_check = claim_check
 OkxExchange._update_trading_rules = update_rules
 LifeMMController._wait_for_control_tick = wait_for_control_tick

@@ -14,11 +14,11 @@ from hummingbot.client.config.runtime_config import RuntimeSettings
 from hummingbot.core.bot_ownership import OwnershipLost
 
 
-def host(monkeypatch):
+def host(monkeypatch, **env):
     # Production installs API models before observing. Do not spend the DB
     # worker handshake deadline importing their connector catalogue on a cold run.
     importlib.import_module('hummingbot.cli.admin_models')
-    item = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test'}),
+    item = ServiceHost(RuntimeSettings.from_environment({'DATABASE_URL': 'postgresql://unused/test', **env}),
                        asyncio.Event(), MagicMock())
     item.hb = SimpleNamespace(trading_core=SimpleNamespace(strategy=None, connector_manager=SimpleNamespace(connectors={})))
     item.owner = MagicMock(owner_uuid='owner', generation=1, lost=False)
@@ -406,8 +406,8 @@ async def test_cancellation_at_failed_write_completion_cannot_hide_failure_from_
 
 
 @pytest.mark.asyncio
-async def test_worker_receives_detached_snapshot_and_does_not_read_live_state(monkeypatch):
-    item = host(monkeypatch)
+async def test_legacy_worker_receives_detached_snapshot_and_does_not_read_live_state(monkeypatch):
+    item = host(monkeypatch, MM_REPORTING_MODE="legacy")
     entered, release = threading.Event(), threading.Event()
     live = {'balances': {'BTC': '1'}}
     received = []
@@ -434,10 +434,10 @@ async def test_worker_receives_detached_snapshot_and_does_not_read_live_state(mo
 
 
 @pytest.mark.asyncio
-async def test_json_normalization_leaves_loop_responsive_and_preserves_daily_failure(monkeypatch):
+async def test_legacy_json_normalization_leaves_loop_responsive_and_preserves_daily_failure(monkeypatch):
     from decimal import Decimal
 
-    item = host(monkeypatch)
+    item = host(monkeypatch, MM_REPORTING_MODE="legacy")
     entered, release = threading.Event(), threading.Event()
     loop_thread = threading.get_ident()
     threads, received = [], []
@@ -539,6 +539,53 @@ async def test_display_mailbox_coalesces_a_blocked_burst_and_does_not_block_stop
         release.set()
         await publisher.drain()
     assert writes == [1, 101]
+
+
+@pytest.mark.asyncio
+async def test_default_serializes_periodic_control_writes_during_active_session(monkeypatch):
+    item = host(monkeypatch)
+    item.running, item.phase = True, 'running'
+    item.mm_session = SimpleNamespace(id='s', generation=1)
+    entered, release = threading.Event(), threading.Event()
+
+    def write(**fields):
+        entered.set()
+        assert release.wait(3)
+        return True
+
+    item.owner.store.publish.side_effect = write
+    await item.publish_status(0, wait=False)
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        following = asyncio.create_task(item.publish_status(0, wait=False))
+        await asyncio.sleep(0)
+        assert not following.done()
+    finally:
+        release.set()
+        await item._drain_publication()
+    await following
+    await item._drain_publication()
+    await item._display_publisher.drain()
+    assert item.owner.store.publish.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_default_keeps_balances_off_control_and_schedules_daily_worker(monkeypatch):
+    from hummingbot.model import reporting_outbox
+
+    item = host(monkeypatch)
+    assert item.reporting_mode == 'outbox'
+    item.owner.store.publish.return_value = True
+    item.owner.store.publish_display.return_value = True
+    item.snapshot.return_value = dict(balances={'BTC': '1'}, running=True, phase='running')
+    drain = MagicMock(return_value=dict(failed=0, oldest=0, pending=0, delivered=0))
+    monkeypatch.setattr(reporting_outbox, 'drain', drain)
+    await item.publish_status(0)
+    await item._display_publisher.drain()
+    await item._outbox_task
+    assert 'balances' not in item.owner.store.publish.call_args.kwargs['status']
+    assert item.owner.store.publish_display.call_args.args[0]['display']['balances'] == {'BTC': '1'}
+    drain.assert_called_once_with(item.owner.store)
 
 
 @pytest.mark.asyncio

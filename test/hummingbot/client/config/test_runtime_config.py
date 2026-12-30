@@ -187,9 +187,11 @@ def test_database_pool_size_follows_dotenv_process_precedence(tmp_path):
         assert RuntimeSettings.from_environment({**os.environ, 'DATABASE_URL': 'postgresql://host/db'}).database_pool_size == 7
 
 
-def test_reporting_modes_are_explicit_and_validate_before_startup():
+def test_reporting_defaults_to_outbox_and_validates_explicit_overrides():
     env = {'DATABASE_URL': 'postgresql://host/db'}
-    assert RuntimeSettings.from_environment(env).reporting_mode == 'legacy'
+    settings = RuntimeSettings.from_environment(env)
+    assert settings.reporting_mode == 'outbox'
+    assert RuntimeSettings(database_url=settings.database_url).reporting_mode == 'outbox'
     for mode in ('legacy', 'shadow', 'display', 'split', 'outbox', 'drain'):
         assert RuntimeSettings.from_environment(dict(env, MM_REPORTING_MODE=mode)).reporting_mode == mode
     with pytest.raises(RuntimeConfigurationError, match='MM_REPORTING_MODE'):

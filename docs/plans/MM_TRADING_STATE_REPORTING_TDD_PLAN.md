@@ -1,6 +1,6 @@
 # Trading state, Dashboard snapshots and transactional outbox — implementation plan and checklist
 
-2026-12-30 · Verified locally and on Demo in legacy mode · Baseline `dev` at `d93071bde` · Managed PostgreSQL on Cloud Run
+2026-12-30 · Local verification and Demo outbox rollout · Baseline `dev` at `d93071bde` · Managed PostgreSQL on Cloud Run
 
 **Goal.** Keep the order path responsive when Dashboard publication or
 historical reporting falls behind. Reduce work on the trading loop and
@@ -22,14 +22,16 @@ operator-visible performance have separate gates in Phase 5.
 
 | Mode set through `MM_REPORTING_MODE` | Authority row | Optional projection | Daily balances |
 | --- | --- | --- | --- |
-| `legacy` (default) | Current writer and heartbeat | Current checkpoint | Direct |
+| `legacy` | Current writer and heartbeat | Current checkpoint | Direct |
 | `shadow` | Legacy remains visible | Candidate writes to independent display row | Direct |
 | `display` | Control and heartbeat | Fenced display row | Direct |
 | `split` | Lifecycle, control, guards, baseline | Display row and observer pulse | Direct |
-| `outbox` | Same as split | Same as split | Transactional sample and bounded worker |
+| `outbox` (default) | Same as split | Same as split | Transactional sample and bounded worker |
 | `drain` | Legacy writer and heartbeat | Legacy checkpoint | Direct plus draining prior accepted samples |
 
-Migration 033 is additive. Upgrade every reader before enabling split modes.
+An explicit service setting overrides the default. For a staged upgrade, pin
+`legacy` until migration 033 and compatible readers are in place. The managed
+writer validates the required tables before taking ownership.
 The candidate row binds a private checkpoint and public display in the
 same atomic replacement. Its owner generation and sequence are the
 checkpoint identity. The legacy token remains separate. A public read
@@ -251,15 +253,19 @@ late fills, database outage, SIGKILL, cold Recovery and owner replacement.
 
 ### Deployment gates
 
-The approved deployment keeps the current Cloud Run settings. The
-subsequent mode changes need a separate rollout decision. Never infer
-split-mode performance from a legacy window.
+The initial deployment kept the original settings. The operator then
+selected `outbox` directly for Demo. This verifies the selected mode and
+leaves the intermediate rollout comparisons open. Live was unchanged.
 
 - [x] Verify the deployed revision, traffic, startup and logs with unchanged
   Demo settings. [Commit `394c3fed8` passed CI](https://github.com/lifenetwork-ai/hummingbot/actions/runs/52715057355).
   Demo revision `00633-bb6` served all traffic. See the
   [30-minute observation](../../reports/performance/mm-trading-state-reporting.md#demo-verification-in-legacy-mode)
   for startup, readiness and remaining warnings.
+- [x] Confirm `MM_REPORTING_MODE=outbox` on Demo revision `00634-mlw`,
+  100% traffic, ready probes, quoting and fresh daily balance updates.
+  See the [outbox observation](../../reports/performance/mm-trading-state-reporting.md#demo-verification-in-outbox-mode)
+  for remaining warnings and the partial submission timing capture.
 - [ ] Release in order through additive schema, compatible readers, shadow
   comparison, split display, split heartbeat and one reporting consumer
   at a time. Use isolated shadow rows and compare by source identity.

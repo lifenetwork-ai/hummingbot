@@ -16,6 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from hummingbot.client.config.defaults import DEFAULT_ENV_CONFIG  # noqa: E402
+
 BASE_SCENARIOS = (
     "schema", "managed-environment", "spot", "v2-spot", "v2-perpetual", "life-mm", "initial-position-restart",
     "until-stopped", "shutdown-proof", "startup-latency", "funding", "availability", "quote-guards", "drawdown",
@@ -266,6 +268,29 @@ class Harness:
 
     def state(self):
         return json.loads(self.sql("SELECT row_to_json(b) FROM public.bot_state b"))
+
+    def observed_state(self):
+        """Read projected fields and control in one statement, using the runtime fences."""
+        mode = self.env.get('MM_REPORTING_MODE', DEFAULT_ENV_CONFIG['MM_REPORTING_MODE'])
+        if mode.strip().lower() not in ('display', 'split', 'outbox'):
+            return self.state()
+
+        from datetime import datetime
+
+        from hummingbot.model.observed_state import project, read_extras
+
+        # Fixture seeding and control CAS checks still compare the raw authority row.
+        row = json.loads(self.sql(f"""
+            SELECT row_to_json(observed) FROM (
+                SELECT b.*, extract(epoch FROM clock_timestamp()) AS database_now
+                       {read_extras(public=True)}
+                FROM public.bot_state b
+            ) AS observed
+        """))
+        if row.get('pulse_at'):
+            row['pulse_at'] = datetime.fromisoformat(row['pulse_at'])
+        project(row)
+        return row
 
     def ledger(self):
         status, body = http(self.exchange_port, "/ledger")
@@ -1525,7 +1550,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         started = json.loads(docker("inspect", first).stdout)[0]["State"]["StartedAt"]
 
         def waiting(reason):
-            state = self.state()["status"]
+            state = self.observed_state()["status"]
             return state["phase"] == "waiting_for_mm_readiness" and any(
                 (row.get("reason") or "").split(":", 1)[0] == reason for row in state.get("mm_markets", []))
 
@@ -1882,7 +1907,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         receipt = self.mm_command(port, "start", market_mode="both", selection="fixed", profile_id="sideways", duration_seconds=600)
 
         def states():
-            return {row["market"]: row.get("spread_policy") or {} for row in self.state()["status"].get("mm_markets", [])}
+            return {row["market"]: row.get("spread_policy") or {} for row in self.observed_state()["status"].get("mm_markets", [])}
 
         def live():
             return [row for row in self.ledger()["orders"] if row["state"] in ("live", "partially_filled")]
@@ -1947,7 +1972,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
 
         def states():
             return {row['market']: (row.get('spread_policy') or {}).get('defense') or {}
-                    for row in self.state()['status'].get('mm_markets', [])}
+                    for row in self.observed_state()['status'].get('mm_markets', [])}
 
         def live():
             return [row for row in self.ledger()['orders'] if row['state'] in ('live', 'partially_filled')]
@@ -1996,7 +2021,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         self.control(candle_stale=True)
         accepted = len(self.ledger()['accepted'])
         poll(lambda: len(states()) == 2 and all((row.get('spread_policy') or {}).get('raw_natr') is None
-                                                for row in self.state()['status'].get('mm_markets', [])),
+                                                for row in self.observed_state()['status'].get('mm_markets', [])),
              description='paused candle outage becomes explicit')
         assert http(port, '/live')[0] == 200 and not live()
         assert paused_session['step_expires_at'] is not None
@@ -2011,7 +2036,7 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
         bot, port = self.start('volatility-defense-restart', auto_migrate=False)
 
         def restored_pause():
-            row = self.state()
+            row = self.observed_state()
             status = row['status'] or {}
             if (status.get('identity') or {}).get('revision') != 'volatility-defense-restart':
                 return False
@@ -2161,12 +2186,21 @@ print(json.dumps({'select_one_p95_ms':sorted(samples)[23]}))
                              ("daily_error", "daily_snapshot_unavailable"),
                              ("claim_error", "reconciliation_unavailable")):
             inject(**{flag: True})
+            if flag == "daily_error":
+                poll(lambda: docker("exec", first, "test", "-f", "/tmp/availability-faults.daily-triggered",
+                                    check=False).returncode == 0, description="daily capture fault triggered")
             poll(lambda: incident(reason), description=reason)
             assert http(port, "/live")[0] == 200
             assert self.state()["status"]["running"]
             assert not self.state()["recovery_state"].get("halt")
+            if flag == "daily_error":
+                before = self.sql("SELECT clock_timestamp()")
             inject()
             poll(lambda: not incident(reason), description=reason + " recovery")
+            if flag == "daily_error":
+                poll(lambda: self.sql(f"SELECT EXISTS (SELECT FROM daily_balance_snapshots "
+                                      f"WHERE updated_at > TIMESTAMPTZ '{before}')") == "t",
+                     description="daily balance sample committed after capture recovery")
         self.control(stale_pairs=["BTC-USDT"], rest_stale_instruments=["BTC-USDT"])
         poll(lambda: self.state()["status"]["phase"] == "waiting_for_mm_readiness",
              timeout=25, description="stale basket suspends quoting without process exit")

@@ -109,6 +109,7 @@ class BotStateStore:
         self.checkpoint_schema_pending = checkpoint_schema_pending
         self._published_checkpoint = None
         self.publication_fence = Lock()
+        # Standalone writers have no display or outbox worker. ServiceHost sets the owner mode at bootstrap.
         self.reporting_mode = 'legacy'
         self._split_reader = False
 
