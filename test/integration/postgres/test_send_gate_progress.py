@@ -2103,3 +2103,67 @@ def test_dispute_during_authority_read_must_release_writer_before_marker(native,
     native.loop.run_until_complete(exercise())
     assert markers == [False] and len(reads) == 2
     native.transport.call.assert_awaited_once()
+
+
+@pytest.mark.parametrize('change', ['heartbeat', 'stop', 'session', 'owner', 'reservation', 'mutation', 'display'])
+def test_split_publication_preserves_shared_marker_proof_only_for_heartbeat(native, monkeypatch, change):
+    """Insert a real commit between a peer's shared read and marker, without a timing race."""
+    owner = native.owner
+    store = owner.store
+    store.reporting_mode = 'split'
+    session = native.session.model_dump(mode='json', exclude={'catalogue'})
+    options = dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation, version=owner.version,
+                   save_balances=False, revision='test')
+    status = dict(phase='running', running=True, mm_session=session)
+    assert store.publish(**options, status=dict(status))
+    read = owner._read_send_authority
+    passes = []
+
+    async def intervene(*args, **kwargs):
+        row = await read(*args, **kwargs)
+        passes.append(row['control_version'])
+        if len(passes) == 1:
+            with native.engine.connect() as db:
+                row['shared_owner_xmin'] = db.scalar(text('SELECT xmin::text FROM bot_state'))
+            if change == 'heartbeat':
+                assert store.publish(**options, status=dict(status))
+            elif change == 'stop':
+                store.control(expected_version=owner.version, desired_state='stopped')
+            elif change == 'display':
+                assert store.publish_display(dict(owner_uuid=owner.owner_uuid, owner_generation=owner.generation,
+                                                  version=owner.version, session=session, revision='test', sequence=1,
+                                                  lifecycle=dict(running=True, phase='running'),
+                                                  captured_at=time.time() - .05, display={'mm_markets': []}))
+            elif change == 'reservation':
+                from hummingbot.core.spot_outflow import Reservation
+
+                # A restored peer hold consumes the entire previously visible capacity.
+                ledger = owner.spot_outflow.projection
+                ledger.reservations['peer'] = Reservation(Decimal('100'), Decimal('10'), Decimal(0))
+                assert not ledger.within_limit()
+            elif change == 'mutation':
+                with native.engine.begin() as db:
+                    db.execute(text("UPDATE bot_state SET recovery_state = recovery_state || "
+                                    """'{"pending_mutations":[{"id":"blocked"}]}'::jsonb"""))
+            elif change == 'session':
+                with native.engine.begin() as db:
+                    db.execute(text("UPDATE bot_state SET mm_session=jsonb_set(mm_session,'{generation}','999')"))
+            else:
+                with native.engine.begin() as db:
+                    db.execute(text('UPDATE bot_state SET owner_generation=owner_generation+1'))
+        return row
+
+    monkeypatch.setattr(owner, '_read_send_authority', intervene)
+
+    async def submit():
+        with session_order_scope(native.session.id, native.session.generation):
+            await native.market._create_order(TradeType.BUY, 'report-race', 'LIFE-USDT', Decimal('1'),
+                                              OrderType.LIMIT_MAKER, Decimal('10'))
+
+    try:
+        native.loop.run_until_complete(asyncio.wait_for(submit(), 5))
+    except (OwnershipLost, SubmissionBlocked):
+        assert change not in ('heartbeat', 'display')
+    assert native.transport.call.await_count == int(change in ('heartbeat', 'display'))
+    if change in ('heartbeat', 'display'):
+        assert len(passes) == 1

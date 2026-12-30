@@ -29,7 +29,7 @@ from hummingbot.cli.service_availability import ENGINE_HEALTH_REASONS
 from hummingbot.core.admission_snapshot import admission_observations, admission_snapshot
 from hummingbot.core.engine_diagnostics import EngineDiagnostics, trace_runtime
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
-from hummingbot.core.reporting import current_accounts, verified_account_identity
+from hummingbot.core.reporting import current_accounts, opening_cash_identity
 
 # Leave time to drain already-dispatched I/O before declaring the observer stalled.
 STOP_OBSERVER_WAIT_SECONDS = 20
@@ -156,6 +156,13 @@ class ServiceHost:
         self._daily_signature = None
         self._daily_next_write_at = 0
         self._daily_retry_at = 0
+        self.reporting_mode = getattr(settings, 'reporting_mode', 'legacy')
+        self._publication_log_at = 0.
+        self._outbox_task = None
+        self._next_outbox = 0.
+        self._display_publisher = None
+        self._last_display = None
+        self._last_report_unavailable = False
         self._publication_task = None
         self.runtime_diagnostics = None
         self._publication_context = None
@@ -805,6 +812,7 @@ class ServiceHost:
                                   spot_buy_pacing_slices=self.settings.spot_buy_pacing_slices,
                                   on_outflow_terminal_pending=self.poll_outflow,
                                   on_halt_pending=partial(asyncio.get_running_loop().call_soon_threadsafe, self._wake_for_halt))
+        self.owner.store.reporting_mode = self.reporting_mode
         self.catalogue = {kind: list_configs(kind) for kind in STRATEGY_TYPES}
         self.config_hashes = {kind: {name: hashlib.sha256(config_path(kind, name).read_bytes()).hexdigest()
                                      for name in files} for kind, files in self.catalogue.items()}
@@ -1266,9 +1274,10 @@ class ServiceHost:
                 *prepared[:3], 'preparing'):
             session.profile_id = prepared[3]
 
-    def snapshot(self):
+    def snapshot(self, *, include_reporting=True):
         from hummingbot.cli.admin_operations import process_identity
-        observations = self.observations.capture(self.hb.trading_core, self.owner, self.availability)
+        observations = self.observations.capture(self.hb.trading_core, self.owner, self.availability,
+                                                 include_reporting=include_reporting)
         return {"name": self.settings.bot_id, "running": self.running, "phase": self.phase,
                 "identity": process_identity(self),
                 "error": self.error, "available_configs": self.catalogue,
@@ -1855,14 +1864,34 @@ class ServiceHost:
         # Connector/strategy state is loop-owned. Only the detached snapshot
         # and immutable ownership identity may cross to the database worker.
         from hummingbot.core.mm_liquidity import copy_liquidity_checkpoint
-        snapshot = self.snapshot()
+        from hummingbot.model.observed_state import DISPLAY_KEYS
+
+        started = time.monotonic()
+        observed_at = time.time()
+        sampled = self.reporting_mode in ('display', 'split', 'outbox')
+        identity = (self._publication_lifecycle(version), getattr(self.mm_session, 'id', None),
+                    getattr(self.mm_session, 'generation', None))
+        display_due = (self.reporting_mode not in ('legacy', 'drain') and
+                       (self._last_display is None or self._last_display[0] != identity
+                        or started - self._last_display[1] >= 1))
+        # Capture the opening sample until we have a verified account binding.
+        # Risk, guard and control observations always run at the original cadence.
+        skip_report = (sampled and not display_due and self._daily_signature is not None
+                       and self._daily_signature[-1] is not None and started < self._daily_next_write_at
+                       and not self._last_report_unavailable and not recovery_row)
+        snapshot = self.snapshot(include_reporting=False) if skip_report else self.snapshot()
+        if not skip_report:
+            self._last_report_unavailable = bool(snapshot.get('reporting_unavailable'))
         if recovery_row is not None:
             # Recovery can run before this process has loaded the stopped MM session.
             session = recovery_row.get('mm_session')
             observed = {key: value for key, value in session.items() if key != 'catalogue'} if session is not None else None
             snapshot = {**snapshot, 'mm_session': observed}
-        status = deepcopy({key: value for key, value in snapshot.items() if key != 'mm_liquidity'})
-        if 'mm_liquidity' in snapshot:
+        # Keep only inputs used by record_guards and the cash baseline in
+        # the control writer. Do not traverse the private history on skipped turns.
+        status = deepcopy({key: value for key, value in snapshot.items() if key != 'mm_liquidity'
+                           and (not sampled or key not in DISPLAY_KEYS or key in ('mm_markets', 'reporting'))})
+        if not sampled and 'mm_liquidity' in snapshot:
             status['mm_liquidity'] = copy_liquidity_checkpoint(snapshot['mm_liquidity'])
         now = time.monotonic()
         try:
@@ -1878,19 +1907,44 @@ class ServiceHost:
             # The other connector can verify the same account after the last
             # daily write without adding a currency. Retry opening cash on
             # that transition as well as on the first running publication.
-            opening_account = (verified_account_identity(reporting) if status.get("running")
+            opening_account = (opening_cash_identity(reporting) if status.get("running")
                                and session.get("status") == "running" else None)
             signature = (session.get("id"), session.get("started_at"), balance_days, opening_account)
         except (ValueError, TypeError, KeyError, OverflowError, OSError):
             # Leave malformed samples to the isolated writer; do not bypass its
             # retry deadline or turn optional projection into an owner failure.
             signature = None
-        due = (not status.get("reporting_unavailable") and now >= self._daily_retry_at
+        if skip_report:
+            signature = self._daily_signature
+        due = (not skip_report and not status.get("reporting_unavailable") and now >= self._daily_retry_at
                and (now >= self._daily_next_write_at or signature != self._daily_signature))
         fields = dict(owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
                       version=version, status=status, revision=self.revision, save_balances=due)
+        if sampled:
+            fields['observed_at'] = observed_at
+        if display_due and not (self._liquidity_restore_task is not None and snapshot.get('mm_liquidity') is None):
+            display = {key: status[key] if key in status else deepcopy(snapshot[key])
+                       for key in DISPLAY_KEYS - {'mm_liquidity'} if key in snapshot}
+            if 'mm_liquidity' in snapshot:
+                source = snapshot['mm_liquidity']
+                if not sampled:
+                    display['mm_liquidity'] = status['mm_liquidity']
+                elif source is self.mm_liquidity_state and isinstance(source, dict):
+                    # LiquidityObserver.observe already detached every nested
+                    # map. Overview only replaces a top-level checkpoint.
+                    display['mm_liquidity'] = source.copy()
+                else:
+                    display['mm_liquidity'] = copy_liquidity_checkpoint(source)
+            fields['_display'] = dict(owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
+                                      revision=self.revision, version=version, session=status.get('mm_session'),
+                                      sequence=time.monotonic_ns(), captured_at=observed_at, display=display,
+                                      lifecycle={k: status.get(k) for k in ('running', 'phase')}, identity=identity)
+        if sampled and not due:
+            status.pop('reporting', None)
         if status.get('mm_liquidity') is None:
             fields['preserve_liquidity'] = True
+        if self.reporting_mode != 'legacy':
+            fields['_capture_ms'] = 1000 * (time.monotonic() - started)
         return fields, now, signature, due
 
     def _write_status_publication(self, fields):
@@ -1900,7 +1954,21 @@ class ServiceHost:
         from hummingbot.model.bot_state_store import normalize_publication_status
 
         fields['status'] = normalize_publication_status(fields['status'])
-        return self.owner.store.publish(**fields)
+        return self.owner.store.publish(**{k: v for k, v in fields.items() if k not in ('_display', '_capture_ms')})
+
+    def _offer_display(self, fields, now):
+        frame = fields.get('_display')
+        if frame is not None:
+            from hummingbot.cli.display_publication import DisplayPublisher
+            if self._display_publisher is None:
+                self._display_publisher = DisplayPublisher(self.owner.store.publish_display)
+            self._last_display = (frame['identity'], now)
+            self._display_publisher.offer(frame)
+            if now >= self._publication_log_at:
+                self._publication_log_at = now + 60
+                worker = self._display_publisher
+                self.log.info("Reporting mode=%s capture_ms=%.2f published=%d skipped=%d deferred=%d",
+                              self.reporting_mode, fields['_capture_ms'], worker.published, worker.replaced, worker.failed)
 
     def _complete_status_publication(self, published, context):
         fields, now, signature, due, lifecycle = context
@@ -1956,7 +2024,8 @@ class ServiceHost:
         # Reuse the existing thread executor, with one physical publication at a
         # time. Cancellation does not release its slot or the process's owner.
         task = self._publication_task
-        if not wait and (self._publication_lock.locked() or (task is not None and not task.done())):
+        if not wait and self.reporting_mode in ('legacy', 'shadow', 'drain') and (
+                self._publication_lock.locked() or (task is not None and not task.done())):
             return  # The next observer tick can capture a fresher snapshot.
         async with self._publication_lock:
             if self._publication_closing:
@@ -1968,10 +2037,47 @@ class ServiceHost:
             if not wait:
                 context[0]['require_snapshot_session'] = True
             self._publication_context = context
-            self._publication_task = asyncio.create_task(asyncio.to_thread(self._write_status_publication, context[0]))
+
+            async def write():
+                published = await asyncio.to_thread(self._write_status_publication, context[0])
+                # Use the gap after releasing control's checkout. Waiting for
+                # the next tick would race the next control read for capacity.
+                if published:
+                    self._offer_display(context[0], context[1])
+                self.poll_reporting_outbox()
+                return published
+
+            self._publication_task = asyncio.create_task(write())
             self._publication_task.add_done_callback(self._publication_finished)
             if wait:
                 await self._drain_publication()
+
+    def poll_reporting_outbox(self):
+        if self.reporting_mode not in ('outbox', 'drain') or self._publication_closing:
+            return
+        if self._outbox_task is not None and not self._outbox_task.done():
+            return
+        now = time.monotonic()
+        if now < self._next_outbox:
+            return
+        self._next_outbox = now + 5.
+
+        async def work():
+            from hummingbot.cli.display_publication import optional_write
+            from hummingbot.model.reporting_outbox import drain
+            try:
+                stats = await optional_write(drain, self.owner.store)
+                if stats['failed'] or stats['oldest'] > 60:
+                    self.availability.fail('daily_projection', 'daily_snapshot_unavailable',
+                                           operator=bool(stats['failed']))
+                else:
+                    self.availability.clear('daily_projection')
+                if stats['pending'] or stats['delivered']:
+                    self.log.info('Daily projection delivered=%d pending=%d retrying=%d failed=%d oldest_s=%.3f',
+                                  stats['delivered'], stats['pending'], stats['retrying'], stats['failed'], stats['oldest'])
+            except Exception as error:
+                self.availability.fail('daily_projection', 'daily_snapshot_unavailable', error)
+        self._outbox_task = asyncio.create_task(work())
 
     def poll_funding(self):
         self.funding.poll(self.engine, self.owner, self.hb.trading_core)
@@ -2253,12 +2359,40 @@ class ServiceHost:
                 if not await self.stop_core(deadline=deadline):
                     return False
                 row = self.owner.check_owner()
-                self._write_status_publication(dict(owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
-                                                    version=row["control_version"], status=self.snapshot(),
-                                                    revision=self.revision, preserve_liquidity=True))
+                version = row["control_version"]
+                if self.reporting_mode in ('legacy', 'drain'):
+                    fields = dict(owner_uuid=self.owner.owner_uuid, owner_generation=self.owner.generation,
+                                  version=version, status=self.snapshot(), revision=self.revision, preserve_liquidity=True)
+                    await asyncio.to_thread(self._write_status_publication, fields)
+                else:
+                    # No new sends remain. Give the final detached sample a
+                    # chance to commit while this process still owns its fence.
+                    self._last_display = None
+                    context = (*self._prepare_status_publication(version), self._publication_lifecycle(version))
+                    context[0]['require_snapshot_session'] = True
+                    published = await asyncio.to_thread(self._write_status_publication, context[0])
+                    self._complete_status_publication(published, context)
+                    if published:
+                        self._offer_display(context[0], context[1])
+                    if self._display_publisher is not None:
+                        async with asyncio.timeout_at(deadline):
+                            await self._display_publisher.drain()
                 self.owner.release()
             except Exception:
                 self.log.error("Service cleanup incomplete; ownership retained until process exit.")
+                return False
+        if self._outbox_task is not None:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await asyncio.shield(self._outbox_task)
+            except TimeoutError:
+                return False
+        if self._display_publisher is not None:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self._display_publisher.drain()
+            except TimeoutError:
+                self.log.error("Service cleanup incomplete while draining display publication.")
                 return False
         # Ownership loss skips stop_core. Drain its remaining I/O before disposing the pool.
         outflow_task = self._cancel_outflow()

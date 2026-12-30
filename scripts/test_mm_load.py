@@ -20,7 +20,7 @@ from test.e2e.offline.load_incidents import capture_limit  # noqa: E402
 from scripts.mm_load_budgets import memory_retention, soak_violations, violations  # noqa: E402
 from scripts.mm_load_faults import fault_windows  # noqa: E402
 from scripts.mm_load_ledger import funding_ledger_violations, ledger_violations, venue_position_exposure  # noqa: E402
-from scripts.mm_load_preparation import prepare_history  # noqa: E402
+from scripts.mm_load_preparation import observed_row, prepare_history  # noqa: E402
 from scripts.mm_load_processes import merge_metrics  # noqa: E402
 from scripts.test_e2e_offline import Harness, docker, pin_manifest, poll  # noqa: E402
 
@@ -212,6 +212,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="hummingbot-cloudrun:local")
     parser.add_argument("--profile", choices=("probe", "sequence", "mixed", "bursts", "soak", "faults", "all"), default="probe")
+    parser.add_argument('--reporting-mode', choices=('legacy', 'shadow', 'display', 'split', 'outbox', 'drain'), default='legacy',
+                        help='Publication mode on the isolated service, recorded with the run')
     parser.add_argument("--probe-seconds", type=int, default=60)
     parser.add_argument("--balance-changes-probe", action="store_true",
                         help="Compare two probe windows before and during additional balance comparison reads")
@@ -269,7 +271,7 @@ def main():
              next(iter(metadata["RepoDigests"]), None) or pin_manifest(args.image))
     report = ROOT / "build/mm-load" / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6])
     report.mkdir(parents=True)
-    evidence = dict(profile=args.profile, diagnostic=diagnostic, image_id=metadata["Id"], manifest=image.split("@", 1)[1] if "@" in image else None,
+    evidence = dict(profile=args.profile, reporting_mode=args.reporting_mode, diagnostic=diagnostic, image_id=metadata["Id"], manifest=image.split("@", 1)[1] if "@" in image else None,
                     host_architecture=platform.machine(), image_architecture="amd64", emulation=platform.machine() != "x86_64",
                     bot_limits=dict(cpus=args.cpus, memory_bytes=args.memory_mib * 1024**2), postgres_limits=dict(cpus=2, memory_bytes=512 * 1024**2),
                     simulator_limits=dict(cpus=1, memory_bytes=512 * 1024**2), client_limits=dict(cpus=1, memory_bytes=512 * 1024**2),
@@ -387,6 +389,7 @@ def main():
             evidence["fixture_sha256"] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in assets.iterdir()}
             harness = Harness(image, assets, report, "demo")
             harness.require_reduction = args.perpetual_reduction
+            harness.env["MM_REPORTING_MODE"] = args.reporting_mode
             harness.env.update(ADMIN_API_ENABLED="true", ADMIN_BASIC_AUTH_ENABLED="true", ADMIN_API_USERNAME="operator", ADMIN_API_PASSWORD="offline-admin",
                                ADMIN_STATISTICS_CACHE_TTL_SECONDS=str(args.daily_cache_ttl_seconds))
             if args.security:
@@ -501,7 +504,7 @@ def main():
                 from scripts.mm_load_preparation import _no_unexpected_restart
                 _no_unexpected_restart(bot)
                 if args.enhancements:
-                    evidence["active_outflow_initial"] = (harness.state()["status"].get("spot_outflow") or {})
+                    evidence["active_outflow_initial"] = (observed_row(harness)["status"].get("spot_outflow") or {})
                     assert evidence["active_outflow_initial"].get("fill_count", 0) >= args.history_rows // 2
                 client = harness.prefix + "-load-client"
                 client_mounts = ["--mount", f"type=bind,source={trace_directory},target=/trace-output"] if args.trace else []
@@ -556,7 +559,8 @@ def main():
                                if "/orders?" in path or "/fills?" in path or path.endswith("/performance")), "History/performance query count grew with page size"
                     assert data["exchange_account_reads"] <= 2 * duration / 5 + 10, "FE polls multiplied exchange account calls"
                     if args.enhancements:
-                        data["enhancement_state"] = {key: harness.state()["status"].get(key) for key in ("spot_outflow", "mm_markets")}
+                        status = observed_row(harness)["status"]
+                        data["enhancement_state"] = {key: status.get(key) for key in ("spot_outflow", "mm_markets")}
                         routes = data["runtime"]["route_queries"]
                         assert routes["/api/v1/admin/sessions/{id}/events"]["max"] == 2
                         assert routes["/api/v1/admin/statistics/liquidity"]["max"] == 1

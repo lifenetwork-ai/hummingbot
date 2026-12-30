@@ -1,6 +1,7 @@
 """Small operational-state adapter for the existing bot_state table."""
 import base64
 import json
+import time
 import zlib
 from contextlib import ExitStack, nullcontext
 from functools import partial
@@ -16,6 +17,7 @@ from sqlalchemy.exc import OperationalError
 from hummingbot.core.control_errors import ControlConflict
 from hummingbot.core.engine_diagnostics import trace_runtime
 from hummingbot.core.spot_outflow import checkpoint_buy_limit_enabled
+from hummingbot.model import observed_state
 from hummingbot.model.bot_state import BOT_STATE_OBSERVATION_COLUMNS, BotLiquidityCheckpoint, BotState
 
 _COVERAGE_BUCKETS = '_coverage_buckets'
@@ -107,6 +109,16 @@ class BotStateStore:
         self.checkpoint_schema_pending = checkpoint_schema_pending
         self._published_checkpoint = None
         self.publication_fence = Lock()
+        self.reporting_mode = 'legacy'
+        self._split_reader = False
+
+    def publish_display(self, frame):
+        try:
+            return observed_state.publish_display(self, frame)
+        except OperationalError as error:
+            if _optional_statement_timeout(error):
+                return False
+            raise
 
     def read(self, *, publication: bool = False) -> Optional[dict]:
         # Public reads can skip the checkpoint table. Strip inlined histories
@@ -135,12 +147,23 @@ class BotStateStore:
         checkpoint_join = (" LEFT JOIN public.bot_liquidity_checkpoints p ON p.bot_id=b.bot_id "
                            f"AND p.token=b.status->>'{_CHECKPOINT_REF}'")
         with self.engine.connect() as connection:
-            def read_row(projection, tables):
-                return connection.execute(text(f"""
-                    SELECT {projection}, EXTRACT(EPOCH FROM (clock_timestamp() - b.heartbeat)) AS heartbeat_age_s,
+            def read_row(projection, tables, *, split=None):
+                if split is None:
+                    split = self._split_reader
+                extra = observed_state.read_extras(publication) if split else ''
+                record = connection.execute(text(f"""
+                    SELECT {projection}{extra}, EXTRACT(EPOCH FROM (clock_timestamp() - b.heartbeat)) AS heartbeat_age_s,
                         EXTRACT(EPOCH FROM clock_timestamp()) AS database_now
                     FROM {tables} WHERE b.bot_id=:bot_id
                 """), {"bot_id": self.bot_id}).mappings().first()
+
+                # The migration standby and legacy schemas need no access to
+                # candidate tables. On a split owner repeat the complete SELECT
+                # so authority, reporting and heartbeat share a single snapshot.
+                if not split and record and isinstance(record["status"], dict) and record["status"].get(observed_state.MODE_KEY):
+                    self._split_reader = True
+                    return read_row(projection, tables, split=True)
+                return record
 
             if publication:
                 row = read_row(columns, source)
@@ -156,6 +179,9 @@ class BotStateStore:
             return None
         result = dict(row)
         checkpoint = result.pop('checkpoint_payload', None)
+        if 'pulse_at' in result:
+            observed_state.project(result)
+            checkpoint = result.pop('display_checkpoint', None) or checkpoint
         if not publication and isinstance(result['status'], dict):
             status = result['status']
             status.pop(_CHECKPOINT_REF, None)
@@ -168,13 +194,27 @@ class BotStateStore:
         """Restore the published liquidity frame without decoding unrelated status or session data."""
         from hummingbot.model.db_migration.postgres.connection import connect_for_optional_observation
 
-        statement = select(BotState.status['mm_liquidity'], BotLiquidityCheckpoint.payload).outerjoin(
+        statement = select(BotState.status['mm_liquidity'], BotLiquidityCheckpoint.payload,
+                           BotState.status[observed_state.MODE_KEY].astext).outerjoin(
             BotLiquidityCheckpoint, (BotLiquidityCheckpoint.bot_id == BotState.bot_id)
             & (BotLiquidityCheckpoint.token == BotState.status[_CHECKPOINT_REF].astext),
         ).where(BotState.bot_id == self.bot_id)
         with connect_for_optional_observation(self.engine) as connection:
             row = connection.execute(statement).first()
-        return _restore_liquidity_checkpoint(*row) if row is not None else None
+            if row is None:
+                return None
+            if row[2] in (*observed_state.SPLIT_MODES, 'display'):
+                # Only the private observer can import an older owner's
+                # checkpoint. Public reads require the exact current owner.
+                row = connection.execute(text("""
+                    SELECT p.display->'mm_liquidity', p.checkpoint FROM public.bot_display_snapshots p
+                    JOIN public.bot_state b ON b.bot_id=p.bot_id WHERE p.bot_id=:bot AND p.payload_version=1
+                      AND p.session_id IS NOT DISTINCT FROM b.mm_session->>'id'
+                      AND p.session_generation::text IS NOT DISTINCT FROM b.mm_session->>'generation'
+                """), {'bot': self.bot_id}).first()
+                if not row or not row[0]:
+                    return None
+        return _restore_liquidity_checkpoint(row[0], row[1])
 
     def ensure(self) -> None:
         with self.engine.begin() as connection:
@@ -296,7 +336,7 @@ class BotStateStore:
     @trace_runtime('service.publication')
     def publish(self, *, owner_uuid: str, owner_generation: int, version: int, status: dict,
                 revision: Optional[str] = None, save_balances: bool = True, require_snapshot_session: bool = False,
-                preserve_liquidity: bool = False) -> bool:
+                preserve_liquidity: bool = False, observed_at=None) -> bool:
         """Atomically publish only fresh authority; yield to financial writers.
 
         Optional projections run before the authority row is locked. Their
@@ -312,6 +352,10 @@ class BotStateStore:
         from hummingbot.model.admin_store import AdminStore
         from hummingbot.model.mm_event import record_guards
 
+        split = self.reporting_mode in observed_state.SPLIT_MODES
+        sampled = split or self.reporting_mode == 'display'
+        if observed_at is None:
+            observed_at = time.time()
         status.pop("daily_snapshot_error", None)
         status.pop("mm_history_error", None)
         # JSON adaptation may be expensive for a complete restart checkpoint.
@@ -320,7 +364,7 @@ class BotStateStore:
         custom_serializer = self.engine.dialect._json_serializer
         serialize = custom_serializer or partial(json.dumps, separators=(',', ':'), allow_nan=False)
         cached = self._published_checkpoint
-        frame = status.get('mm_liquidity')
+        frame = None if sampled else status.get('mm_liquidity')
         checkpoint = ({key: value for key, value in frame.items() if key in _CHECKPOINT_FIELDS}
                       if isinstance(frame, dict) else {})
         payload = _serialize_checkpoint(checkpoint, serialize, pack=custom_serializer is None) if checkpoint else None
@@ -329,6 +373,12 @@ class BotStateStore:
         base_status = {key: value for key, value in status.items() if key != _CHECKPOINT_REF}
         if checkpoint:
             base_status['mm_liquidity'] = {key: value for key, value in frame.items() if key not in _CHECKPOINT_FIELDS}
+        if sampled:
+            base_status = {key: value for key, value in base_status.items() if key not in observed_state.DISPLAY_KEYS}
+            base_status[observed_state.MODE_KEY] = self.reporting_mode
+            preserve_liquidity = False
+        if split:
+            details = observed_state.compact(base_status)
         prepared_status = serialize(base_status)
         with ExitStack() as fence_scope, self.engine.connect() as connection, connection.begin() as transaction:
             # Guard history needs its previous observation and session metadata.
@@ -413,8 +463,9 @@ class BotStateStore:
             try:
                 if save_balances and not status.get("reporting_unavailable"):
                     with connection.begin_nested():
-                        save_daily_balances(connection, current_accounts(status.get("reporting") or {}),
-                                            status.get("reporting_timezone", "Asia/Ho_Chi_Minh"))
+                        if self.reporting_mode != 'outbox':
+                            save_daily_balances(connection, current_accounts(status.get("reporting") or {}),
+                                                status.get("reporting_timezone", "Asia/Ho_Chi_Minh"))
                         save_session_cash_baseline(connection, self.bot_id, previous["mm_session"], status)
             except (ValueError, TypeError, KeyError, OverflowError, DataError, IntegrityError, OperationalError) as error:
                 if isinstance(error, OperationalError) and not _optional_statement_timeout(error):
@@ -468,6 +519,10 @@ class BotStateStore:
                     retained = retained.op('||')(func.jsonb_build_object(_CHECKPOINT_REF, previous_token))
                 value = case((liquidity['session_id'].astext == session['id'].astext,
                               value.op('||')(retained)), else_=value)
+            if split:
+                fence = observed_state.pulse_target(
+                    fence, bot_id=self.bot_id, owner_uuid=owner_uuid, owner_generation=owner_generation,
+                    version=version, revision=revision, observed_at=observed_at, details=details)
             target = fence.with_for_update(skip_locked=True).cte('publication_target')
             # A local recorder can obtain the financial fence first. Hold
             # this slot through COMMIT, with optional SQL already completed.
@@ -475,16 +530,29 @@ class BotStateStore:
                 transaction.rollback()
                 return False
             fence_scope.callback(self.publication_fence.release)
-            result = connection.execute(update(BotState).where(
-                BotState.bot_id == target.c.bot_id,
-            ).values(acknowledged_version=version, heartbeat=text("clock_timestamp()"), status=value,
-                     revision=revision).returning(BotState.bot_id)
-                .execution_options(ownership_row_writer='publication')).first()
-            if result is None:
+            if split:
+                result = observed_state.publish_pulse(connection, target, value, version, revision)
+            else:
+                result = connection.execute(update(BotState).where(
+                    BotState.bot_id == target.c.bot_id,
+                ).values(acknowledged_version=version, heartbeat=text("clock_timestamp()"), status=value,
+                         revision=revision).returning(BotState.bot_id)
+                    .execution_options(ownership_row_writer='publication')).first()
+            if not result:
                 transaction.rollback()
                 return False
         # Reuse only a payload whose reference was durably published by us.
         self._published_checkpoint = (token, payload) if token is not None else None
+        if (self.reporting_mode == 'outbox' and save_balances
+                and not status.get('reporting_unavailable') and not status.get('daily_snapshot_error')):
+            from hummingbot.model.reporting_outbox import accept
+            try:
+                if not accept(self, owner_uuid=owner_uuid, owner_generation=owner_generation,
+                              version=version, status=status):
+                    status['daily_snapshot_error'] = 'capture_deferred'
+            except Exception as error:
+                # Control has already committed. Retry just the optional sample.
+                status['daily_snapshot_error'] = type(error).__name__
         return True
 
     def request_mm_session(self, *, action, expected_version, catalogue=None, request=None,

@@ -512,3 +512,186 @@ async def test_shutdown_prevents_queued_publication_after_owner_release(monkeypa
     finally:
         release.set()
         await asyncio.gather(first, *([queued] if queued else []), *([closing] if closing else []), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_display_mailbox_coalesces_a_blocked_burst_and_does_not_block_stop(monkeypatch):
+    from hummingbot.cli.display_publication import DisplayPublisher
+
+    entered, release = threading.Event(), threading.Event()
+    writes = []
+
+    def blocked(frame):
+        writes.append(frame['sequence'])
+        entered.set()
+        assert release.wait(4)
+        return True
+
+    publisher = DisplayPublisher(blocked)
+    publisher.offer({'sequence': 1})
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        for sequence in range(2, 102):
+            publisher.offer({'sequence': sequence})
+        assert publisher.replaced == 99
+        assert writes == [1]
+    finally:
+        release.set()
+        await publisher.drain()
+    assert writes == [1, 101]
+
+
+@pytest.mark.asyncio
+async def test_split_control_does_not_wait_for_display_and_skips_private_copy(monkeypatch):
+    item = host(monkeypatch)
+    item.reporting_mode = 'split'
+    item.running, item.phase = True, 'running'
+    item.owner.store.publish.return_value = True
+    entered, release = threading.Event(), threading.Event()
+    frames = []
+
+    def slow_display(frame):
+        frames.append(frame)
+        entered.set()
+        assert release.wait(3)
+        return True
+
+    item.owner.store.publish_display.side_effect = slow_display
+    frame = {'_coverage_history': {'spot': [1]}}
+    item.snapshot.return_value = dict(running=True, phase='running', mm_liquidity=frame)
+    try:
+        await item.publish_status(0)
+        assert await asyncio.to_thread(entered.wait, 1)
+        frame['_coverage_history']['spot'].append(2)
+        await asyncio.wait_for(item.publish_status(0), 1)
+        item.running, item.phase = False, 'stopped'
+        item.snapshot.return_value = dict(running=False, phase='stopped')
+        await asyncio.wait_for(item.publish_status(1), 1)
+        assert item.owner.store.publish.call_count == 3
+        assert all('mm_liquidity' not in call.kwargs['status'] for call in item.owner.store.publish.call_args_list)
+        assert frames[0]['display']['mm_liquidity']['_coverage_history']['spot'] == [1]
+    finally:
+        release.set()
+        if getattr(item, '_display_publisher', None):
+            await item._display_publisher.drain()
+    assert [item['version'] for item in frames] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_split_handoff_captures_final_display_before_releasing_owner(monkeypatch):
+    item = host(monkeypatch)
+    item.reporting_mode = 'split'
+    item.owner.store.publish.return_value = True
+    order = []
+
+    def display(frame):
+        order.append(('display', frame['display']['mm_overview']['sequence']))
+        return True
+
+    item.owner.store.publish_display.side_effect = display
+    item.owner.release.side_effect = lambda: order.append(('release', None))
+    item.snapshot.return_value = dict(mm_overview={'sequence': 1})
+    await item.publish_status(0)
+    await item._display_publisher.drain()
+    item.snapshot.return_value = dict(mm_overview={'sequence': 2})
+    assert await item.close()
+    assert order == [('display', 1), ('display', 2), ('release', None)]
+
+
+@pytest.mark.asyncio
+async def test_split_publisher_detaches_observer_once_and_keeps_previous_frame(monkeypatch):
+    from hummingbot.core import mm_liquidity
+
+    item = host(monkeypatch)
+    item.reporting_mode = 'split'
+    item.liquidity_observer = mm_liquidity.LiquidityObserver()
+    item.mm_session = SimpleNamespace(id='session', generation=1)
+    observation = dict(session_id='session', status='running', started_at=1., generation=1, profile_id='fixed')
+    frames = []
+
+    def capture(host):
+        return host.liquidity_observer.observe(observation, {}, now=len(frames) + 1., monotonic_now=len(frames) + 1.,
+                                               owner_generation=1)
+
+    copy = MagicMock(wraps=mm_liquidity.copy_liquidity_checkpoint)
+    monkeypatch.setattr(mm_liquidity, 'copy_liquidity_checkpoint', copy)
+    monkeypatch.setattr(mm_liquidity, 'capture_liquidity', capture)
+    for _ in range(2):
+        await item.capture_liquidity_observation()
+        item.snapshot.return_value = dict(mm_liquidity=item.mm_liquidity_state)
+        frames.append(item._prepare_status_publication(0)[0]['_display']['display']['mm_liquidity'])
+    assert [frame['observed_at'] for frame in frames] == [1., 2.]
+    assert copy.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_split_samples_opening_again_when_a_dispute_clears_between_frames(monkeypatch):
+    item = host(monkeypatch)
+    item.reporting_mode = 'split'
+    item.running, item.phase = True, 'running'
+    item.mm_session = SimpleNamespace(id='s', generation=1)
+    item.owner.store.publish.return_value = True
+    seen = []
+    account = dict(account_id='wallet', environment='demo')
+    balance = dict(currency='USDT', connector='okx', cash_balance='100', observed_at=time.time())
+
+    def sample(*, include_reporting=True):
+        seen.append(include_reporting)
+        return dict(running=True, phase='running', mm_session=dict(id='s', status='running', started_at=1),
+                    reporting=dict(active_connectors=['okx'], active_account_bindings={'okx': account},
+                                   balance_conflict=len(seen) == 1,
+                                   accounts=[dict(account, identity_verified=True, balances=[balance])]))
+
+    item.snapshot.side_effect = sample
+    await item.publish_status(0)
+    await item.publish_status(0)
+    await item.publish_status(0)
+    await item._display_publisher.drain()
+    assert seen == [True, True, False]
+    assert [call.kwargs['save_balances'] for call in item.owner.store.publish.call_args_list] == [True, True, False]
+
+
+@pytest.mark.asyncio
+async def test_display_starts_between_observations_and_retries_a_busy_spare(monkeypatch):
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+    item = host(monkeypatch)
+    item.reporting_mode = 'split'
+    item.owner.store.publish.return_value = True
+    delivered = threading.Event()
+    attempts = []
+
+    def write(frame):
+        attempts.append(frame['sequence'])
+        if len(attempts) == 1:
+            raise PoolTimeout('spare checked out')
+        delivered.set()
+        return True
+
+    item.owner.store.publish_display.side_effect = write
+    await item.publish_status(0, wait=False)
+    await item._publication_task
+    try:
+        # Simulate the gap before the next observer takes a DB connection.
+        assert await asyncio.to_thread(delivered.wait, 1)
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
+        assert item.owner.store.publish.call_count == 1
+    finally:
+        await item._drain_publication()
+        await item._display_publisher.drain()
+    assert item._display_publisher.published == 1
+    assert item._display_publisher.failed == 0
+
+
+@pytest.mark.asyncio
+async def test_permanent_capacity_loss_drops_display_within_one_interval():
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+    from hummingbot.cli.display_publication import DisplayPublisher
+
+    write = MagicMock(side_effect=PoolTimeout('full'))
+    publisher = DisplayPublisher(write)
+    publisher.offer({'sequence': 1})
+    await asyncio.wait_for(publisher.drain(), 2)
+    assert publisher.failed == 1
+    assert 1 < write.call_count < 10

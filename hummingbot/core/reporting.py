@@ -80,3 +80,11 @@ def verified_cash_account(reporting, identity):
     matches = [account for account in reporting.get('accounts', [])
                if account.get('account_id') == uid and account.get('environment') == environment]
     return matches[0] if len(matches) == 1 and matches[0].get('identity_verified') is True else None
+
+
+def opening_cash_identity(reporting):
+    """Only a single agreed wallet can pin the first session cash sample."""
+    if reporting.get('balance_conflict'):
+        return None
+    identity = verified_account_identity(reporting)
+    return identity if verified_cash_account(reporting, identity) is not None else None

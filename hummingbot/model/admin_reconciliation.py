@@ -12,6 +12,7 @@ from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.db_migration.postgres.connection import read_observation_scalar
+from hummingbot.model.observed_state import control_heartbeat
 from hummingbot.model.order import Order
 from hummingbot.model.trade_fill import TradeFill
 
@@ -21,8 +22,9 @@ def _owner(row, owner_uuid, generation):
 
 
 def _state(connection, bot_id):
-    return connection.execute(select(BotState, func.clock_timestamp().label("database_now")).where(
+    row = connection.execute(select(BotState, func.clock_timestamp().label("database_now")).where(
         BotState.bot_id == bot_id).with_for_update()).mappings().one()
+    return control_heartbeat(connection, row)
 
 
 def request_check(store, key, payload, *, principal=None, audit_request_id=None):

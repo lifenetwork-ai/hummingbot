@@ -30,6 +30,12 @@ from hummingbot.model.overview_fee_projection import ReportingBase
 from hummingbot.model.sql_connection_manager import SQLConnectionManager, SQLConnectionType
 
 
+def expected_tables():
+    return (set(get_declarative_base().metadata.tables) | set(ReportingBase.metadata.tables)
+            | {HISTORY_TABLE, 'recovery_ledger_ranges', 'bot_display_snapshots', 'bot_owner_pulses', 'reporting_outbox'}
+            | EXECUTOR_HISTORY_TABLES)
+
+
 def test_unqualified_scripts_use_runner_search_path_and_replay(pg_engine):
     with pg_engine.begin() as connection:
         connection.execute(text("CREATE SCHEMA hbot_test_shadow"))
@@ -38,8 +44,7 @@ def test_unqualified_scripts_use_runner_search_path_and_replay(pg_engine):
         for enabled in (True, True, False):
             bootstrap_postgres(pg_engine, auto_migrate=enabled)
         with pg_engine.connect() as connection:
-            assert set(inspect(connection).get_table_names(schema="public")) == (
-                set(get_declarative_base().metadata.tables) | set(ReportingBase.metadata.tables) | {HISTORY_TABLE, 'recovery_ledger_ranges'} | EXECUTOR_HISTORY_TABLES)
+            assert set(inspect(connection).get_table_names(schema="public")) == expected_tables()
             assert inspect(connection).get_table_names(schema="hbot_test_shadow") == []
             validate_schema(connection)
     finally:
@@ -101,8 +106,7 @@ def test_empty_and_populated_replay_100_times(pg_engine):
             WHERE n.nspname='public'
         """)).scalars().all()
         assert all(name == name.lower() and len(name) <= 63 for name in identifiers)
-        assert set(inspect(connection).get_table_names(schema="public")) == (
-            set(get_declarative_base().metadata.tables) | set(ReportingBase.metadata.tables) | {HISTORY_TABLE, 'recovery_ledger_ranges'} | EXECUTOR_HISTORY_TABLES)
+        assert set(inspect(connection).get_table_names(schema="public")) == expected_tables()
 
 
 def test_populated_previous_canonical_schema_adds_recovery_columns_without_data_loss(pg_engine):

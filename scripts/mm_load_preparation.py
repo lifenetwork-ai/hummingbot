@@ -1,9 +1,31 @@
 """History fixture preparation for disposable offline load databases only."""
 import json
 import time
+from datetime import datetime
 from decimal import Decimal
 
 from scripts.test_e2e_offline import docker, http, poll
+
+
+def observed_row(harness):
+    """Read projected fields and control in one statement, using the runtime fences."""
+    if harness.env.get('MM_REPORTING_MODE', 'legacy') not in ('display', 'split', 'outbox'):
+        return harness.state()
+
+    from hummingbot.model.observed_state import project, read_extras
+
+    # Fixture seeding and control CAS checks still compare the raw authority row.
+    row = json.loads(harness.sql(f"""
+        SELECT row_to_json(observed) FROM (
+            SELECT b.*, extract(epoch FROM clock_timestamp()) AS database_now
+                   {read_extras(public=True)}
+            FROM public.bot_state b
+        ) AS observed
+    """))
+    if row.get('pulse_at'):
+        row['pulse_at'] = datetime.fromisoformat(row['pulse_at'])
+    project(row)
+    return row
 
 
 def external_book_levels(fixtures, *, base_quantity=None):

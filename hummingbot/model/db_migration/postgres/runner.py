@@ -74,6 +74,39 @@ def _type_matches(actual, expected, dialect) -> bool:
     return str(actual.compile(dialect=dialect)) == str(expected.compile(dialect=dialect))
 
 
+def _validate_reporting(connection, tables, errors):
+    """Allow an unmigrated predecessor, never a partially installed projection."""
+    shared = dict(bot_id='text', owner_uuid='text', owner_generation='bigint', control_version='bigint',
+                  revision='text?')
+    stamp = 'timestamp with time zone'
+    expected = {
+        'bot_owner_pulses': dict(shared, observed_at=stamp, details='jsonb'),
+        'bot_display_snapshots': dict(shared, session_id='text?', session_generation='bigint?', sequence='bigint',
+                                      captured_at=stamp, payload_version='integer', display='jsonb', checkpoint='jsonb?'),
+        'reporting_outbox': dict(event_key='text', bot_id='text', source_at=stamp, payload='jsonb', attempts='integer',
+                                 due_at=f'{stamp}?', error_code='text?', completed_at=f'{stamp}?'),
+    }
+    if not tables.intersection(expected):
+        if HISTORY_TABLE in tables and connection.scalar(text("""
+                SELECT 1 FROM public.hbot_schema_migrations WHERE name='033_split_reporting.sql'""")):
+            errors.append('missing reporting tables')
+        return
+    actual = {name: {} for name in expected}
+    for table, column, kind, required, primary in connection.execute(text("""
+        SELECT c.relname, a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull,
+               a.attnum = ANY(i.indkey)
+        FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+        JOIN pg_index i ON i.indrelid=c.oid AND i.indisprimary AND i.indnkeyatts=1
+        WHERE c.relnamespace='public'::regnamespace AND c.relname=ANY(:names)
+          AND c.relkind='r' AND NOT c.relrowsecurity AND a.attnum>0 AND NOT a.attisdropped
+    """), {'names': list(expected)}):
+        if primary and column != ('event_key' if table == 'reporting_outbox' else 'bot_id'):
+            errors.append('incompatible reporting primary key')
+        actual[table][column] = kind if required else kind + '?'
+    if actual != expected:
+        errors.append('incompatible reporting tables')
+
+
 def validate_schema(connection: Connection, *, allow_missing_liquidity_checkpoint=False) -> bool:
     """Read-only catalog validation; safe with a DML-only runtime role."""
     reject_legacy_schema(connection)
@@ -81,6 +114,7 @@ def validate_schema(connection: Connection, *, allow_missing_liquidity_checkpoin
     tables = set(inspector.get_table_names(schema="public"))
     metadata = get_declarative_base().metadata
     errors = []
+    _validate_reporting(connection, tables, errors)
     for table in metadata.sorted_tables:
         if table.name not in tables:
             if allow_missing_liquidity_checkpoint and table.name == LIQUIDITY_CHECKPOINT_TABLE:

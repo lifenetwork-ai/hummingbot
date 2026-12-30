@@ -13,6 +13,7 @@ from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.admin_store import IdempotencyConflict, closed_order_predicate
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
+from hummingbot.model.observed_state import control_heartbeat
 from hummingbot.model.order import Order
 from hummingbot.model.runtime_journal import RuntimeJournal, bindings, digest, unsettled_attempt_state
 
@@ -34,7 +35,7 @@ def _state(db, bot_id, *, lock=False):
     row = db.execute(query.with_for_update() if lock else query).mappings().first()
     if row is None:
         raise ControlConflict('Bot state unavailable', code='owner_unavailable')
-    return row
+    return control_heartbeat(db, row)
 
 
 def _review(db, row, catalogue, actor, buy_limit):

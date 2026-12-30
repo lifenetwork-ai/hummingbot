@@ -7,7 +7,13 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Column, Text, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 
-from hummingbot.core.reporting import current_balance, reporting_view, verified_account_identity, verified_cash_account
+from hummingbot.core.reporting import (
+    current_balance,
+    opening_cash_identity,
+    reporting_view,
+    verified_account_identity,
+    verified_cash_account,
+)
 from hummingbot.model import HummingbotBase
 from hummingbot.model.admin_reporting import day_range
 from hummingbot.model.daily_balance_snapshot import DailyBalanceSnapshot
@@ -33,9 +39,7 @@ def save_session_cash_baseline(connection, bot_id, session, status):
     reporting = status.get("reporting") or {}
     # A partially populated immutable baseline would lose the conflicting
     # currency for the entire session, even after both adapters agree.
-    if reporting.get("balance_conflict"):
-        return
-    account = verified_cash_account(reporting, verified_account_identity(reporting))
+    account = verified_cash_account(reporting, opening_cash_identity(reporting))
     if account is None:
         return
     now = float(connection.scalar(text("SELECT EXTRACT(EPOCH FROM clock_timestamp())")))
@@ -98,7 +102,7 @@ def _cash_changes(opening, closing):
 def balance_changes(engine, bot_id, *, period, reporting_timezone, start_day, end_day):
     with engine.connect().execution_options(isolation_level="REPEATABLE READ") as connection, connection.begin():
         state = connection.execute(text("""
-            SELECT owner_uuid,
+            SELECT owner_uuid, status->>'_reporting_mode' AS publication_mode,
                    jsonb_build_object('reporting', status->'reporting', 'running', status->'running',
                                       'reporting_unavailable', status->'reporting_unavailable') AS status,
                    mm_session - 'catalogue' AS mm_session,
@@ -106,6 +110,18 @@ def balance_changes(engine, bot_id, *, period, reporting_timezone, start_day, en
                    EXTRACT(EPOCH FROM (clock_timestamp() - heartbeat)) AS heartbeat_age_s
             FROM bot_state WHERE bot_id = :bot_id
         """), {"bot_id": bot_id}).mappings().first()
+        if state and state['publication_mode']:
+            from hummingbot.model.observed_state import project, read_extras
+
+            # This transaction is REPEATABLE READ. Do not mix a newer balance
+            # or owner with the historical rows selected for this comparison.
+            extra = connection.execute(text(f"""
+                SELECT heartbeat, EXTRACT(EPOCH FROM clock_timestamp()) AS database_now
+                       {read_extras(True)} FROM bot_state b WHERE b.bot_id=:bot
+            """), {'bot': bot_id}).mappings().one()
+            state = {**state, **extra}
+            state['status']['_reporting_mode'] = state['publication_mode']
+            project(state)
         now = state["now"] if state else connection.scalar(text("SELECT clock_timestamp()"))
         zone = ZoneInfo(reporting_timezone)
         today = now.astimezone(zone).date()

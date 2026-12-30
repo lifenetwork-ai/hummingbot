@@ -1,5 +1,10 @@
 # Plans and remaining verification
 
+The [trading state and reporting plan](MM_TRADING_STATE_REPORTING_TDD_PLAN.md)
+separates control and financial writes from Dashboard snapshots. It covers
+in-memory sampling, PostgreSQL outbox delivery, restart safety and a measured
+comparison of order latency and database cost.
+
 The [LIFE-USDT Spot listing plan](MM_LIFE_USDT_SPOT_LISTING_TDD_PLAN.md)
 covers the OKX opening schedule, a bounded Spot catalogue, read-only
 preflight, failure rehearsals and a separately approved Live pilot.

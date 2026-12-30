@@ -53,7 +53,7 @@ class ServiceObservations:
                                     for identity, value in self.drawdown["controllers"].items()}}
         return self.drawdown
 
-    def capture(self, core, owner, availability):
+    def capture(self, core, owner, availability, *, include_reporting=True):
         from hummingbot.cli.admin_models import SpotOutflowStatus
         from hummingbot.cli.admin_observations import capture_reporting
         from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
@@ -73,6 +73,9 @@ class ServiceObservations:
             engine_status = {key: value if isinstance(value, bool) else None for key, value in (
                 ("strategy_running", getattr(core, "_strategy_running", None)),
                 ("clock_running", getattr(core, "_is_running", None)))}
+        if not include_reporting:
+            return dict(engine=engine_status, balances={}, reporting_unavailable=False,
+                        mm_drawdown=self.drawdown, spot_outflow=self.outflow, reporting=self.reporting)
         try:
             reporting = capture_reporting(core, self.reporting)
             balances = {name: {asset: str(value) for asset, value in connector.get_all_balances().items()}

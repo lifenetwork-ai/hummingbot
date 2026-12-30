@@ -48,6 +48,7 @@ from hummingbot.model.admin_command import AdminCommand
 from hummingbot.model.bot_state import BotState
 from hummingbot.model.bot_state_store import ControlConflict
 from hummingbot.model.exchange_credential import ExchangeCredential
+from hummingbot.model.observed_state import control_heartbeat
 from hummingbot.model.order import Order
 from hummingbot.model.order_status import OrderStatus
 from hummingbot.model.position import Position
@@ -105,7 +106,7 @@ class RecoveryStore:
             statement = select(locked)
         rows = connection.execute(statement.add_columns(func.clock_timestamp().label('database_now'))).mappings()
         row = rows.one() if eligible is None else rows.one_or_none()
-        return dict(row) if row is not None else None
+        return control_heartbeat(connection, dict(row)) if row is not None else None
 
     def snapshot(self, connection=None, *, uncertain_ids=(), checked_snapshot=None):
         if connection is None:

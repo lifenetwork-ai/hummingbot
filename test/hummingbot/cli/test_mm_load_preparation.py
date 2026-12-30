@@ -292,3 +292,28 @@ def test_shared_seed_supports_minimal_sql_adapter_and_opt_in_audit_history(secur
     assert 'INSERT INTO orders' in statements[0]
     if security:
         assert 'INSERT INTO admin_audit_events' in statements[1]
+
+
+@pytest.mark.parametrize("mode", ["display", "split", "outbox"])
+def test_fault_verification_reads_the_same_generation_as_the_publication(mode):
+    from hummingbot.model.observed_state import read_extras
+
+    def sql(statement):
+        assert read_extras(public=True) in statement
+        availability = {"observed_at": 73}
+        status = dict(running=True, _reporting_mode=mode)
+        if mode == "display":
+            status['availability'] = availability
+        return json.dumps(dict(owner_generation=4, status=status, database_now=74,
+                               pulse_at="1970-01-01T00:01:13+00:00", pulse_details=dict(availability=availability),
+                               display_data=dict(mm_markets=[{"ready": True}], running=False)))
+
+    harness = SimpleNamespace(env=dict(MM_REPORTING_MODE=mode), sql=sql)
+    row = preparation.observed_row(harness)
+    assert row['owner_generation'] == 4
+    assert row['status'] == dict(running=True, mm_markets=[{"ready": True}], availability={"observed_at": 73})
+
+
+def test_legacy_load_keeps_the_original_fixture_reader():
+    row = {"status": {"running": False}}
+    assert preparation.observed_row(SimpleNamespace(env={}, state=lambda: row)) is row

@@ -185,3 +185,12 @@ def test_database_pool_size_follows_dotenv_process_precedence(tmp_path):
     with patch.dict(os.environ, {'ENV_FILE': str(file), 'DB_POOL_SIZE': '7'}, clear=True):
         load_environment()
         assert RuntimeSettings.from_environment({**os.environ, 'DATABASE_URL': 'postgresql://host/db'}).database_pool_size == 7
+
+
+def test_reporting_modes_are_explicit_and_validate_before_startup():
+    env = {'DATABASE_URL': 'postgresql://host/db'}
+    assert RuntimeSettings.from_environment(env).reporting_mode == 'legacy'
+    for mode in ('legacy', 'shadow', 'display', 'split', 'outbox', 'drain'):
+        assert RuntimeSettings.from_environment(dict(env, MM_REPORTING_MODE=mode)).reporting_mode == mode
+    with pytest.raises(RuntimeConfigurationError, match='MM_REPORTING_MODE'):
+        RuntimeSettings.from_environment(dict(env, MM_REPORTING_MODE='enabled'))

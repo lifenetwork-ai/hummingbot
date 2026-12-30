@@ -3,7 +3,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, cast, column, func, select, text, values
+from sqlalchemy import and_, cast, column, func, literal, select, text, values
 from sqlalchemy.dialects.postgresql import insert
 
 from hummingbot.model.daily_balance_snapshot import DailyBalanceSnapshot
@@ -21,7 +21,7 @@ def day_range(start_day, end_day, reporting_timezone, now=None):
     return start, end, int(datetime.combine(start, time.min, zone).timestamp() * 1000), int(datetime.combine(end, time.min, zone).timestamp() * 1000)
 
 
-def save_daily_balances(connection, accounts, reporting_timezone):
+def save_daily_balances(connection, accounts, reporting_timezone, *, accepted_at=None):
     """Speculative rows commit only with the caller's fresh owner-fenced status."""
     zone = ZoneInfo(reporting_timezone)
     table = DailyBalanceSnapshot.__table__
@@ -41,20 +41,22 @@ def save_daily_balances(connection, accounts, reporting_timezone):
             rows.append(tuple(item[key] for key in keys))
     if not rows:
         return 0
-    # One round trip for the complete observation. Freshness and update cadence
-    # still use the database clock inside the caller's owner-fenced transaction.
+    # Delayed deliveries use the database time of durable acceptance. The
+    # original observation still determines the reporting day and row order.
+    now = func.clock_timestamp() if accepted_at is None else literal(accepted_at)
+    minute = text("interval '60 seconds'")
     source = values(*(column(key, table.c[key].type) for key in keys), name="observed_balances").data(rows)
     primary = [source.c[key.name] for key in table.primary_key.columns]
-    fresh = (select(*(cast(source.c[key], table.c[key].type) for key in keys), func.clock_timestamp()).where(
-        source.c.observed_at <= func.clock_timestamp(),
-        source.c.observed_at >= func.clock_timestamp() - text("interval '60 seconds'"))
+    fresh = (select(*(cast(source.c[key], table.c[key].type) for key in keys), now).where(
+        source.c.observed_at <= now,
+        source.c.observed_at >= now - minute)
         .distinct(*primary).order_by(*primary, source.c.observed_at.desc()))
     statement = insert(table).from_select([*keys, "updated_at"], fresh)
     statement = statement.on_conflict_do_update(
         index_elements=list(table.primary_key.columns),
         set_={key: statement.excluded[key] for key in (*keys, "updated_at") if key not in table.primary_key.columns.keys()},
         where=and_(table.c.observed_at < statement.excluded.observed_at,
-                   table.c.updated_at <= func.clock_timestamp() - text("interval '60 seconds'")))
+                   table.c.updated_at <= now - minute))
     return connection.execute(statement).rowcount
 
 
