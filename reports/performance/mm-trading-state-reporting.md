@@ -210,8 +210,42 @@ python scripts/test_mm_load.py --image hummingbot-cloudrun:local \
   --profile all --reporting-mode outbox
 ```
 
-## Rollout status
+## Demo verification in legacy mode
 
-Real Spot and Perpetual order timings, two-sided coverage, mixed revision
-handoff and matched 30-minute Demo windows require deployed evidence.
-The SQL trace alone cannot close those gates. No Live rollout is included.
+On 2026-12-30 [implementation commit `394c3fed8`](https://github.com/lifenetwork-ai/hummingbot/commit/394c3fed841b2a803380c8191f4ad002a5e0361d)
+passed [CI](https://github.com/lifenetwork-ai/hummingbot/actions/runs/52715057355)
+and Cloud Build. Revision `hummingbot-demo-00633-bb6` received 100% of
+traffic. Both revisions used the default legacy writer. Deployment kept
+the Cloud Run settings unchanged.
+
+The startup log had one liquidity observation timeout at 08:51:07 UTC,
+before build completion. It did not repeat during the following window.
+Seven checks from initial deployment through the end of observation
+returned HTTP 200 on each of `/startup`, `/live` and `/ready`. No migration
+failure or HALT message was observed. Readiness alone cannot prove
+two-sided quoting.
+
+| Cloud Run observation | 00632-hwz | 00633-bb6 |
+| --- | ---: | ---: |
+| UTC window | 08:20:30–08:50:30 | 08:51:23–09:21:23 |
+| Distinct logged sessions / owner generations | 1 / 1 | 1 / 1 |
+| Error or higher | 0 | 0 |
+| Engine loop stall warnings | 0 | 0 |
+| Slow stage warnings | 9 | 7 |
+| Slow BUY / SELL replacement warnings | 2 / 0 | 4 / 3 |
+| Invalid or conflicting wallet row warnings | 518 | 867 |
+| Unverified eligibility messages | 30 | 30 |
+
+A single warning can contain several replacements. The new window recorded
+four slow BUY samples and six slow SELL samples. Their longest observed
+fill-to-open times were 2.40 s and 1.34 s respectively. Slow stage records
+included `service.observe` at 1.43 s and `service.checkpoint_write` at
+110 ms. Warning counts lack denominators for total fills and wallet updates.
+The two windows do not establish a change in trading performance.
+
+## Remaining rollout gates
+
+Shadow comparison and split-mode timings require separate approval for
+a Demo configuration change. Keep the live order latency, coverage,
+mixed-revision handoff and matched candidate windows open until measured.
+No Live rollout is included.

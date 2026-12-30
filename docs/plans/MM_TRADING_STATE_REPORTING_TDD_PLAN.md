@@ -1,6 +1,6 @@
 # Trading state, Dashboard snapshots and transactional outbox — implementation plan and checklist
 
-2026-12-30 · Locally verified · Baseline `dev` at `d93071bde` · Managed PostgreSQL on Cloud Run
+2026-12-30 · Verified locally and on Demo in legacy mode · Baseline `dev` at `d93071bde` · Managed PostgreSQL on Cloud Run
 
 **Goal.** Keep the order path responsive when Dashboard publication or
 historical reporting falls behind. Reduce work on the trading loop and
@@ -255,8 +255,11 @@ The approved deployment keeps the current Cloud Run settings. The
 subsequent mode changes need a separate rollout decision. Never infer
 split-mode performance from a legacy window.
 
-- [ ] Verify the deployed revision, traffic, startup and logs with unchanged
-  Demo settings. Check for migration or control regressions.
+- [x] Verify the deployed revision, traffic, startup and logs with unchanged
+  Demo settings. [Commit `394c3fed8` passed CI](https://github.com/lifenetwork-ai/hummingbot/actions/runs/52715057355).
+  Demo revision `00633-bb6` served all traffic. See the
+  [30-minute observation](../../reports/performance/mm-trading-state-reporting.md#demo-verification-in-legacy-mode)
+  for startup, readiness and remaining warnings.
 - [ ] Release in order through additive schema, compatible readers, shadow
   comparison, split display, split heartbeat and one reporting consumer
   at a time. Use isolated shadow rows and compare by source identity.
