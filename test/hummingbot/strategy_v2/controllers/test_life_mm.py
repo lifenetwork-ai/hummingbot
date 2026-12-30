@@ -84,7 +84,7 @@ async def test_disputed_spot_budget_wakes_on_signed_progress_without_granting_pe
     base, quote = asyncio.Event(), asyncio.Event()
     monkeypatch.setattr(life_mm, 'entry_funds', MagicMock(side_effect=ValueError))
     monkeypatch.setattr('hummingbot.connector.okx_account_observations.pending_wallet_rechecks',
-                        lambda market, pair: (base, quote))
+                        lambda market, pair, *, for_retention: (base, quote) if for_retention else ())
     assert controller.create_actions_proposal() == []
     assert 'account_balance_unavailable' in controller._quote_diagnostics['reasons']['BUY']
     waiting = asyncio.create_task(controller._wait_for_control_tick())

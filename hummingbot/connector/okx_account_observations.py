@@ -260,8 +260,11 @@ class _SpotCashHold:
             return cls(free, gap == 0, excess)
         return cls(min(previous.free_floor, free), previous.exact and gap == 0, max(previous.max_excess, excess))
 
+    def bounded(self, connector, asset):
+        return not self.max_excess or _below_base_lot(connector, asset, self.max_excess)
+
     def covers_sells(self, connector, asset, debit):
-        return debit <= self.free_floor and (not self.max_excess or _below_base_lot(connector, asset, self.max_excess))
+        return debit <= self.free_floor and self.bounded(connector, asset)
 
 
 def _free_cash(row):
@@ -414,8 +417,8 @@ def balance_trusted(connector, asset):
     return not isinstance(faults, dict) or (None not in faults and asset not in faults)
 
 
-def pending_wallet_rechecks(connector, pair):
-    """Wait only for local REST/WS disputes already awaiting signed proof."""
+def pending_wallet_rechecks(connector, pair, *, for_retention=False):
+    """An allocation tie may wake resting quotes, never a submission waiter."""
     faults = getattr(connector, 'balance_faults', None)
     if not isinstance(faults, dict) or None in faults:
         return ()
@@ -423,7 +426,10 @@ def pending_wallet_rechecks(connector, pair):
     for asset in pair.split('-'):
         fault = faults.get(asset)
         if fault is not None:
-            if not isinstance(fault, _BalanceFault) or not fault.signed_dispute or fault.signed_confirmation is None:
+            if not isinstance(fault, _BalanceFault) or fault.signed_confirmation is None:
+                return ()
+            allocation_tie = fault.private_conflict and fault.private_conflict.reason == 'wallet_private_tie'
+            if not fault.signed_dispute and not (for_retention and allocation_tie):
                 return ()
             pending.append(fault.signed_confirmation)
     return tuple(pending)
@@ -550,6 +556,105 @@ def _spot_fill_checks(connector, consumed=frozenset(), *, resolved=frozenset()):
             return None
         checks = checks.union(pending)
     return checks
+
+
+@dataclass(slots=True, repr=False)
+class _RestingCash:
+    """Lower bounds for KEEP only. Every private frame can reduce, never replenish, either leg."""
+    snapshot: BalanceSnapshot
+    holds: dict[str, _SpotCashHold]
+    first_dispute_ns: int | None = None
+
+    @classmethod
+    def capture(cls, connector):
+        snapshot = connector.balance_snapshot
+        book = snapshot.spot_book
+        if (not isinstance(book, SpotBook) or not book.terms or connector.balance_faults
+                or not connector.account_uid or not connector.trading_environment):
+            return None
+        pair = book.terms[0][2]
+        if pair.count('-') != 1 or not pair.endswith('-USDT') or any(term[2] != pair for term in book.terms):
+            return None
+        holds = {}
+        for asset in pair.split('-'):
+            if asset not in snapshot.confirmed_times:
+                return None
+            row = connector.account_balance_observations[asset]
+            hold = snapshot.spot_cash_hold(asset, row)
+            if hold is None or hold.max_excess:
+                return None
+            holds[asset] = hold
+        return cls(snapshot, holds)
+
+    def constrain(self, connector, asset, values, native_ms, event_ms):
+        # Compare before publishing the incoming row. A change in principal
+        # or an unbounded allocation invalidates the entire signed basis.
+        if (not native_ms or not event_ms or not self.snapshot.confirmed_times[asset] <= native_ms <= event_ms
+                or event_ms > self.snapshot.venue_ms + WALLET_CLOCK_TOLERANCE_MS):
+            self.holds.clear()
+            return
+        split = _cash_split_and_gap(connector, asset, values)
+        if split[1] is None or split[1] < 0 or _cash_hold_failure(connector, asset, values, split=split):
+            self.holds.clear()
+            return
+        self.holds[asset] = _SpotCashHold.from_row(values, split[1], previous=self.holds[asset])
+
+    def constrain_replay(self, connector, asset, detail, native_ms, event_ms):
+        # A late frame cannot replace the engine balance. It can still
+        # reveal a lower allocation between this signed read and the tie.
+        if asset not in self.holds or native_ms < self.snapshot.confirmed_times[asset]:
+            return
+        try:
+            values = _conflict_amounts(connector, detail)
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            self.holds.clear()
+            return
+        self.constrain(connector, asset, values, native_ms, event_ms)
+
+    def dispute(self, asset, frame, received_ns):
+        """Only a dated allocation conflict can use this book. A private recovery cannot renew its lease."""
+        if asset not in self.holds or frame is None:
+            return False
+        floor = self.snapshot.confirmed_times[asset]
+        through = self.snapshot.venue_ms
+        if frame.reason == 'wallet_signed_conflict':
+            if frame.signed_through != through or frame.floor_ms != floor or not floor <= frame.native_ms <= through:
+                return False
+        elif frame.reason != 'wallet_private_tie' or frame.native_ms <= through:
+            return False
+        if self.first_dispute_ns is None:
+            self.first_dispute_ns = received_ns
+        return True
+
+    def cover(self, connector, base, now):
+        snapshot = self.snapshot
+        evidence = connector.wallet_evidence
+        first = self.first_dispute_ns
+        if (snapshot is not evidence.snapshot or evidence.faults is not connector.balance_faults or not evidence.faults
+                or first is None or not 0 < snapshot.read_started_ns <= first <= now
+                or self.holds.keys() != {base, 'USDT'} or not evidence.faults.keys() <= self.holds.keys()
+                or not _spot_only_wallet(connector) or connector._last_confirmation_requested_ns >= snapshot.read_started_ns
+                or getattr(connector, '_mm_entry_fills', None) or _spot_fill_checks(connector) != frozenset()):
+            return None
+        deadline = min(first + WALLET_RECHECK_WAIT_NS, snapshot.read_started_ns + MAX_RETENTION_READ_AGE_NS)
+        if now >= deadline or connector.spot_wallet_book() != snapshot.spot_book:
+            return None
+        for fault in evidence.faults.values():
+            frame = fault.private_conflict
+            if (frame is None or fault.currency_ms != (frame.floor_ms or frame.native_ms)
+                    or fault.signed_confirmation is None or fault.signed_overlap or fault.retention_failure
+                    or not first <= fault.received_ns <= now or frame.event_ms <= snapshot.venue_ms
+                    or frame.event_ms != fault.account_ms):
+                return None
+        return deadline, self.holds[base], self.holds['USDT']
+
+
+def resting_spot_cover(connector, base, snapshot):
+    """Take immutable debit floors for this decision without exporting mutable wallet history."""
+    resting = getattr(getattr(connector, 'wallet_evidence', None), 'resting_cash', None)
+    if isinstance(resting, _RestingCash) and resting.snapshot is snapshot:
+        return resting.cover(connector, base, monotonic_ns())
+    return None
 
 
 def _signed_spot_overlap(live, detail, native_ms, snapshot_ms, started_ns, assets):
@@ -898,12 +1003,15 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     needs_signed_read = require_signed or not (currency_ms or account_ms) or bool(previous and previous.needs_signed_read)
     # Existing waiters follow the currency until signed proof clears the latest
     # fault. Only a current local dispute may invite new waiters.
+    received_ns = monotonic_ns()
+    resting = connector.wallet_evidence.resting_cash
+    if resting is not None and not resting.dispute(asset, private_conflict, received_ns):
+        connector.wallet_evidence.resting_cash = resting = None
     confirmation = previous.signed_confirmation if previous else None
-    if signed_dispute and confirmation is None:
+    if confirmation is None and (signed_dispute or resting is not None):
         confirmation = asyncio.Event()
     # Only a strictly newer, valid wallet update can continue the original
     # hold. The latest receipt still fences any signed reads already in flight.
-    received_ns = monotonic_ns()
     if not faults:
         connector.wallet_evidence.begin_wait(received_ns)
     if (previous and private_conflict and previous.echoes_disputed_row(private_conflict, connector.balance_snapshot)
@@ -1353,6 +1461,7 @@ class WalletEvidence:
     episode_reads: int = 0
     retry_after_ns: int = 0
     retry_need: WalletReadNeed | None = None
+    resting_cash: _RestingCash | None = None
 
     def begin_wait(self, now_ns):
         """One interval across currencies. Count only the overlap of an existing GET."""
@@ -1809,12 +1918,14 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns, book
         current.update(updated)
     live.frozen_quote_observation = connector.frozen_quote_observation
     live.wallet_evidence.snapshot = connector.balance_snapshot
+    live.wallet_evidence.resting_cash = None
     for asset, (stamp, account_ms) in conflicts.items():
         _request_balance_verification(live, asset, stamp, account_ms, reason='wallet_snapshot_conflict')
     for asset, currency_ms in signed_rechecks.items():
         request_wallet_recheck(live, asset, live.balance_snapshot.venue_ms, currency_ms=currency_ms,
                                local_dispute=snapshot_ms is not None, review=reviews.get(asset))
     live.wallet_evidence.settle(live, matching_freezes=matching_freezes)
+    live.wallet_evidence.resting_cash = _RestingCash.capture(live)
     # Confirmation takes precedence. Only a surviving dispute can carry its
     # original deadlines, including when the reader scheduled a lagging retry.
     for asset, (conflict, failure) in hold_checks.items():
@@ -1881,6 +1992,8 @@ def apply_balance_detail(connector, detail, *, event_ms=None):
     fault = connector.balance_faults.get(asset)
     if accepted and fault and fault.private_supersedes(native_ms):
         del connector.balance_faults[asset]
+        if fault.signed_confirmation is not None:
+            fault.signed_confirmation.set()
         if not connector.balance_faults:
             connector._wallet_read_metrics.settled()
     if accepted:
@@ -1924,6 +2037,8 @@ def _merge_balance_detail(connector, details, *, native_ms, private, snapshot_ms
                       and confirmed_ms == previous_ms
                       and snapshot.confirmed_times.get(asset) != previous_ms)
     if previous_ms is not None and native_ms is not None and native_ms < previous_ms and not covers_private:
+        if private and (resting := connector.wallet_evidence.resting_cash) is not None:
+            resting.constrain_replay(connector, asset, details, native_ms, event_ms)
         return False
     previous = connector.account_balance_observations.get(asset, {})
     unordered = native_ms is None and snapshot_ms is None and event_ms is None
@@ -1991,6 +2106,8 @@ def _merge_balance_detail(connector, details, *, native_ms, private, snapshot_ms
     observation = _wallet_fields(details)
     total, available = observation['equity'], observation['available_equity']
     frozen_balance = _wallet_amount(details.get('frozenBal'))
+    if private and (resting := connector.wallet_evidence.resting_cash) is not None and asset in resting.holds:
+        resting.constrain(connector, asset, dict(observation, frozenBal=frozen_balance), native_ms, event_ms)
     if total is None or available is None:
         available = observation['available_cash']
         if available is None or frozen_balance is None:

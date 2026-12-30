@@ -20,6 +20,7 @@ from hummingbot.connector.okx_account_observations import (
     live_account_identity,
     pending_sell_mark,
     request_wallet_recheck,
+    resting_spot_cover,
     shared_account_identity,
     signed_after_frame,
     spot_retention_faults,
@@ -390,6 +391,27 @@ class BalanceVerifier:
             cash_balance=_amount(self.cash), equity=_amount(self.equity),
             available_cash=_amount(self.available_cash), available_equity=_amount(self.available_equity)))
 
+    def _retention_floor(self, hold):
+        return min(hold.free_floor, _amount(self.engine_limit), _amount(self.cash),
+                   _amount(self.available_cash), _amount(self.available_equity))
+
+    def _fill_inventory_headroom(self, connector, headroom, hold, overlap, handoff):
+        """A sub-lot mismatch needs both currency clocks to cover the fill in one signed response."""
+        if not hold.max_excess:
+            return headroom
+        if (not overlap or not overlap.fill_checks or overlap.read_ns != self.snapshot.read_started_ns
+                or self.venue_ms != overlap.native_ms or self.venue_ms < handoff.latest_venue_ms
+                or not hold.bounded(connector, self.asset)):
+            raise SpotRetentionDenied('fill_cover_unverified')
+        # The free floor already deducts the excess. Reserve it against
+        # the inventory ceiling too, even if every outstanding BUY fills.
+        with localcontext() as context:
+            context.traps[Inexact] = True
+            remaining = headroom - hold.max_excess
+        if remaining < 0:
+            raise SpotRetentionDenied('inventory_cap')
+        return remaining
+
     def _retention_deadline_ns(self, fault, *, now, independent_sells=False, resting_deadline=None):
         """Limit an existing reservation to the first dispute and original REST read."""
         if self.trusted or fault.retention_row.native_ms != self.venue_ms:
@@ -421,12 +443,6 @@ class BalanceVerifier:
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
             raise SpotRetentionDenied('wallet_snapshot_mismatch')
-        faults, failure = spot_retention_faults(connector, self.asset, self.snapshot, handoff=handoff)
-        if faults is None:
-            raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause=failure)
-        for balance in (self, quote):
-            if balance.asset not in faults:
-                balance.shared()
         cash, equity = _amount(self.cash), _amount(self.equity)
         if equity != _amount(self.engine_total):
             raise SpotRetentionDenied('wallet_amount_conflict')
@@ -434,12 +450,44 @@ class BalanceVerifier:
             raise SpotRetentionDenied('inventory_cap')
         if not 0 <= reserved_base <= min(cash, equity):
             raise SpotRetentionDenied('base_reservation')
+
+        headroom = inventory_cap - max(cash, equity)
+
+        def buys_covered(free, capacity):
+            if free is None or not buy_notional:
+                return False
+            cost = committed_cost(capacity)
+            return cost is not None and 0 < buy_notional <= cost <= free
+
+        faults, failure = spot_retention_faults(connector, self.asset, self.snapshot, handoff=handoff)
+        if faults is None:
+            # The private clock may be ambiguous even though the signed book
+            # and every subsequent allocation cover the same resting debits.
+            cover = None
+            if settled_buys and settled_sells and not handoff and failure == 'signed_evidence_changed':
+                cover = resting_spot_cover(connector, self.asset, self.snapshot)
+            if cover is None:
+                raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause=failure)
+            if self.trusted:
+                self.shared()
+            if quote.trusted:
+                quote.shared(inventory_time, tolerance=1)
+            if _amount(quote.engine_total) != _amount(quote.equity):
+                raise SpotRetentionDenied('wallet_amount_conflict')
+            deadline, base_hold, quote_hold = cover
+            return SpotRetentionProof.acknowledged(
+                deadline, quote_disputed=not quote.trusted, buy=buys_covered(quote._retention_floor(quote_hold), headroom),
+                sell=sell_costs_known and reserved_base <= self._retention_floor(base_hold))
+        for balance in (self, quote):
+            if balance.asset not in faults:
+                balance.shared()
         resting_deadline = None
         if (settled_buys and settled_sells and not handoff and not failure
                 and self.signed_through_ms and quote.signed_through_ms
                 and (observed_ns := time.monotonic_ns()) >= min(f.retention_deadline_ns for f in faults.values())):
             resting_deadline = WalletReadNeed.resting_deadline_ns(connector, self.snapshot, faults, observed_ns)
         resting_only = resting_deadline is not None
+        resting_basis = 'read' if resting_only else None
         base_overlap = faults[self.asset].signed_overlap if self.asset in faults else None
         base_hold = None if self.trusted else faults[self.asset].cash_hold
         if resting_only and self.trusted:
@@ -472,8 +520,7 @@ class BalanceVerifier:
         elif check_buy_cover and hold is not None:
             # Every signed and private view must independently cover the full
             # committed ladder again, including fees, even between controller ticks.
-            free = min(_amount(quote.cash), _amount(quote.engine_limit), _amount(quote.available_cash),
-                       _amount(quote.available_equity), hold.free_floor)
+            free = quote._retention_floor(hold)
         overlap = faults['USDT'].signed_overlap if 'USDT' in faults else None
         pending_fill = (overlap is not None and bool(overlap.fill_checks)
                         or failure is None and pending_sell_mark(connector, faults, handoff))
@@ -499,13 +546,15 @@ class BalanceVerifier:
             if base_hold is None:
                 raise SpotRetentionDenied('base_cash_split_unverified')
             # A positive residual is neither a freeze nor free cash. During
-            # a proved USDT overlap use only the signed base floor, net of
+            # a proved USDT dispute use only the signed base floor, net of
             # the pending credit, and require an ACK for each resting peer.
             if not base_hold.exact:
                 if pending_fill or handoff:
-                    if not (overlap and overlap.fill_checks) or base_hold.max_excess:
+                    if not pending_fill:
                         raise SpotRetentionDenied('fill_cover_unverified')
+                    headroom = self._fill_inventory_headroom(connector, headroom, base_hold, overlap, handoff)
                     require_peer_ack = True
+                    resting_basis = 'fill'
                 elif not overlap or not overlap.delayed_mark:
                     raise SpotRetentionDenied('base_cash_split_unverified')
             base_free = min(self.spendable(spot=True, require_cash=True), base_hold.free_floor)
@@ -515,10 +564,7 @@ class BalanceVerifier:
                                 and base_hold.covers_sells(connector, self.asset, reserved_base))
                 if pending_fill:
                     free -= handoff.quote_credit
-        funded = False
-        if check_buy_cover and free is not None and buy_notional:
-            cost = committed_cost(inventory_cap - max(cash, equity))
-            funded = cost is not None and 0 < buy_notional <= cost <= free
+        funded = check_buy_cover and buys_covered(free, headroom)
         # A local task cannot dispatch during the dispute. covers_sells has
         # already deducted any sub-lot excess from every free-balance floor.
         # A pending venue ACK still needs the stronger evidence below.
@@ -568,7 +614,7 @@ class BalanceVerifier:
                                   transport_buy_cover=can_wait and funded,
                                   transport_sell_cover=transport_sell_cover,
                                   quote_disputed=not quote.trusted, committed_buys_funded=funded, sells_funded=sells_funded,
-                                  require_peer_ack=require_peer_ack, resting_read_only=resting_only,
+                                  require_peer_ack=require_peer_ack, resting_basis=resting_basis,
                                   buy_handoff_covered=pending_fill and handoff.base_credit > 0 and funded,
                                   sell_handoff_covered=pending_fill and handoff.quote_credit > 0 and sells_funded)
 

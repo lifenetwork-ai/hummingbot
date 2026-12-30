@@ -624,7 +624,8 @@ class ServiceHost:
         connectors = self.hb.trading_core.connector_manager.connectors
         self._admission_confirmations = tuple(
             event for controller in snapshot.controllers_for(self._mm_controllers)
-            for event in pending_wallet_rechecks(connectors.get(controller.config.connector_name), controller.config.trading_pair))
+            for event in pending_wallet_rechecks(connectors.get(controller.config.connector_name),
+                                                 controller.config.trading_pair, for_retention=True))
 
     @trace_runtime('service.mm_admission')
     async def admit_mm_session(self):

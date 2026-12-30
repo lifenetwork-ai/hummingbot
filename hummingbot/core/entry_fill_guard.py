@@ -125,6 +125,7 @@ class SpotFillHandoff(NamedTuple):
     checks: frozenset
     first_ns: int
     latest_ns: int
+    latest_venue_ms: int | float
     base_credit: Decimal
     quote_credit: Decimal
 
@@ -163,7 +164,7 @@ def spot_fill_handoff(connector, pair, orders):
     if pending[pair, side].evidence != combined:
         return None
     checks.add(combined.confirmation_key(pair, side))
-    return SpotFillHandoff(frozenset(checks), min(t for t, _ in checks), combined.received_ns,
+    return SpotFillHandoff(frozenset(checks), min(t for t, _ in checks), combined.received_ns, _venue_ms(combined.timestamp),
                            credit if side == TradeType.BUY else Decimal(0),
                            credit if side == TradeType.SELL else Decimal(0))
 

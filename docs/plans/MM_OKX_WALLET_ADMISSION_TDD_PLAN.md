@@ -172,6 +172,22 @@ outcomes before the new policy is enabled.
 - [x] Compare the same fixture through the controller, inventory skew,
   recorder, dispatch and recovery. Reuse the same rules for shared facts.
   Keep recovery checks, Perpetual margin, CLOSE and fill boundaries distinct.
+- [x] Replay [conflicting allocations and fill handoffs](../../test/hummingbot/strategy_v2/controllers/test_spot_resting_cover.py)
+  on a 20-order Spot ladder. For a private timestamp tie or a change inside
+  the signed interval, require an unchanged book and principal. Use the
+  lowest available amounts seen since the signed read, including late rows.
+  Check each venue ACK and charge each side's full debit with fees.
+  End this hold at the earlier of 300 ms after the first dispute or
+  one second after the signed read began. A replay cannot extend it.
+- [x] With a fill pending, exclude incoming credits. If the signed base
+  split exceeds cash by less than one lot, require matching currency clocks
+  covering the fill in the same response. Deduct the excess from both
+  free base and inventory headroom. Keep all submission checks in force.
+
+For rollout, compare retained BUY and SELL counts in
+`mm_spot_resting_allocation` and `mm_spot_resting_fill` with
+`mm_spot_withdrawal` and actual cancellations. A retention decision alone
+does not establish two-sided coverage.
 
 | Action | Required evidence in addition to common safety checks |
 | --- | --- |
@@ -320,6 +336,7 @@ python -m pytest -q \
   test/hummingbot/core/test_balance_verifier.py \
   test/hummingbot/core/test_spot_outflow*.py \
   test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py \
+  test/hummingbot/strategy_v2/controllers/test_spot_resting_cover.py \
   test/hummingbot/strategy_v2/controllers/test_spot_wallet_retention.py \
   test/hummingbot/strategy_v2/controllers/test_quote_progress_replay.py
 make test-okx-replay

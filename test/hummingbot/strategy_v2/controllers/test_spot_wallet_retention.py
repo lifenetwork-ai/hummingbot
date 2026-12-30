@@ -1316,7 +1316,7 @@ def publish_peer_completion(state):
 
 
 async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free='9900', full_ladder=False,
-                                 base_free=None):
+                                 base_free=None, fill_clocks=None):
     from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
 
     from hummingbot.core.data_type import in_flight_order
@@ -1344,6 +1344,12 @@ async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free=
         await read_wallet(wallet, state.stamp + 110, base, state.rows[1])
         state.sync()
         now += 1_000_000
+    if fill_clocks:
+        # Move the signed response to the execution clock used by fill().
+        base_ms, native = fill_clocks
+        monkeypatch.setattr(time, 'time', lambda: (native + 150) / 1000)
+        set_base_lot(state)
+        base = dict(base, uTime=str(base_ms), frozenBal=str(Decimal(base['cashBal']) - Decimal(base['availBal']) + Decimal('1e-9')))
     # Both transports start with the same cash principal and available cash.
     free = quote_free
     if case == 'short_without_credit':
@@ -1460,6 +1466,16 @@ def acknowledge_ladder(state, guard):
         order._spot_wallet_ack = spot_wallet_ack_key(owner, order, settled_scope=owner.mm_wallet_scope)
 
 
+def record_pending_buy_fill(state, guard):
+    order = state.levels[0].order
+    trade, = order.order_fills.values()
+    guard.projection.add_fill(dict(market='okx', symbol=order.trading_pair, order_id=order.client_order_id,
+                                   exchange_trade_id=trade.trade_id, timestamp=1001000, trade_type='BUY',
+                                   amount=trade.fill_base_amount, price=trade.fill_price, trade_fee=trade.fee.to_json()))
+    guard.mark_terminal_pending(order.client_order_id)
+    guard.projection.advance(1001001)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
 @pytest.mark.parametrize('case', ['rest_lower', 'no_ack', 'no_buy_ack', 'short', 'base_excess', 'changed_fence', 'expired'])
@@ -1471,13 +1487,7 @@ async def test_signed_base_residual_during_fill_requires_independent_peer_cover(
         monkeypatch, side, case, buys=10, full_ladder=True, base_free=short if case == 'short' else '998')
     acknowledge_ladder(state, guard)
     if side == TradeType.BUY:
-        order = state.levels[0].order
-        trade, = order.order_fills.values()
-        guard.projection.add_fill(dict(market='okx', symbol=order.trading_pair, order_id=order.client_order_id,
-                                       exchange_trade_id=trade.trade_id, timestamp=1001000, trade_type='BUY',
-                                       amount=trade.fill_base_amount, price=trade.fill_price, trade_fee=trade.fee.to_json()))
-        guard.mark_terminal_pending(order.client_order_id)
-        guard.projection.advance(1001001)
+        record_pending_buy_fill(state, guard)
     c = state.controller
     c.executors_info = [level.executor.executor_info for level in state.levels]
     expected = {x.executor.config.id for x in state.levels if not x.order.order_fills}
