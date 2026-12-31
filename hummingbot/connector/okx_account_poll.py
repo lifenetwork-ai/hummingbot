@@ -378,11 +378,14 @@ class OKXAccountPolling:
                     extra=dict(event='okx_wallet_prefetch_deferred', reason_code=reason,
                                wallet_read_age_ms=age // 1_000_000))
             if retry and age < MAX_RETENTION_READ_AGE_NS:
-                return .05
+                return min(.05, (MAX_RETENTION_READ_AGE_NS - age) / 1e9)
             return None
 
         if self.balance_faults or self._fill_confirmation_pending:
-            return deferred('dispute' if self.balance_faults else 'fill_pending')
+            # The urgent read may finish without publishing a new snapshot or
+            # waking the controller. Recheck scheduling only, never queue a
+            # speculative GET ahead of it or extend the original proof.
+            return deferred('dispute' if self.balance_faults else 'fill_pending', retry=True)
         if not self._time_synchronizer.has_time_offset:
             return deferred('clock_unavailable')
         if self._balance_read_lock.locked():

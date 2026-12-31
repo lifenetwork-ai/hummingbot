@@ -724,7 +724,9 @@ threshold is 700 ms from the start of the last signed read. After four
 samples, the controller subtracts the p90 duration of the last 16 accepted
 dated reads plus 25 ms, down to a minimum threshold of 500 ms. If fewer
 than two request slots remain, it waits until 700 ms and checks capacity
-again. Urgent fill and dispute checks keep their own schedule.
+again. Urgent fill and dispute checks keep their own schedule. If either
+preempts a due refresh, the controller rechecks eligibility within 50 ms,
+up to the original one-second proof deadline. This schedules a wakeup only.
 
 On `okx_wallet_recheck`, compare `wallet_read_age_ms` with the target
 `wallet_prefetch_after_ms`. A zero `wallet_read_p90_ms` during warmup means
@@ -1021,6 +1023,15 @@ proposal. The marked identity is never resent.
 During the first second of `own_depth_recovering`, a newer Spot book
 wakes the controller with a 125 ms polling fallback. Two distinct newer
 books must still qualify. A notification alone cannot restore quoting.
+
+`mm_spot_resting_depth` records the BUY and SELL counts kept during a
+[single disputed price](life-mm-controls.md#quote-guard-recovery-and-observations).
+New sends stay blocked. The hold ends by 250 ms from the first disputed
+book or one second from the signed read start, whichever comes first.
+A wallet dispute ends eligibility immediately. If an ACK precedes the
+executor report, the controller checks the local first attempt against the
+session, controller, executor, level and order before counting it. A stop
+can still target that attempt if the ACK becomes unverifiable.
 
 For OKX order submissions, `throttle_wait_ms` measures the wait for API
 capacity separately from final authorization. A local refusal at that gate

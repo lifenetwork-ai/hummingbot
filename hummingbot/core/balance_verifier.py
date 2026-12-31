@@ -457,7 +457,7 @@ class BalanceVerifier:
 
     def spot_retention_proof(self, connector, quote, *, reserved_base, sell_costs_known, buy_notional, inventory_cap,
                              committed_cost, scoped_buy_ack, inventory_time=None, settled_buys=False, settled_sells=False,
-                             handoff=None):
+                             handoff=None, depth_deadline_ns=None):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
@@ -478,13 +478,19 @@ class BalanceVerifier:
             cost = committed_cost(capacity)
             return cost is not None and 0 < buy_notional <= cost <= free
 
-        faults, failure = spot_retention_faults(connector, self.asset, self.snapshot, handoff=handoff)
+        if depth_deadline_ns is None:
+            faults, failure = spot_retention_faults(connector, self.asset, self.snapshot, handoff=handoff)
+        else:
+            if not self.trusted or not quote.trusted:
+                raise SpotRetentionDenied('wallet_fault_unverified')
+            faults, failure = None, None
         if faults is None:
             # The private clock may be ambiguous even though the signed book
             # and every subsequent allocation cover the same resting debits.
             cover = None
-            if settled_buys and settled_sells and not handoff and failure == 'signed_evidence_changed':
-                cover = resting_spot_cover(connector, self.asset, self.snapshot)
+            if (settled_buys and settled_sells and not handoff
+                    and (depth_deadline_ns is not None or failure == 'signed_evidence_changed')):
+                cover = resting_spot_cover(connector, self.asset, self.snapshot, depth_deadline_ns=depth_deadline_ns)
             if cover is None:
                 raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause=failure)
             if self.trusted:

@@ -398,8 +398,9 @@ class ServiceHost:
                         != (self.mm_session.id, self.mm_session.generation)):
                     return waiting("session_identity_mismatch")
                 controller.update_reference()
-                inventory_wait = retaining_quotes and controller.processed_data.get("inventory_wait") is True
-                if not (inventory_wait or controller.processed_data.get("ready") or (allow_bootstrap_start
+                retention_wait = retaining_quotes and (controller.processed_data.get("inventory_wait") is True
+                                                       or controller.processed_data.get("depth_wait") is True)
+                if not (retention_wait or controller.processed_data.get("ready") or (allow_bootstrap_start
                         and (controller.processed_data.get("quote_guard") or {}).get("can_admit"))):
                     reason = controller.processed_data.get("reason", "").split(":", 1)[0]
                     return waiting(reason if reason in MM_READINESS_REASONS else "market_data_unavailable")
@@ -410,20 +411,21 @@ class ServiceHost:
                     if not controller._within_caps(*controller._reduction_exposure(state)) and (
                             opening or not controller.reduction_ready(state)):
                         return waiting("exposure_limit")
-                elif inventory_wait:
+                elif retention_wait:
+                    reason = controller.processed_data.get("reason") or "account_balance_unavailable"
                     if (opening or report_error or len(controllers) != 1
                             or getattr(strategy, '_is_stop_triggered', False) is True
                             or self.mm_session.request.market_mode != 'spot'):
-                        return waiting("account_balance_unavailable")
+                        return waiting(reason)
                     # The withdrawal plan proves retained collateral itself. A disputed
                     # USDT balance must never be used to fund or admit a new order.
                     plan = controller.spot_quote_retention()
                     if plan is None:
-                        return waiting("account_balance_unavailable")
+                        return waiting(reason)
                     if withdrawals is not None:
                         withdrawals.append((controller, plan))
                     if not plan.keep:
-                        return waiting("account_balance_unavailable")
+                        return waiting(reason)
                     return True
                 elif not controller.exposure_within_caps():
                     return waiting("exposure_limit")
@@ -469,9 +471,13 @@ class ServiceHost:
 
     def _retain_quotes_during_admission_wait(self, controllers, withdrawals=None):
         reason = self.mm_readiness_reason
-        if (reason not in ('position_checkpoint_pending', 'position_checkpoint_waiting', 'account_balance_unavailable')
+        if (reason not in ('position_checkpoint_pending', 'position_checkpoint_waiting', 'account_balance_unavailable',
+                           'market_price_unavailable', 'guard_recovering')
                 or self.mm_session.status != 'running'
                 or not controllers or not all(controller.session_admitted for controller in controllers)):
+            return False
+        if reason in ('market_price_unavailable', 'guard_recovering') and (
+                len(controllers) != 1 or controllers[0].processed_data.get('depth_wait') is not True):
             return False
         if not self.mm_runtime_ready(controllers=controllers, retaining_quotes=True, withdrawals=withdrawals):
             return False

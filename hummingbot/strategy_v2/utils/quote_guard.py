@@ -71,6 +71,14 @@ class QuoteGuardConfig(BaseModel):
         return self
 
 
+@dataclass(frozen=True, slots=True)
+class DepthRecheck:
+    """Outside prices for checking existing reservations only. Never a tradable midpoint."""
+    side: TradeType
+    price: Decimal
+    midpoint: Decimal
+
+
 @dataclass(frozen=True)
 class MarketObservation:
     market_mid: Optional[Decimal]
@@ -83,6 +91,7 @@ class MarketObservation:
     market_spread_bps: Optional[Decimal] = None
     bootstrap_eligible: bool = False
     external_levels: tuple = ((), ())
+    depth_recheck: Optional[DepthRecheck] = None
 
     @property
     def quality(self):
@@ -187,7 +196,7 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
         # Keep slippage on the qualified snapshot without making the hot
         # trading path allocate a second book or changing the public token.
         external = ([], []) if include_external_levels else None
-        inconsistent_depth = False
+        mismatches = []
         best, depths = [], []
         missing_detail = None
         rules = getattr(connector, "trading_rules", {})
@@ -210,7 +219,7 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
                 noise = Decimal(str(math.ulp(float(quantity)))) * 2
                 if remaining < -noise:
                     if quantity - required[index].get(price, Decimal("0")) < -noise:
-                        inconsistent_depth = True
+                        mismatches.append((index, price))
                     continue
                 # Discard residual that could be the upstream double's rounding
                 # error, including very large quantities with tiny tick sizes.
@@ -222,9 +231,10 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
                         candidate = price
             if candidate is None:
                 missing_detail = "depth_limit" if len(levels) == max_levels else (missing_detail or "empty_or_filtered_depth")
-            if candidate is not None and any(price not in seen and (price >= candidate if index == 0 else price <= candidate)
-                                             for price in required[index]):
-                inconsistent_depth = True
+            if candidate is not None:
+                for price in required[index]:
+                    if price not in seen and (price >= candidate if index == 0 else price <= candidate):
+                        mismatches.append((index, price))
             best.append(candidate)
             depths.append(depth)
         if ((rows[0] and rows[1] and rows[0][0][0] >= rows[1][0][0])
@@ -234,9 +244,18 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
             raise ValueError("inconsistent_observation")
         # A fill or a new book during traversal invalidates the comparison
         # itself. Only a stable mismatch can start own-depth recovery.
-        if inconsistent_depth:
-            raise ValueError("inconsistent_own_depth")
         mid = (best[0] + best[1]) / 2 if None not in best else None
+        if mismatches:
+            # Subtract the entire local book even at the disputed tick. A
+            # single deficit may be public/private skew. Crossing, missing
+            # outside liquidity and multiple deficits get no grace period.
+            recheck = None
+            if (connector.name == 'okx' and len(mismatches) == 1 and mid is not None and not pending_fill
+                    and all(p < rows[1][0][0] for p in required[0])
+                    and all(p > rows[0][0][0] for p in required[1])):
+                side, price = mismatches[0]
+                recheck = DepthRecheck(TradeType.BUY if side == 0 else TradeType.SELL, price, mid)
+            return MarketObservation(None, book_at, now, detail='inconsistent_own_depth', depth_recheck=recheck)
         spread = (best[1] - best[0]) / mid * 10000 if mid is not None else None
         return MarketObservation(mid, book_at, now, (ids, tuple(rows)),
                                  missing_detail if mid is None else ("conservative_own_quantity_bound" if ambiguous else None),
@@ -266,30 +285,30 @@ class QuoteGuard:
     def own_depth_recovery_after(self):
         return self._own_depth_recovery_after
 
+    def price_check(self, midpoint, reference):
+        if midpoint is None:
+            return "market_price_unavailable", None, True
+        reference = _decimal(reference)
+        if reference <= 0:
+            raise ValueError("Invalid reference price")
+        deviation = abs(reference / midpoint - 1) * 10000
+        reason = "reference_deviation" if deviation > self.config.max_deviation_bps else None
+        inner = deviation <= self.config.resume_deviation_bps
+        limits = self.sideways_range
+        if limits is not None:
+            if not limits.lower_price <= midpoint <= limits.upper_price:
+                reason = "sideways_breakout"
+            inner = inner and limits.resume_lower_price <= midpoint <= limits.resume_upper_price
+        return reason, deviation, inner
+
     def evaluate(self, observation, reference, monotonic_now, *, sample=False):
-        reason, deviation = None, None
-        inner = True
-        if observation.market_mid is None:
-            reason = "market_price_unavailable"
-        else:
-            reference = _decimal(reference)
-            if reference <= 0:
-                raise ValueError("Invalid reference price")
-            deviation = abs(reference / observation.market_mid - 1) * 10000
-            if deviation > self.config.max_deviation_bps:
-                reason = "reference_deviation"
-            inner = deviation <= self.config.resume_deviation_bps
-            limits = self.sideways_range
-            if limits is not None:
-                if not limits.lower_price <= observation.market_mid <= limits.upper_price:
-                    reason = "sideways_breakout"
-                inner = inner and limits.resume_lower_price <= observation.market_mid <= limits.resume_upper_price
+        reason, deviation, inner = self.price_check(observation.market_mid, reference)
         if reason is not None or (self.blocked and not inner):
             depth_recovery_after = None
             if (self.config.mode == "strict" and observation.market_mid is None
                     and observation.detail == "inconsistent_own_depth" and observation.book_at is not None):
                 # An admitted market can briefly see its own order change
-                # on one stream before the other. Withdraw while they disagree.
+                # on one stream before the other. Block new orders immediately.
                 if not self.blocked:
                     depth_recovery_after = observation.book_at
                 elif self._own_depth_recovery_after is not None:

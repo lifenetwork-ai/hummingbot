@@ -661,17 +661,26 @@ class _RestingCash:
             self.first_dispute_ns = received_ns
         return True
 
-    def cover(self, connector, base, now):
+    def cover(self, connector, base, now, *, depth_deadline_ns=None):
         snapshot = self.snapshot
         evidence = connector.wallet_evidence
         first = self.first_dispute_ns
-        if (snapshot is not evidence.snapshot or evidence.faults is not connector.balance_faults or not evidence.faults
-                or first is None or not 0 < snapshot.read_started_ns <= first <= now
+        if depth_deadline_ns is not None:
+            # Never stack two windows. Public depth can only wait on an
+            # unchanged signed book with both wallet legs undisputed.
+            if evidence.faults or first is not None or not 0 < snapshot.read_started_ns <= now:
+                return None
+            limit = depth_deadline_ns
+        else:
+            if not evidence.faults or first is None or not 0 < snapshot.read_started_ns <= first <= now:
+                return None
+            limit = first + WALLET_RECHECK_WAIT_NS
+        if (snapshot is not evidence.snapshot or evidence.faults is not connector.balance_faults
                 or self.holds.keys() != {base, 'USDT'} or not evidence.faults.keys() <= self.holds.keys()
                 or not _spot_only_wallet(connector) or connector._last_confirmation_requested_ns >= snapshot.read_started_ns
                 or getattr(connector, '_mm_entry_fills', None) or _spot_fill_checks(connector) != frozenset()):
             return None
-        deadline = min(first + WALLET_RECHECK_WAIT_NS, snapshot.read_started_ns + MAX_RETENTION_READ_AGE_NS)
+        deadline = min(limit, snapshot.read_started_ns + MAX_RETENTION_READ_AGE_NS)
         # The split discounted each observed excess from its own free floor.
         # Recheck the worst excess against the current pair's lot at KEEP.
         if (now >= deadline or not self.holds[base].bounded(connector, base)
@@ -687,11 +696,11 @@ class _RestingCash:
         return deadline, self.holds[base], self.holds['USDT']
 
 
-def resting_spot_cover(connector, base, snapshot):
+def resting_spot_cover(connector, base, snapshot, *, depth_deadline_ns=None):
     """Take immutable debit floors for this decision without exporting mutable wallet history."""
     resting = getattr(getattr(connector, 'wallet_evidence', None), 'resting_cash', None)
     if isinstance(resting, _RestingCash) and resting.snapshot is snapshot:
-        return resting.cover(connector, base, monotonic_ns())
+        return resting.cover(connector, base, monotonic_ns(), depth_deadline_ns=depth_deadline_ns)
     return None
 
 

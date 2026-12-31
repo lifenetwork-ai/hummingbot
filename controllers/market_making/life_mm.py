@@ -77,6 +77,13 @@ class _InventoryFloor:
 
 
 @dataclass(frozen=True, slots=True)
+class _DepthHold:
+    side: TradeType
+    price: Decimal
+    deadline_ns: int
+
+
+@dataclass(frozen=True, slots=True)
 class _SpotRetention:
     deadline_ns: int
     keep: frozenset[str]
@@ -289,6 +296,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     VOLATILITY_CHECKPOINT_TIMEOUT = 12
     OWN_DEPTH_RECHECK_INTERVAL = .125
     OWN_DEPTH_RECHECK_WINDOW = 1.0
+    OWN_DEPTH_HOLD_NS = 250_000_000
     manages_account_settings = True
 
     def __init__(self, config: LifeMMConfig, *args, **kwargs):
@@ -330,6 +338,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._startup_retry_sleep = asyncio.sleep
         self._quote_guard = QuoteGuard(config.quote_guards, config.sideways_range)
         self._own_depth_recheck_until = 0.
+        self._depth_hold: Optional[_DepthHold] = None
         self.quote_guard_recovered: Optional[asyncio.Event] = None
         self._profile_guard_sample: Optional[ProfileGuardSample] = None
         self._spread_policy = SpreadPolicy(config.spread_policy)
@@ -393,7 +402,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     def _spread_denial(self, side, price, amount, *, level_id, retaining, resting):
         if not self.config.spread_policy.enabled:
             return None
-        if not self.processed_data.get("ready") and not (retaining and self.processed_data.get("inventory_wait")):
+        if not self.processed_data.get("ready") and not (
+                retaining and (self.processed_data.get("inventory_wait") or self.processed_data.get("depth_wait"))):
             return 'not_ready'
         now = self.market_data_provider.time()
         if self._spread_policy.multiplier(now) is None and self.config.spread_policy.volatility.on_unavailable == "wait":
@@ -533,6 +543,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 # Brief public/private stream skew needs newer books, not the
                 # normal control interval. Do not extend this window on misses.
                 self._own_depth_recheck_until = now + self.OWN_DEPTH_RECHECK_WINDOW
+                tie = observation.depth_recheck
+                if (tie and self._session_admitted and self.config.runtime_config_managed
+                        and self.config.connector_name == 'okx' and self._life_anchor is not None):
+                    age_ns = int(abs(observation.observed_at - observation.book_at) * 1e9)
+                    self._depth_hold = _DepthHold(tie.side, tie.price, time.monotonic_ns() + self.OWN_DEPTH_HOLD_NS - age_ns)
+            if not guard.recovering_own_depth:
+                self._depth_hold = None
             if not sample and was_ready and guard.blocked and self._executor_progress is not None:
                 self._executor_progress.set()
             if not was_ready and not guard.blocked and not self._session_admitted and self.quote_guard_recovered is not None:
@@ -541,6 +558,20 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return self._bootstrap.evaluate(observation, reference, time.monotonic(), sample=sample,
                                         reference_model=bool(self.config.references),
                                         configured_anchor=self._life_anchor == self.config.initial_anchor)
+
+    def _depth_recheck_allowed(self, observation, reference):
+        """A single fixed deadline covers the mismatch and both recovery samples."""
+        hold = self._depth_hold
+        if hold is None or not self._quote_guard.recovering_own_depth:
+            return False
+        tie = observation.depth_recheck
+        if (time.monotonic_ns() >= hold.deadline_ns or self._spread_policy.defense is not None
+                or observation.book_at is None or abs(observation.observed_at - observation.book_at) * 1e9 >= self.OWN_DEPTH_HOLD_NS
+                or (tie and (tie.side, tie.price) != (hold.side, hold.price))):
+            return False
+        midpoint = tie.midpoint if tie else observation.market_mid
+        reason, _, inner = self._quote_guard.price_check(midpoint, reference)
+        return not reason and inner and self.quote_price_valid(midpoint)
 
     def _quote_market_observation(self):
         cfg = self.config
@@ -625,6 +656,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return self._session_admitted
 
     def revoke_session(self, reason=None):
+        self._depth_hold = None
         self._spot_fill_priority.clear()
         self._session_admitted = False
         self._session_admission_reason = reason
@@ -876,6 +908,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
     @trace_runtime('controller.reference')
     def update_reference(self, *, sample_guard=False, refresh_volatility=True):
         guard_status = None
+        depth_wait = False
         self._inventory_factors = (Decimal("1"), Decimal("1"), Decimal("1"))
         self._inventory_status = None
         self._inventory_floor = None
@@ -886,7 +919,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             observation = None
             if self.config.quote_guards.enabled:
                 _, _, observation = self._quote_market_observation()
-                if observation.market_mid is None and self._bootstrap is None:
+                if (observation.market_mid is None and self._bootstrap is None
+                        and not (observation.depth_recheck and self._life_anchor is not None)):
                     guard_status = self._evaluate_guard(observation, Decimal("1"), sample_guard)
                     raise ValueError("market_price_unavailable")
             life_price = (observation.market_mid if observation is not None else
@@ -917,7 +951,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if observation is not None:
                 guard_status = self._evaluate_guard(observation, reference, sample_guard)
                 if not guard_status["ready"] and not guard_status.get("can_admit"):
-                    raise ValueError(guard_status["reason_code"])
+                    depth_wait = self._depth_recheck_allowed(observation, reference)
+                    if not depth_wait:
+                        raise ValueError(guard_status["reason_code"])
             self.processed_data = {"reference_price": reference, "spread_multiplier": spread_multiplier, "ready": False,
                                    "quote_guard": guard_status}
             if self.config.spread_policy.enabled:
@@ -963,6 +999,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     raise
                 inventory_wait = True
             self._check_quote_ladder(reference, spread_multiplier, arithmetic)
+            if depth_wait:
+                # No admission, new anchors or inventory valuation from a
+                # disputed midpoint. Only the retention verifier can use it.
+                self.processed_data.update(depth_wait=True, reason=guard_status['reason_code'])
+                return
             if inventory_wait:
                 # Leave ready=False for every admission path, including queued entries.
                 self.processed_data.update(inventory_wait=True, reason='account_balance_unavailable')
@@ -980,6 +1021,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if self.config.spread_policy.enabled:
                 self.processed_data['spread_policy'] = self._spread_status(reason=self.processed_data.get('reason'), sample=sample_guard)
         except Exception as error:
+            self._depth_hold = None
             reason = str(error).split(":", 1)[0]
             if self._spread_policy.defense is not None:
                 if sample_guard and reason not in ('volatility_paused', 'volatility_checkpoint_pending'):
@@ -1051,8 +1093,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if not unavailable and not report_ready:
             _, exposure_reason = self._checked_exposure()
         if unavailable or (exposure_reason and not (self.reduction_enabled and self.reduction_ready())):
-            if not unavailable or self.processed_data.get('inventory_wait'):
-                actions = self._wallet_wait_actions(wait_for_account=not unavailable)
+            if not unavailable or self.processed_data.get('inventory_wait') or self.processed_data.get('depth_wait'):
+                actions = self._retention_actions(wait_for_account=not unavailable)
                 if actions is not None:
                     return actions
             self._reset_quote_diagnostics()
@@ -1097,9 +1139,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         await self._wait_for_quote_progress(delay)
 
     async def _wait_for_quote_progress(self, delay):
+        if self._quote_retention_deadline_ns is not None:
+            delay = min(delay, max(0, (self._quote_retention_deadline_ns - time.monotonic_ns()) / 1e9))
         if self._wallet_confirmations:
-            if self._quote_retention_deadline_ns is not None:
-                delay = min(delay, max(0, (self._quote_retention_deadline_ns - time.monotonic_ns()) / 1e9))
             # A signed read may finish before the next executor publication.
             # Only wake the loop. The next cycle recomputes funds and guards.
             async with asyncio.TaskGroup() as group:
@@ -1236,6 +1278,18 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
 
     def stop_quote_actions(self, *, wait_for_account=False, retention=None, reason=None):
         executors = retention.executors if retention is not None else self.executors_info
+        if (retention is None and self._spot_entries is not None and self.config.connector_name == 'okx'
+                and self.config.runtime_config_managed and self.config.mm_session_id):
+            # A full withdrawal can precede publication of the same first
+            # attempt the retention verifier just saw. Re-read ownership now.
+            try:
+                connector = self.market_data_provider.connectors['okx']
+                extra = self._unpublished_spot_entries(connector, executors, withdrawing=True)
+                if extra:
+                    executors = (*executors, *extra)
+            except Exception:
+                # An inconclusive lookup cannot veto stops for published rows.
+                pass
         active = {executor.id for executor in executors if executor.is_active}
         if self.reduction_enabled:
             try:
@@ -1339,8 +1393,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             exposure, denial = self._checked_exposure()
         if denial:
             basis_unavailable = exposure is None and denial != 'readiness_unavailable'
-            if basis_unavailable or self.processed_data.get('inventory_wait'):
-                actions = self._wallet_wait_actions(wait_for_account=basis_unavailable)
+            if basis_unavailable or self.processed_data.get('inventory_wait') or self.processed_data.get('depth_wait'):
+                actions = self._retention_actions(wait_for_account=basis_unavailable)
                 if actions is not None:
                     return actions
             self._reset_quote_diagnostics()
@@ -1555,12 +1609,47 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._spot_entries = source
         self._spot_retention_entries = retention_entries
 
+    def _unpublished_spot_entries(self, connector, published, *, withdrawing=False):
+        """Join local first attempts for retention or withdrawal, never admission."""
+        scope = self.config.mm_session_id, self.config.mm_generation
+        known = {row.id for row in published}
+        missing = {}
+        for order in connector.in_flight_orders.values():
+            binding = getattr(order, '_local_quote_scope', None)
+            if (not isinstance(binding, tuple) or len(binding) != 4
+                    or binding[:2] != (scope, self.config.id) or binding[2] in known):
+                continue
+            if binding[2] in missing:
+                raise ValueError('Duplicate unpublished Spot entry')
+            missing[binding[2]] = order
+        if not missing:
+            return ()
+        entries = self._spot_entries(set(missing))
+        levels = {row.config.level_id for row in published if row.is_active or row.status == RunnableStatus.SHUTTING_DOWN}
+        for identity, order in missing.items():
+            row = entries[identity]
+            if (row.id != identity or not row.is_active or row.config.connector_name != 'okx'
+                    or row.config.trading_pair != self.config.trading_pair or order.trading_pair != self.config.trading_pair
+                    or row.custom_info.get('order_ids') != [order.client_order_id]
+                    or not matches_quote_scope(order, row.config, scope)):
+                raise ValueError('Unverified unpublished Spot entry')
+            # Exact local ownership suffices to request a stop. Keeping risk
+            # also requires an unfilled, unique level and venue ACK.
+            if not withdrawing and (row.is_trading or row.filled_amount_quote or row.config.level_id in levels
+                                    or not acknowledged_spot_peer(connector, order, row.config, scope)):
+                raise ValueError('Unverified unpublished Spot ACK')
+            levels.add(row.config.level_id)
+        return tuple(entries[identity] for identity in missing)
+
     def _spot_retention_executors(self, connector):
         # The initial report can precede place_open_order. Resolve only
         # those entries, without replacing a published report or admitting risk.
         published = self.executors_info
         if self._spot_entries is None:
             return published
+        extra = self._unpublished_spot_entries(connector, published)
+        if extra:
+            published = (*published, *extra)
         unsent = {e.id for e in published if e.is_active and e.custom_info.get('entry_not_submitted') is True
                   and e.custom_info.get('order_ids') == [] and not e.is_trading and e.filled_amount_quote == 0}
         if not unsent:
@@ -1628,16 +1717,20 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         cfg = self.config
         reason = self._quote_readiness_reason()
         inventory_wait = self.processed_data.get('inventory_wait') and reason == 'account_balance_unavailable'
+        hold = self._depth_hold
+        depth_wait = (self.processed_data.get('depth_wait') and hold is not None
+                      and reason in ('market_price_unavailable', 'guard_recovering'))
         if (cfg.connector_name != 'okx' or not cfg.runtime_config_managed or not cfg.mm_session_id
                 or (self._bootstrap is not None and not self._bootstrap.market_qualified)
-                or (self.processed_data.get('quote_guard') or {}).get('ready') is False
-                or (reason and not inventory_wait) or cfg.manual_kill_switch or self.reduction_enabled):
+                or (not depth_wait and (self.processed_data.get('quote_guard') or {}).get('ready') is False)
+                or (reason and not inventory_wait and not depth_wait) or cfg.manual_kill_switch or self.reduction_enabled):
             return reject('scope_or_readiness')
         try:
             markets = self.market_data_provider.connectors
             connector = self.market_data_provider.get_connector_with_fallback('okx')
             if (not isinstance(markets, dict) or markets.get('okx') is not connector or 'okx_perpetual' in markets
-                    or not okx_account_observations.pending_wallet_rechecks(connector, cfg.trading_pair, for_retention=True)):
+                    or not (depth_wait or okx_account_observations.pending_wallet_rechecks(
+                        connector, cfg.trading_pair, for_retention=True))):
                 return reject('wallet_scope')
             now = self.market_data_provider.time()
             base = admission_balance(connector, cfg.trading_pair.split('-')[0], connectors=markets)
@@ -1664,7 +1757,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             retired_buys = {}
             try:
                 executors = tuple(self._spot_retention_executors(connector))
-            except (ValueError, LookupError):
+            except (ValueError, LookupError, RuntimeError):
                 self.processed_data['retention_detail'] = 'entry_lookup_unverified'
                 return reject('invalid_evidence')
             resolved = None
@@ -1824,6 +1917,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         local_buys[order.client_order_id] = entry
             if not resident or matched != connector.in_flight_orders.keys():
                 return reject('unmatched_orders')
+            if depth_wait and sum(order.trade_type == hold.side and order.price == hold.price
+                                  for order, _ in peer_entries.values()) != 1:
+                return reject('order_identity')
 
             handoff = None
             if handoffs and not other_fill and len(filled_sides) == 1:
@@ -1846,7 +1942,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 # verifies any pending cancellation before keeping its BUY peers.
                 settled_buys=settled_ladder and len(matched) + len(retired_buys) == len(resident),
                 settled_sells=settled_ladder and len(matched) == len(resident),
-                inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None)
+                inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None,
+                depth_deadline_ns=hold.deadline_ns if depth_wait else None)
             comparison = getattr(getattr(connector, 'wallet_evidence', None), 'comparison', None)
             versions = quote.evidence_ms, base.evidence_ms
             for identity, side in resident.items():
@@ -1874,9 +1971,11 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             deadline = min(proof.deadline_ns, handoff_deadline) if handoff_deadline else proof.deadline_ns
             if refresh_deadline:
                 deadline = min(deadline, refresh_deadline)
+            if depth_wait and (withdrawals or not keep or time.monotonic_ns() >= deadline):
+                return reject('no_verified_quotes')
             retained_sells = sum(resident[key] == TradeType.SELL for key in keep) if proof.sell_handoff_covered else 0
             return _SpotRetention(deadline, frozenset(keep), withdrawals, executors, stages, policy_reasons,
-                                  retained_sells, proof.resting_basis)
+                                  retained_sells, 'depth' if depth_wait else proof.resting_basis)
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
             self.processed_data['wallet_fault_cause'] = error.wallet_fault_cause
@@ -1896,20 +1995,23 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if plan.resting_basis and plan.keep:
             evidence = self.market_data_provider.connectors['okx'].wallet_evidence
             read_ns = evidence.in_flight_ns if plan.resting_basis == 'read' else evidence.snapshot.read_started_ns
-            proof = (plan.resting_basis, read_ns)
+            proof = (plan.resting_basis, plan.deadline_ns if plan.resting_basis == 'depth' else read_ns)
             if proof != self._last_resting_proof:
                 self._last_resting_proof = proof
                 buys = sum(row.config.side == TradeType.BUY for row in plan.executors if row.id in plan.keep)
-                self.logger().info('Retaining acknowledged Spot orders during the signed recheck', extra=dict(
+                self.logger().info('Retaining acknowledged Spot orders during verification', extra=dict(
                     event=f'mm_spot_resting_{plan.resting_basis}', wallet_retained_buy_peers=buys,
                     wallet_retained_sell_peers=len(plan.keep) - buys, **evidence.wait_fields(time.monotonic_ns())))
         # Service observation can precede the next controller tick. Wake once
         # so the controller arms its own signed-read waiter and deadline.
         if self._executor_progress is not None and self._quote_retention_deadline_ns != plan.deadline_ns:
             self._executor_progress.set()
+        if plan.resting_basis == 'depth':
+            self._quote_retention_deadline_ns = plan.deadline_ns
+            return []
         return self.stop_quote_actions(retention=plan, reason='account_balance_unavailable')
 
-    def _wallet_wait_actions(self, *, wait_for_account):
+    def _retention_actions(self, *, wait_for_account):
         # A signed read should wake the controller even if existing orders
         # must be withdrawn. Retention still needs independent funding proof.
         if self.config.connector_name == 'okx' and self._executor_progress is not None:
@@ -1918,7 +2020,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if plan is None:
             return None
         self._reset_quote_diagnostics()
-        self._quote_reason('account_balance_unavailable')
+        self._quote_reason(self.processed_data['reason'] if self.processed_data.get('depth_wait') else 'account_balance_unavailable')
         if not plan.keep:
             return self.stop_quote_actions(wait_for_account=wait_for_account, retention=plan,
                                            reason='account_balance_unavailable')

@@ -159,7 +159,17 @@ observations reset recovery; restart resets the delay while retaining session
 anchors/deadlines. First admission captures `session_start_mid` from qualified
 target depth. Repeated checks preserve the existing spread multiplier.
 
-Breaches cancel quotes through the existing position-preserving path. In `both`,
+Guard breaches block new orders immediately. An already admitted OKX Spot-only
+session can briefly keep its existing ladder when exactly one acknowledged price
+is missing or short in the public book. The controller subtracts the age of the
+first disputed book from a single 250 ms budget. It requires two-sided external
+depth within the recovery band, an undisputed signed wallet, full collateral
+including fees, and a verified unfilled ACK for every retained level. A changed
+disputed tick, a second deficit, lost proof or expiry triggers withdrawal.
+This exception never applies to listing bootstrap or volatility defense.
+Only two distinct newer qualified books can restore admission after this mismatch.
+
+Withdrawals use the existing position-preserving path. In `both`,
 either required market closes shared admission and both quote sets are cancelled.
 The existing final transport gate rechecks after throttling; queued creates cannot
 bypass a breach. Cancels remain allowed. Recovery cannot clear durable HALT,
