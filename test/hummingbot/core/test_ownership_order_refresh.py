@@ -454,8 +454,9 @@ async def test_handoff_rechecks_settled_cancels_with_two_fresh_reads(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('checkpoint', ['before', 'after'])
 @pytest.mark.parametrize('case', ['empty', 'cancel', 'failed', 'stale', 'prior_poll', 'elapsed'])
-async def test_only_the_routine_poll_can_join_a_fresh_checkpoint_read(monkeypatch, case):
+async def test_only_the_routine_poll_can_join_a_fresh_checkpoint_read(monkeypatch, case, checkpoint):
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 
     exchange = OkxExchange('', '', '', trading_pairs=[])
@@ -482,7 +483,12 @@ async def test_only_the_routine_poll_can_join_a_fresh_checkpoint_read(monkeypatc
         row['uTime'] = '102000'
 
     async def proof():
-        await BotOwnership._refresh_orders(exchange, [order], post_checkpoint=True)
+        if checkpoint == 'before':
+            barrier = asyncio.get_running_loop().create_future()
+            barrier.set_result(True)
+            await BotOwnership._refresh_orders(exchange, [order], cancellation=barrier)
+        else:
+            await BotOwnership._refresh_orders(exchange, [order], post_checkpoint=True)
 
     poll = exchange._update_order_status
     prior = case == 'prior_poll'
@@ -530,7 +536,9 @@ async def test_only_the_routine_poll_can_join_a_fresh_checkpoint_read(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_full_ladder_poll_queued_behind_one_slow_checkpoint_read_does_not_repeat_the_other_nineteen(monkeypatch):
+@pytest.mark.parametrize('checkpoint', ['before', 'after'])
+async def test_full_ladder_poll_queued_behind_one_slow_checkpoint_read_does_not_repeat_the_other_nineteen(
+        monkeypatch, checkpoint):
     from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 
     exchange = OkxExchange('', '', '', trading_pairs=[])
@@ -561,8 +569,13 @@ async def test_full_ladder_poll_queued_behind_one_slow_checkpoint_read_does_not_
     exchange._order_tracker.process_order_update = process
     exchange._request_order_fills = history
     exchange._request_order_update = status
+    barrier = None
+    if checkpoint == 'before':
+        barrier = asyncio.get_running_loop().create_future()
+        barrier.set_result(True)
     proof = asyncio.create_task(BotOwnership._refresh_orders(
-        exchange, orders, post_checkpoint=True, worker_limit=PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY))
+        exchange, orders, post_checkpoint=checkpoint == 'after', cancellation=barrier,
+        worker_limit=PROFILE_HANDOFF_ORDER_PROOF_CONCURRENCY))
     tasks = [proof]
     try:
         await asyncio.wait_for(started.wait(), 2)
@@ -573,3 +586,7 @@ async def test_full_ladder_poll_queued_behind_one_slow_checkpoint_read_does_not_
         await asyncio.wait_for(asyncio.gather(*tasks), 2)
     assert sorted(applied) == sorted(fills) == sorted(statuses)
     assert not exchange._fill_reads
+    if checkpoint == 'before':
+        # Even immediately after a joined poll the second proof is mandatory.
+        await BotOwnership._refresh_orders(exchange, orders, post_checkpoint=True)
+        assert sorted(applied) == sorted(fills) == sorted(list(statuses) * 2)

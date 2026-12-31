@@ -1637,11 +1637,18 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     or row.custom_info.get('order_ids') != [order.client_order_id]
                     or not matches_quote_scope(order, row.config, scope)):
                 raise ValueError('Unverified unpublished Spot entry')
-            # Exact local ownership suffices to request a stop. Keeping risk
-            # also requires an unfilled, unique level and venue ACK.
-            if not withdrawing and (row.is_trading or row.filled_amount_quote or row.config.level_id in levels
-                                    or not acknowledged_spot_peer(connector, order, row.config, scope)):
-                raise ValueError('Unverified unpublished Spot ACK')
+            # The tracker can precede the first report. Resolve a pending
+            # create only via the same live task proof as a published entry.
+            # The normal retention pass still charges its full reservation.
+            if not withdrawing:
+                if row.is_trading or row.filled_amount_quote or row.config.level_id in levels:
+                    raise ValueError('Ambiguous unpublished Spot level')
+                if order.current_state == OrderState.PENDING_CREATE:
+                    if (getattr(order, '_spot_wallet_ack', None) is not None
+                            or spot_create_stage(connector, order, *scope, entry=row.config) is None):
+                        raise ValueError('Unverified unpublished Spot create')
+                elif not acknowledged_spot_peer(connector, order, row.config, scope):
+                    raise ValueError('Unverified unpublished Spot ACK')
             levels.add(row.config.level_id)
         return tuple(entries[identity] for identity in missing)
 
@@ -2716,6 +2723,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             await self.market_data_provider.release_order_books(self.config.reference_connector, references, self)
 
     async def on_start(self):
+        observe_spot_quote_controller(self.config, 'start')
         if self.config.spread_policy.volatility.enabled and not self._natr_prepared:
             self._startup_stage = 'volatility_indicator'
             await self._prepare_volatility_indicator(wait=True)
@@ -2773,6 +2781,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._startup_stage = "ready"
 
     async def on_stop(self):
+        observe_spot_quote_controller(self.config, 'stop')
         if self._reduction_position_task is not None:
             self._reduction_position_task.cancel()
             await asyncio.gather(self._reduction_position_task, return_exceptions=True)

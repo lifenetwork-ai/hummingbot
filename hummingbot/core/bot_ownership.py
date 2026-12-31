@@ -3100,7 +3100,11 @@ class BotOwnership:
                     raise IOError('Tracked order was replaced during reconciliation.')
 
         def empty_cancel(order):
-            if (not post_checkpoint or not isinstance(connector, OKXAccountPolling) or connector.name != 'okx'
+            # Already-settled cancels can also be selected before the
+            # checkpoint. Keep the live cancellation barrier and independent
+            # proofs on both sides of the snapshot.
+            if ((cancellation is None and not post_checkpoint)
+                    or not isinstance(connector, OKXAccountPolling) or connector.name != 'okx'
                     or order.current_state != OrderState.CANCELED or not order.exchange_order_id
                     or getattr(order, '_managed_recovery_order', False) is not True
                     or order.executed_amount_base or order.executed_amount_quote or order.order_fills

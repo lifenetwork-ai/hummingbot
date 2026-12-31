@@ -5,7 +5,7 @@ from test.hummingbot.cli.test_mm_service import setup_host
 from test.hummingbot.connector.test_okx_account_observations import read_wallet
 from test.hummingbot.strategy_v2.controllers.test_quote_guard import book, ready_guard
 from test.hummingbot.strategy_v2.controllers.test_spot_wallet_evidence import acknowledged_book, timed_wallet
-from test.hummingbot.strategy_v2.controllers.test_spot_wallet_retention import use_wallet_clock
+from test.hummingbot.strategy_v2.controllers.test_spot_wallet_retention import pending_wallet_order, use_wallet_clock
 from types import SimpleNamespace
 
 import pytest
@@ -81,6 +81,44 @@ async def test_retention_reconciles_new_ack_before_executor_report(monkeypatch, 
     else:
         assert plan is None
     assert not c.processed_data['ready']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('index', [0, -1], ids=['buy', 'sell'])
+@pytest.mark.parametrize('case', ['before_send', 'awaiting_ack', 'missing_task', 'retry', 'wrong_scope', 'filled', 'stale_ack'])
+async def test_unpublished_first_attempt_requires_exact_task_to_preserve_funded_peers(monkeypatch, index, case):
+    state, guard = await acknowledged_book(monkeypatch, full_ladder=True)
+    controller, level, _ = bind_active_entries(state, index)
+    order = pending_wallet_order(state, guard, index, local=case != 'awaiting_ack')
+    if case != 'stale_ack':
+        del order._spot_wallet_ack
+    if case == 'missing_task':
+        guard.owner._submission_order_tasks.clear()
+    elif case == 'retry':
+        level.executor._failed_orders.append(level.executor._open_order)
+    elif case == 'wrong_scope':
+        guard.owner.intent_scopes[order.client_order_id] = ('session', 2)
+    elif case == 'filled':
+        order.executed_amount_base = Decimal('.01')
+    await state.dispute(frame_offset=200)
+    controller.update_reference()
+    published = [x.executor.executor_info for x in state.levels if x is not level]
+    controller.executors_info = published
+    before = guard.projection.status()
+    plan = controller.spot_quote_retention()
+    if case in ('before_send', 'awaiting_ack'):
+        assert plan and {x.id for x in published} <= plan.keep, controller.processed_data
+        # Exactly the same checks as after first publication. Never
+        # turn a transport into a resting ACK or authorize a new send.
+        controller.executors_info = [*published, level.executor.executor_info]
+        assert controller.spot_quote_retention().keep == plan.keep
+        controller.executors_info = published
+        assert plan.stages[level.executor.config.id] == case
+    else:
+        assert not plan or not plan.keep
+    assert guard.projection.status() == before
+    assert not controller.create_actions_proposal()
+    assert controller.executors_info is published
 
 
 async def depth_ladder(monkeypatch):

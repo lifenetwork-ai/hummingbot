@@ -261,6 +261,39 @@ def test_spot_sell_milestones_keep_scope_and_record_ws_evidence_before_http(monk
     assert 'private-' not in json.dumps(batch)
 
 
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_stopped_profile_retires_its_wait_without_crediting_the_next_open(monkeypatch, side):
+    now, records = [10_000_000_000], []
+    tracer = EngineDiagnostics(clock=lambda: now[0], emit=records.append)
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    config = SimpleNamespace(id='controller', connector_name='okx', runtime_config_managed=True,
+                             mm_session_id='session', trading_pair='LIFE-USDT', mm_generation=1)
+    scope = ('session', 'controller', 'LIFE-USDT', 1)
+    following = (*scope[:3], 2)
+    fill = f'quote.{side}_fill'
+    tracer.record_quote_marker(fill, 'last-fill', lane='old', controller=scope)
+    tracer.record_quote_marker(fill, 'other-fill', lane='new', controller=following)
+    now[0] += 42_000_000
+    diagnostic.observe_spot_quote_controller(config, 'stop')
+    diagnostic.observe_spot_quote_controller(config, 'stop')
+    # The recorder may surface a completion only after controller teardown.
+    tracer.record_quote_marker(fill, 'late-fill', lane='other-old', controller=scope)
+    tracer.record_quote_marker(f'quote.{side}_send', 'replacement', lane='new')
+    now[0] += 100_000_000
+    opened = tracer.record_quote_marker(f'quote.{side}_open', 'replacement')
+    assert opened['replaces'] == 'other-fill'
+    now[0] += 95_000_000_000
+    tracer._publish_slow_quotes(now[0])
+    assert not records
+    counts = tracer.snapshot()['quote_replacement'][side]
+    assert counts['completed'] == counts['retired'] == 1
+    assert counts['expired'] == 0
+    # A same-generation restart must observe new fills again.
+    diagnostic.observe_spot_quote_controller(config, 'start')
+    tracer.record_quote_marker(fill, 'restart-fill', lane='old', controller=scope)
+    assert tracer._quote_fills['old'][0] == 'restart-fill'
+
+
 def test_quote_milestones_bound_pending_state_and_do_not_link_stale_fills():
     now = [10_000_000_000]
     tracer = EngineDiagnostics(clock=lambda: now[0])
@@ -1183,3 +1216,42 @@ async def test_cancel_timing_separates_authority_and_transport_without_sampling_
     assert not tracer._order_dispatch_samples
     assert not tracer.snapshot()['submission_recent']
     assert len(throttle._task_logs) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['shutdown.proof_before', 'shutdown.proof_after'])
+async def test_checkpoint_separates_peak_read_wait_from_response_time(monkeypatch, phase):
+    from hummingbot.connector.exchange.okx import okx_constants as okx
+    from hummingbot.core.api_throttler.async_throttler import AsyncThrottler
+    from hummingbot.core.web_assistant.rest_assistant import RESTAssistant
+
+    now = [1_000_000_000]
+    tracer = EngineDiagnostics(clock=lambda: now[0])
+    monkeypatch.setattr(diagnostic, '_ACTIVE', tracer)
+    throttle = AsyncThrottler(okx.RATE_LIMITS)
+
+    async def send(request):
+        now[0] += 125_000_000
+        return SimpleNamespace(status=200)
+
+    rest = RESTAssistant(SimpleNamespace(call=send), throttle)
+
+    async def read(limit, wait_ms):
+        async with throttle._lock:
+            task = asyncio.create_task(rest.execute_request_and_get_response(
+                'https://example.invalid/' + limit.split('/')[-1], limit, method=RESTMethod.GET, is_auth_required=True))
+            await asyncio.sleep(0)
+            now[0] += wait_ms * 1_000_000
+        assert (await task).status == 200
+
+    with tracer.span(phase):
+        await read(okx.OKX_ORDER_DETAILS_LIMIT_ID, 1050)
+        await read(okx.OKX_ORDER_DETAILS_LIMIT_ID, 12)
+        await read(okx.OKX_TRADE_FILLS_PATH, 45)
+        await read(okx.OKX_BALANCE_PATH, 30)
+    row, = tracer.snapshot()['shutdown_recent']
+    assert row['status_reads'] == 2 and row['fill_reads'] == 1
+    assert row['status_throttle_max_ms'] == 1050 and row['fill_throttle_max_ms'] == 45
+    assert row['status_response_max_ms'] == row['fill_response_max_ms'] == 125
+    assert not tracer.snapshot()['submission_recent']
+    assert 'example.invalid' not in json.dumps(row)

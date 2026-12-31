@@ -18,7 +18,7 @@ from hummingbot.connector.okx_account_observations import (
     currency_after_snapshot,
     delayed_usdt_mark,
     live_account_identity,
-    pending_sell_mark,
+    pending_spot_fill,
     request_wallet_recheck,
     resting_spot_cover,
     shared_account_identity,
@@ -549,9 +549,12 @@ class BalanceVerifier:
             # committed ladder again, including fees, even between controller ticks.
             free = quote._retention_floor(hold)
         overlap = faults['USDT'].signed_overlap if 'USDT' in faults else None
-        pending_fill = (overlap is not None and bool(overlap.fill_checks)
-                        or failure is None and pending_sell_mark(connector, faults, handoff))
-        require_peer_ack = base_overlap is not None or overlap is not None and overlap.require_peer_ack
+        private_fill = failure is None and pending_spot_fill(connector, faults, handoff)
+        pending_fill = private_fill or overlap is not None and bool(overlap.fill_checks)
+        private_buy = private_fill and handoff.base_credit > 0
+        if private_buy:
+            resting_basis = 'fill'
+        require_peer_ack = private_buy or base_overlap is not None or overlap is not None and overlap.require_peer_ack
         if base_overlap is not None:
             # A disputed base is never spendable. Only existing, individually
             # acknowledged peers can rely on both full debit floors.

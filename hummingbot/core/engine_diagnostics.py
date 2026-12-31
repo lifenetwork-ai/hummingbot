@@ -234,6 +234,53 @@ async def timed_submission_lock(lock, field):
             yield
 
 
+def shutdown_read_lock(lock, limit_id):
+    """Measure overlapping OKX GETs on the existing checkpoint span only."""
+    tracer = _ACTIVE
+    if tracer is None or (parent := _PARENT.get()) is None:
+        return lock
+    try:
+        with tracer.lock:
+            if tracer.active.get(parent, {}).get('operation') not in ('shutdown.proof_before', 'shutdown.proof_after'):
+                return lock
+        from hummingbot.connector.exchange.okx import okx_constants as okx
+        if limit_id == okx.OKX_ORDER_DETAILS_LIMIT_ID:
+            kind = 'status'
+        elif limit_id in (okx.OKX_TRADE_FILLS_PATH, okx.OKX_TRADE_FILLS_HISTORY_PATH):
+            kind = 'fill'
+        else:
+            return lock
+        return _timed_shutdown_read(lock, tracer, parent, kind, tracer.clock())
+    except Exception:
+        return lock
+
+
+@asynccontextmanager
+async def _timed_shutdown_read(lock, tracer, parent, kind, started):
+    async with lock:
+        try:
+            acquired = tracer.clock()
+        except Exception:
+            acquired = None
+        try:
+            yield
+        finally:
+            # Concurrent requests overlap. A sum would overstate wall time.
+            if acquired is not None:
+                try:
+                    ended = tracer.clock()
+                    with tracer.lock:
+                        row = tracer.active.get(parent)
+                        if row is not None:
+                            count = f'{kind}_reads'
+                            row[count] = row.get(count, 0) + 1
+                            for name, elapsed in (('throttle', acquired - started), ('response', ended - acquired)):
+                                field = f'{kind}_{name}_max_ms'
+                                row[field] = max(row.get(field, 0), round(elapsed / 1e6, 3))
+                except Exception:
+                    pass  # Diagnostics must never replace a venue error or cancellation.
+
+
 class RecorderWriteTiming:
     """Owner-loop history of actual holds on one recorder's write slot."""
 
@@ -515,7 +562,8 @@ def observe_spot_quote_controller(config, stage, *, level_id=None, reason=None):
     tracer = _ACTIVE
     if tracer is not None:
         try:
-            if not tracer._quote_fills or config.connector_name != 'okx' or not config.runtime_config_managed:
+            if ((not tracer._quote_fills and stage not in ('start', 'stop'))
+                    or config.connector_name != 'okx' or not config.runtime_config_managed):
                 return
             controller = (config.mm_session_id, config.id, config.trading_pair, config.mm_generation)
             lane = _quote_level_key(controller, level_id) if level_id is not None else None
@@ -762,9 +810,10 @@ class EngineDiagnostics:
         self._quote_fills, self._quote_sends = {}, {}
         self._committed_fills = {}
         self._recent_quote_fills = {}
+        self._retired_quote_scopes = {}
         self._quote_attempts = {}
         self._quote_samples = {side: deque(maxlen=_LATENCY_SAMPLE_LIMIT) for side in _QUOTE_SIDES}
-        self._quote_counts = {side: dict(completed=0, expired=0, superseded=0, evicted=0, unlinked_open=0)
+        self._quote_counts = {side: dict(completed=0, expired=0, superseded=0, evicted=0, unlinked_open=0, retired=0)
                               for side in _QUOTE_SIDES}
         self._slow_quotes = {side: deque(maxlen=8) for side in _QUOTE_SIDES}
         self._dropped_slow_quotes = dict.fromkeys(_QUOTE_SIDES, 0)
@@ -906,6 +955,20 @@ class EngineDiagnostics:
         now = self.clock()
         with self.lock:
             if self._closed:
+                return
+            if stage == 'start':
+                self._retired_quote_scopes.pop(controller, None)
+                return
+            if stage == 'stop':
+                # Replacement belongs to this exact controller generation.
+                # A late recorder callback must not reopen a retired lane.
+                if controller not in self._retired_quote_scopes and len(self._retired_quote_scopes) >= _QUOTE_LIMIT:
+                    del self._retired_quote_scopes[next(iter(self._retired_quote_scopes))]
+                self._retired_quote_scopes[controller] = now
+                for key, (_, _, timings, scope) in list(self._quote_fills.items()):
+                    if scope == controller:
+                        del self._quote_fills[key]
+                        self._quote_counts[timings['side']]['retired'] += 1
                 return
             fills = self._quote_fills.values() if lane is None else (self._quote_fills.get(lane),)
             for fill in fills:
@@ -1070,6 +1133,8 @@ class EngineDiagnostics:
             if stage == 'fill':
                 # The first OPEN consumes the lane, not the identity. A late
                 # completion must not start a new clock or replace a newer fill.
+                if controller in self._retired_quote_scopes:
+                    return None
                 previous = self._quote_fills.get(lane)
                 seen = self._recent_quote_fills.get(order)
                 if (previous and previous[0] == order) or (seen is not None and now - seen <= _QUOTE_LINK_TTL_NS):

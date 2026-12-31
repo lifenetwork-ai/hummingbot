@@ -215,6 +215,75 @@ async def test_intermediate_private_rows_cannot_restore_cover_or_restart_the_dea
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'mark', 'allocation', 'missing_ack', 'missing_receipt', 'short', 'short_then_echo', 'unknown_check',
+    'newer_fill', 'no_waiter', 'inventory', 'expired', 'pending_cancel', 'other_asset', 'owner_lost',
+])
+async def test_private_usdt_during_buy_handoff_keeps_only_proven_peers(monkeypatch, case, caplog):
+    # A full BUY followed by a disputed private allocation precedes the
+    # signed poll. All original debits (including the fill) still count.
+    state, guard, _, now, _, _ = await wallet_mark_with_fills(
+        monkeypatch, TradeType.BUY, 'private_mark', buys=10, full_ladder=True)
+    acknowledge_ladder(state, guard)
+    if case != 'missing_receipt':
+        record_pending_buy_fill(state, guard)
+    c, connector = state.controller, state.connector
+    if case == 'missing_ack':
+        del state.levels[1].order._spot_wallet_ack
+    elif case == 'pending_cancel':
+        state.levels[1].order.current_state = OrderState.PENDING_CANCEL
+    elif case == 'inventory':
+        c.config.max_base_inventory = Decimal('1000.95')
+    elif case == 'unknown_check':
+        connector._pending_fill_checks.add((now, None))
+    elif case == 'newer_fill':
+        connector._pending_fill_checks.add((now + 1, ('BTC-USDT', TradeType.BUY, 1002)))
+    elif case == 'no_waiter':
+        connector._pending_fill_checks.clear()
+        connector._fill_confirmation_pending = False
+    elif case == 'owner_lost':
+        guard.owner.lost = True
+    elif case == 'expired':
+        use_wallet_clock(monkeypatch, lambda: now + 300_000_000)
+    elif case == 'other_asset':
+        await state.dispute(frame_offset=270, frozenBal='50')
+    elif case in ('allocation', 'short', 'short_then_echo'):
+        # 99.5 covers principal but cannot pay all fees.
+        free = '9850' if case == 'allocation' else '99.5'
+        row = dict(state.rows[1], availBal=free, availEq=free, frozenBal='100')
+        await private_account_update(state.wallet, dict(uTime=str(state.stamp + 270), details=[row]))
+        if case == 'short_then_echo':
+            echo = dict(state.rows[1], eq='10002')
+            await private_account_update(state.wallet, dict(uTime=str(state.stamp + 280), details=[echo]))
+        state.sync()
+
+    before = guard.projection.status(), set(guard.terminal_pending), set(connector._pending_fill_checks)
+    c.executors_info = [x.executor.executor_info for x in state.levels]
+    plan = c.spot_quote_retention()
+    kept = plan.keep if plan else set()
+    buys = {x.executor.config.id for x in state.levels[:10]}
+    if case in ('mark', 'allocation', 'missing_ack'):
+        start = 2 if case == 'missing_ack' else 1
+        assert kept == {x.executor.config.id for x in state.levels[start:]}, c.processed_data
+        assert plan.resting_basis == 'fill'
+        assert now < plan.deadline_ns <= now + 300_000_000
+        connector.wallet_evidence = state.wallet.wallet_evidence
+        caplog.set_level('INFO')
+        actions = await state.run()
+        assert all(isinstance(action, StopExecutorAction) for action in actions)
+        assert {action.executor_id for action in actions} == {x.executor.config.id for x in state.levels[:start]}
+        record, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_resting_fill']
+        assert (record.wallet_retained_buy_peers, record.wallet_retained_sell_peers) == (10 - start, 10)
+        assert not balance_trusted(state.wallet, 'USDT')
+        use_wallet_clock(monkeypatch, lambda: plan.deadline_ns)
+        assert not c.spot_quote_retention()
+    else:
+        assert not kept & buys, case
+    assert not c.create_actions_proposal()
+    assert before == (guard.projection.status(), set(guard.terminal_pending), set(connector._pending_fill_checks))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['funded', 'base_short', 'quote_short', 'missing_ack', 'expiry'])
 async def test_private_mark_during_sell_handoff_charges_the_debit_and_excludes_proceeds(monkeypatch, case):
     state, guard, _, now, _, _ = await wallet_mark_with_fills(

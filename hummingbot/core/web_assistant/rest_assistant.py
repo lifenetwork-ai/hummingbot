@@ -11,6 +11,7 @@ from hummingbot.core.api_throttler.async_throttler_base import AsyncThrottlerBas
 from hummingbot.core.engine_diagnostics import (
     observe_spot_quote_dispatch,
     observe_spot_quote_response,
+    shutdown_read_lock,
     spot_transport_scope,
     submission_timing,
     timed_submission_lock,
@@ -108,7 +109,13 @@ class RESTAssistant:
         trace_order = request.is_okx_order_submission
         wait_field = 'throttle_wait_ms' if trace_order else 'cancel_throttle_ms'
         trace_wait = trace_order or request.is_okx_order_cancellation
-        async with timed_submission_lock(reservation, wait_field) if trace_wait else reservation:
+        if trace_wait:
+            wait = timed_submission_lock(reservation, wait_field)
+        elif method is RESTMethod.GET and is_auth_required:
+            wait = shutdown_read_lock(reservation, throttler_limit_id)
+        else:
+            wait = reservation
+        async with wait:
             if trace_order:
                 response = await self.call(request=request, timeout=timeout, reservation=reservation)
             else:

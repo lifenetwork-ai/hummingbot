@@ -569,3 +569,18 @@ async def test_proven_unsent_entry_reproposes_only_after_wallet_and_session_are_
         state.strategy.buy.assert_not_called()
         state.strategy.sell.assert_not_called()
         state.recorder.checkpoint_held_positions.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+async def test_controller_shutdown_ends_replacement_wait_before_wallet_confirmation(monkeypatch, side):
+    tracer = EngineDiagnostics()
+    monkeypatch.setattr(engine_diagnostics, '_ACTIVE', tracer)
+    async with replay(monkeypatch, side) as state:
+        lane, direction = engine_diagnostics._spot_quote_lane(state.executor.config)
+        complete(state)
+        await eventually(lambda: lane in tracer._quote_fills, timeout=5)
+        assert not state.creates
+    assert lane not in tracer._quote_fills
+    assert tracer.snapshot()['quote_replacement'][direction]['retired'] == 1
+    assert not state.creates

@@ -826,12 +826,20 @@ def delayed_usdt_mark(connector, faults):
             and _cash_gap_match(snapshot, 'USDT', split[1]) is False)
 
 
-def pending_sell_mark(connector, faults, handoff):
-    """A private USDT valuation may overlap a fully scoped SELL while the signed read runs."""
-    if not handoff or not handoff.quote_credit or faults.keys() != {'USDT'}:
+def pending_spot_fill(connector, faults, handoff):
+    """Bind a private USDT dispute to a proved fill while the signed poll is pending."""
+    if not handoff or faults.keys() != {'USDT'}:
         return False
     fault = faults['USDT']
-    if not fault.usdt_mark_only or handoff.latest_ns > fault.received_ns:
+    if fault.signed_overlap or handoff.latest_ns > fault.received_ns:
+        return False
+    if handoff.base_credit:
+        # A BUY must precede the original dispute and still be charged
+        # against the minimum free USDT seen throughout the episode.
+        if (not fault.cash_hold or not fault.retention_started_ns or handoff.latest_ns > fault.retention_started_ns
+                or not 0 < fault.private_conflict.event_ms - fault.retention_snapshot.venue_ms <= WALLET_CLOCK_TOLERANCE_MS):
+            return False
+    elif not handoff.quote_credit or not fault.usdt_mark_only:
         return False
     checks = _spot_fill_checks(connector)
     return bool(checks) and checks <= handoff.checks
