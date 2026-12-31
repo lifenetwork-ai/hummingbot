@@ -529,9 +529,9 @@ class BalanceVerifier:
         hold = None if quote.trusted else faults['USDT'].cash_hold
         # Do not clear the clock failure. Pending requests and transports
         # still require a newer frame, even with independent cash cover.
-        check_buy_cover = failure is None or (
-            failure == 'frame_not_newer' and settled_buys and buy_notional > 0
-            and delayed_usdt_mark(connector, faults))
+        delayed = (failure == 'frame_not_newer' and (settled_buys or handoff is not None)
+                   and buy_notional > 0 and delayed_usdt_mark(connector, faults, handoff=handoff))
+        check_buy_cover = failure is None or delayed
         free = None
         if quote.trusted:
             if inventory_time is not None:
@@ -549,12 +549,14 @@ class BalanceVerifier:
             # committed ladder again, including fees, even between controller ticks.
             free = quote._retention_floor(hold)
         overlap = faults['USDT'].signed_overlap if 'USDT' in faults else None
-        private_fill = failure is None and pending_spot_fill(connector, faults, handoff)
+        delayed_fill = delayed and handoff is not None
+        private_fill = delayed_fill or (failure is None and pending_spot_fill(connector, faults, handoff))
         pending_fill = private_fill or overlap is not None and bool(overlap.fill_checks)
-        private_buy = private_fill and handoff.base_credit > 0
-        if private_buy:
+        acknowledged_fill = (delayed_fill or (private_fill and handoff.base_credit > 0)
+                             or (pending_fill and overlap is not None and overlap.latest_tie is not None))
+        if acknowledged_fill:
             resting_basis = 'fill'
-        require_peer_ack = private_buy or base_overlap is not None or overlap is not None and overlap.require_peer_ack
+        require_peer_ack = acknowledged_fill or base_overlap is not None or overlap is not None and overlap.require_peer_ack
         if base_overlap is not None:
             # A disputed base is never spendable. Only existing, individually
             # acknowledged peers can rely on both full debit floors.

@@ -472,3 +472,173 @@ async def test_signed_quote_echo_during_private_tie_keeps_only_acknowledged_debi
         now += 10_000_000
         await read_wallet(wallet, native + 150, state.rows[0], signed)
         assert fault.signed_confirmation.is_set() and balance_trusted(wallet, 'USDT')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', [
+    'echo', 'valuation', 'repeat', 'low_then_high', 'lost_ack', 'expired', 'late_fill', 'changed_fence',
+    'cash', 'available', 'bad_split', 'older', 'future', 'unproved', 'owner', 'missing_frozen',
+])
+async def test_private_tie_during_signed_fill_overlap_only_constrains_resting_peers(monkeypatch, side, case):
+    # Demo 00646. A private USDT row follows a disputed signed poll 17 ms
+    # later, while the original execution still awaits confirmation.
+    state, guard, _, now, _, signed = await wallet_mark_with_fills(
+        monkeypatch, side, case, buys=10, full_ladder=True)
+    wallet, controller = state.wallet, state.controller
+    acknowledge_ladder(state, guard)
+    if side == TradeType.BUY:
+        record_pending_buy_fill(state, guard)
+    original = wallet.balance_faults['USDT']
+    assert original.signed_overlap.fill_checks
+    before = guard.projection.status(), set(guard.terminal_pending), set(wallet._pending_fill_checks)
+    now += 12_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    row = dict(signed)
+    if case in ('valuation', 'repeat'):
+        row.update(eq='9998', frozenBal='97')
+    elif case == 'low_then_high':
+        row.update(availEq='100')
+    elif case == 'cash':
+        row.update(cashBal='9999')
+    elif case == 'available':
+        row.update(availBal='9899')
+    elif case == 'bad_split':
+        row.update(frozenBal='101')
+    elif case == 'missing_frozen':
+        del row['frozenBal']
+    elif case == 'lost_ack':
+        del state.levels[1].order._spot_wallet_ack
+    elif case == 'owner':
+        guard.owner.generation += 1
+    stamp = original.account_ms + {'older': -1, 'future': 60000}.get(case, 17)
+    frame = dict(uTime=str(stamp), details=[row])
+    await private_account_update(wallet, frame)
+    if case == 'repeat':
+        await private_account_update(wallet, frame)
+    elif case == 'low_then_high':
+        await private_account_update(wallet, dict(uTime=str(stamp + 1), details=[signed]))
+    elif case == 'expired':
+        now = original.retention_deadline_ns
+    elif case == 'late_fill':
+        wallet.request_fill_confirmation(now, scope=('BTC-USDT', side, 1002))
+    state.sync()
+    controller.executors_info = [x.executor.executor_info for x in state.levels]
+    plan = controller.spot_quote_retention()
+    expected = set()
+    if case in ('echo', 'valuation', 'repeat', 'lost_ack', 'low_then_high'):
+        expected = {x.executor.config.id for x in state.levels if not x.order.order_fills
+                    and not (case == 'low_then_high' and x.order.trade_type == TradeType.BUY)}
+        if case == 'lost_ack':
+            expected.remove(state.levels[1].executor.config.id)
+        assert plan and now < plan.deadline_ns <= original.retention_deadline_ns, controller.processed_data
+        assert wallet.balance_faults['USDT'].account_ms >= stamp
+    assert (plan.keep if plan else set()) == expected, controller.processed_data
+    assert not balance_trusted(wallet, 'USDT') and not original.signed_confirmation.is_set()
+    assert not controller.create_actions_proposal()
+    assert before[:2] == (guard.projection.status(), set(guard.terminal_pending))
+    assert before[2] <= wallet._pending_fill_checks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['two_fills', 'stale_read', 'intervening_debit', 'fresh_read'])
+async def test_sell_fill_tie_fences_inflight_read_and_never_renews_keep(monkeypatch, case, caplog):
+    state, guard, _, now, base, signed = await wallet_mark_with_fills(
+        monkeypatch, TradeType.SELL, 'two_fills', buys=10, full_ladder=True)
+    acknowledge_ladder(state, guard)
+    wallet, controller, connector = state.wallet, state.controller, state.connector
+    connector.wallet_evidence = wallet.wallet_evidence
+    caplog.set_level('INFO')
+    first = wallet.balance_faults['USDT']
+    assert len(first.signed_overlap.fill_checks) == 2
+    initial = guard.projection.status()
+    use_wallet_clock(monkeypatch, lambda: now)
+    now += 5_000_000
+    stamp = first.account_ms
+
+    async def poll_in_progress(**kwargs):
+        nonlocal now
+        now += 7_000_000
+        mark = dict(signed, eq='9998', frozenBal='97')
+        if case == 'intervening_debit':
+            await private_account_update(wallet, dict(uTime=str(stamp + 12), details=[dict(mark, cashBal='9999')]))
+        await private_account_update(wallet, dict(uTime=str(stamp + 17), details=[mark]))
+        state.sync()
+        connector._fill_confirmation_pending = wallet._fill_confirmation_pending
+        connector._reading_fill_checks = wallet._reading_fill_checks
+        assert not pending_wallet_rechecks(wallet, 'BTC-USDT')
+        assert pending_wallet_rechecks(wallet, 'BTC-USDT', for_retention=True) == (first.signed_confirmation,)
+        stops = await state.run()
+        expected = state.levels if case == 'intervening_debit' else [x for x in state.levels if x.order.order_fills]
+        assert {a.executor_id for a in stops} == {x.executor.config.id for x in expected}, controller.processed_data
+        assert not controller.create_actions_proposal()
+        if case != 'intervening_debit':
+            record, = [r for r in caplog.records if getattr(r, 'reason_code', None) == 'wallet_private_tie']
+            assert record.wallet_overlap_retention and record.wallet_overlap_fill_checks == 2
+            kept, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_resting_fill']
+            assert (kept.wallet_retained_buy_peers, kept.wallet_retained_sell_peers) == (10, 8)
+            assert wallet.balance_faults['USDT'].retention_deadline_ns == first.retention_deadline_ns
+        return dict(code='0', data=[dict(uTime=str(stamp + (10 if case == 'stale_read' else 30)), details=[base, signed])])
+
+    wallet._api_get = poll_in_progress
+    await wallet._update_balances()
+    assert not balance_trusted(wallet, 'USDT') and not first.signed_confirmation.is_set()
+    assert guard.projection.status() == initial
+    if case == 'fresh_read':
+        now += 20_000_000
+        await read_wallet(wallet, stamp + 100, base, signed)
+        assert balance_trusted(wallet, 'USDT') and first.signed_confirmation.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.SELL, TradeType.BUY])
+@pytest.mark.parametrize('case', [
+    'funded', 'short', 'lost_ack', 'extra_check', 'no_check', 'missing_receipt', 'expired', 'changed_cash', 'shared',
+    'predates_fill',
+])
+async def test_delayed_usdt_valuation_during_proven_fill_never_spends_incoming_credit(monkeypatch, side, case):
+    # Demo 00646. WS trails the REST envelope by 85 ms at the same currency clock.
+    # 105 covers the BUYs only if we count the pending SELL proceeds.
+    short = '105' if side == TradeType.SELL else '99.5'
+    state, guard, _, now, _, signed = await wallet_mark_with_fills(
+        monkeypatch, side, 'predates_fill' if case == 'predates_fill' else 'delayed_mark',
+        buys=10, full_ladder=True, quote_free=short if case == 'short' else '9900')
+    acknowledge_ladder(state, guard)
+    wallet, connector, controller = state.wallet, state.connector, state.controller
+    fault = wallet.balance_faults['USDT']
+    assert fault.usdt_mark_only and fault.account_ms - fault.private_conflict.event_ms == 85
+    if side == TradeType.BUY and case != 'missing_receipt':
+        record_pending_buy_fill(state, guard)
+    if case == 'lost_ack':
+        del state.levels[1].order._spot_wallet_ack
+    elif case == 'extra_check':
+        connector._pending_fill_checks.add((now, None))
+    elif case == 'no_check':
+        connector._pending_fill_checks.clear()
+        connector._fill_confirmation_pending = False
+    elif case == 'missing_receipt' and side == TradeType.SELL:
+        state.levels[10].order._restored_fill_receipts_pending = True
+    elif case == 'expired':
+        use_wallet_clock(monkeypatch, lambda: fault.retention_deadline_ns)
+    elif case == 'changed_cash':
+        await private_account_update(wallet, dict(uTime=str(fault.account_ms - 1), details=[dict(signed, cashBal='9999')]))
+        state.sync()
+    elif case == 'shared':
+        guard.owner.connectors['okx_perpetual'] = object()
+    before = guard.projection.status(), set(guard.terminal_pending), set(connector._pending_fill_checks)
+    controller.executors_info = [x.executor.executor_info for x in state.levels]
+    plan = controller.spot_quote_retention()
+    kept = plan.keep if plan else set()
+    buys = {x.executor.config.id for x in state.levels[:10]}
+    if case in ('funded', 'lost_ack'):
+        expected = {x.executor.config.id for x in state.levels if not x.order.order_fills}
+        if case == 'lost_ack':
+            expected.remove(state.levels[1].executor.config.id)
+        assert kept == expected, controller.processed_data
+        assert now < plan.deadline_ns <= fault.retention_deadline_ns
+        assert plan.resting_basis == 'fill'
+        assert controller.prepare_entry_order(state.levels[2].executor.config) is None
+    else:
+        assert not kept & buys
+    assert not controller.create_actions_proposal() and not balance_trusted(wallet, 'USDT')
+    assert before == (guard.projection.status(), set(guard.terminal_pending), set(connector._pending_fill_checks))

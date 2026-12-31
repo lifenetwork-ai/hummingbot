@@ -1422,7 +1422,18 @@ async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free=
         now += 5_000_000
         return dict(code='0', data=[dict(uTime=str(native + 100), details=[base, signed])])
 
-    if case == 'private_mark':
+    if case in ('delayed_mark', 'predates_fill'):
+        # Receive the execution after the signed snapshot, then a trailing
+        # WS valuation for that same currency clock.
+        native = 1000999 if case == 'predates_fill' else 1001000
+        monkeypatch.setattr(time, 'time', lambda: (native + 200) / 1000)
+        signed.update(uTime=str(native))
+        base = dict(base, uTime=str(native))
+        await read_wallet(wallet, native + 177, base, signed)
+        record_fills()
+        now += 5_000_000
+        await private_account_update(wallet, dict(uTime=str(native + 92), details=[dict(signed, eq='10000', frozenBal='99')]))
+    elif case == 'private_mark':
         mark = dict(state.rows[1], eq='10001')
         await private_account_update(wallet, dict(uTime=str(native + 50), details=[mark]))
     else:
