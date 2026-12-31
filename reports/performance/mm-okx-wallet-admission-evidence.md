@@ -933,3 +933,49 @@ Local checks passed 8,817 targeted tests, 217 distinct PostgreSQL cases
 across overlapping runs, 2,048 lifecycle sequences and offline
 `rolling-refresh`, `inventory-skew` and `spot-outflow` on the same image.
 Full release validation and post-deployment observation remain open.
+
+## 2026-12-31 · Repeated Spot withdrawals on Demo 00644-btj
+
+In the hour ending around 04:31 UTC, 14 of 25 withdrawal observations
+covering at least seven orders had another withdrawal within 2.1 seconds.
+The controller requested ten SELL stops at 03:37:25.799 and ten BUY plus
+three SELL stops 668 ms later. Its next comparable pair of withdrawals at
+03:38:35.498 was 622 ms apart. Stop requests include orders that can fill
+or fail before a cancel reaches OKX. Two slow single cancels took 1,564
+and 1,634 ms, including 1,456 and 1,537 ms in the local throttler.
+
+The [OKX single cancel limit](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-cancel-order)
+is 60 requests per two seconds per user and instrument for Spot. The
+connector now allows 40 across instruments before applying the configured
+rate share. Placement and signed balance reads keep their prior limits.
+The [managed controller](../../controllers/market_making/life_mm.py)
+paces optional depth once ten cancels consume half the ordinary allowance
+at full share. It preserves the first admitted quote on a missing side
+and eligible fill replacements. After one second without a new cancel,
+additional levels can use remaining capacity. The hint reserves no slots.
+Mandatory stops, wallet checks and terminal proof remain in force.
+
+### Local comparison against 4cdcc8642
+
+The [clocked regression cases](../../test/hummingbot/strategy_v2/controllers/test_spot_cancel_pressure.py)
+exercise controller proposals, executor reports and the OKX throttler.
+A paired replay used 100 ms synthetic acknowledgements, a single signed
+wallet fixture and mocked OKX transport. The first run requested a second
+withdrawal at 600 ms. A separate uninterrupted run measured the last ACK.
+Times below are simulated. The local queue wait advances to the first
+millisecond beyond the 2.1 second window including the safety margin.
+
+| Initial state | New orders before second withdrawal | Second cancel requests | Last cancel waiting for a slot | Last ACK without second withdrawal |
+| --- | ---: | ---: | ---: | ---: |
+| Cold, no cancels | 20 → 20 | 20 → 20 | 0 → 0 ms | 500 → 500 ms |
+| 10 BUYs retained, 10 recent cancels | 10 → 1 | 20 → 11 | 1,501 → 0 ms | 300 → 1,300 ms |
+| Empty, 16 recent cancels | 20 → 4 | 20 → 4 | 1,501 → 0 ms | 500 → 1,400 ms |
+| Empty, 20 recent cancels | 20 → 2 | 20 → 2 | 1,501 → 0 ms | 500 → 1,500 ms |
+
+Both versions reached two sides at 100 ms and held them for 500 of the
+first 600 ms. Each used one simulated balance GET. A separate run with
+nine recent cancels and ten BUYs still working kept all ten replacement
+SELLs and eliminated the modeled queue wait. Recheck actual signed reads
+per fill, cancel wait, full depth and two-sided coverage together in
+matched Demo windows. The replay cannot establish production coverage
+or predict how often a wallet dispute will occur.

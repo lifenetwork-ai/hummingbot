@@ -66,6 +66,21 @@ class AsyncThrottlerUnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             preview.has_capacity_for(0)
 
+    def test_capacity_snapshot_matches_weighted_preview_at_expiry_without_mutation(self):
+        self.assertIsNone(self.throttler.execute_task('unknown').capacity_snapshot())
+        context = self.throttler.execute_task(TEST_WEIGHTED_TASK_1_ID)
+        pool, _ = self.throttler.get_related_limits(TEST_WEIGHTED_POOL_ID)
+        logs = [TaskLog(timestamp=100, rate_limit=pool, weight=1), TaskLog(timestamp=101, rate_limit=pool, weight=5)]
+        self.throttler._task_logs.extend(logs)
+        with patch.object(context, '_time') as clock:
+            for now, free, expiry in [(101, 0, 4.25), (105.25, 0, 0), (106, 1, .25), (107, 2, None)]:
+                clock.return_value = now
+                self.assertEqual((2, free, expiry, now - 101 if expiry is not None else None), context.capacity_snapshot())
+                self.assertFalse(context.has_capacity_for(free + 1))
+                if free:
+                    self.assertTrue(context.has_capacity_for(free))
+        self.assertEqual(logs, self.throttler._task_logs)
+
     def test_init_without_rate_limits_share_pct(self):
         self.assertEqual(0.1, self.throttler._retry_interval)
         self.assertEqual(5, len(self.throttler._rate_limits))

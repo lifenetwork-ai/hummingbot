@@ -108,7 +108,10 @@ RATE_LIMITS = [
     RateLimit(limit_id=OKX_OPEN_ORDERS_PATH, limit=20, time_interval=2),
     RateLimit(limit_id=OKX_ORDER_HISTORY_PATH, limit=40, time_interval=2),
     RateLimit(limit_id=OKX_ORDER_HISTORY_ARCHIVE_PATH, limit=20, time_interval=2),
-    RateLimit(limit_id=OKX_ORDER_CANCEL_PATH, limit=20, time_interval=2),
+    # OKX allows 60 single cancels per 2s per instrument, independent of
+    # placement. Allow two 20-order withdrawals, leaving venue headroom.
+    # https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-cancel-order
+    RateLimit(limit_id=OKX_ORDER_CANCEL_PATH, limit=40, time_interval=2),
     RateLimit(limit_id=OKX_BATCH_ORDER_CANCEL_PATH, limit=300, time_interval=2),
     RateLimit(limit_id=OKX_BALANCE_PATH, limit=10, time_interval=2),
     RateLimit(limit_id=OKX_ACCOUNT_CONFIG_PATH, limit=5, time_interval=2),

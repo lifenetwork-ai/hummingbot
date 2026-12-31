@@ -35,6 +35,7 @@ REASONS = {
     'candles_unavailable': 'Recent completed candles are unavailable. The configured fallback or wait policy applies.',
     'active_executor': 'An existing order task is handling this price level.',
     'cooldown': 'The configured cooldown is still active.',
+    'cancel_capacity_wait': 'Additional price levels are waiting for OKX cancellation capacity to recover.',
     'wallet_requote_wait': 'The controller is restoring price levels gradually after a balance recheck.',
     'entry_fill_pending': 'Waiting for the account balance or position to reflect a recent fill.',
     'account_balance_unavailable': 'Available account balances cannot be confirmed.',
@@ -88,7 +89,7 @@ def wait_diagnosis(observation, side, codes, *, proposal, fresh, previous, delta
         stage, source = 'trading_conditions', 'controller_observation'
     elif observation.get('awaiting_executor_report') is True:
         stage, source = 'executor_report', 'executor_event'
-    elif 'cooldown' in codes or 'wallet_requote_wait' in codes:
+    elif {'cooldown', 'wallet_requote_wait', 'cancel_capacity_wait'}.intersection(codes):
         stage, source = 'cooldown', 'controller_observation'
     elif 'active_executor' in codes:
         stage, source = 'executor_activity', 'controller_observation'
@@ -116,7 +117,9 @@ def wait_diagnosis(observation, side, codes, *, proposal, fresh, previous, delta
         else:
             action = 'Check the reported trading condition and service incidents; contact support if unresolved.'
     else:
-        action = REASONS['wallet_requote_wait'] if stage == 'cooldown' and 'wallet_requote_wait' in codes else guidance[stage]
+        action = guidance[stage]
+        if stage == 'cooldown':
+            action = next((REASONS[code] for code in ('cancel_capacity_wait', 'wallet_requote_wait') if code in codes), action)
     if stage not in ('trading_conditions', 'cooldown') and warning_seconds > 0 and seconds >= warning_seconds:
         action = 'Contact support with service incidents and order details; this observed wait exceeded the warning interval.'
     error = proposal.get('error_type') if fresh and 'proposal_evaluation_unavailable' in codes else None

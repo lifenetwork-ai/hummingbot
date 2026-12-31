@@ -1,7 +1,7 @@
 """Stable readiness reason codes shared by the MM controller and service."""
 
 PENDING_QUOTE_REASONS = frozenset({
-    'active_executor', 'cooldown', 'wallet_requote_wait', 'proposal_pending_confirmation',
+    'active_executor', 'cooldown', 'wallet_requote_wait', 'cancel_capacity_wait', 'proposal_pending_confirmation',
 })
 
 MARKET_DATA_WAITS = frozenset({

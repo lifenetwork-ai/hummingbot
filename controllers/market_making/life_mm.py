@@ -314,6 +314,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._spot_fill_priority = {}
         self._spot_entries = None
         self._spot_retention_entries = None
+        self._cancel_capacity_wake_ns = None
         self._quote_retention_deadline_ns = None
         self._last_resting_proof = None
         if self._executor_progress is not None:
@@ -1066,6 +1067,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._wallet_confirmations = ()
         if self._requote is not None:
             self._requote.wake_ns = None
+        self._cancel_capacity_wake_ns = None
         self._quote_retention_deadline_ns = None
         if self._executor_progress is not None:
             self._executor_progress.clear()
@@ -1113,6 +1115,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if self._executor_progress is None:
             return await super()._wait_for_control_tick()
         delay = self.update_interval
+        if self._cancel_capacity_wake_ns is not None:
+            delay = min(delay, max(0, (self._cancel_capacity_wake_ns - time.monotonic_ns()) / 1e9))
         if self._requote is not None and self._requote.wake_ns is not None:
             delay = min(delay, max(0, (self._requote.wake_ns - time.monotonic_ns()) / 1e9))
         guard = self._quote_guard
@@ -2360,10 +2364,42 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     entry = scheduled
             self._quote_reason('wallet_requote_wait', entry.side, level_id=entry.level_id)
 
+    def _pace_cancel_demand(self, actions, capacity, outstanding, covered):
+        """Hold discretionary levels, never a missing side or an admitted fill handoff."""
+        free, expiry = capacity
+        room = max(0, free - outstanding)
+        if room >= len(actions):
+            return actions
+        now = time.monotonic_ns()
+        rebuilding = self._requote is not None and self._requote.rebuilding(now)
+        priority = set()
+        for action in actions:
+            entry = action.executor_config
+            if (entry.side not in covered or self._has_fill_priority(entry, now)
+                    or (rebuilding and self._requote.is_handoff(entry))):
+                priority.add(entry.id)
+                covered.add(entry.side)
+        optional = max(0, room - len(priority))
+        ready = []
+        for action in actions:
+            entry = action.executor_config
+            if entry.id in priority:
+                ready.append(action)
+            elif optional:
+                ready.append(action)
+                optional -= 1
+            else:
+                self._quote_reason('cancel_capacity_wait', entry.side, level_id=entry.level_id)
+                # The throttler counts the exact boundary as still occupied.
+                self._cancel_capacity_wake_ns = now + int(expiry * 1e9) + 1_000_000
+        return ready
+
     def _stage_spot_depth(self, connector, actions):
         """Rebuild deferred levels from fresh inputs as the last batch opens."""
         pending = {TradeType.BUY: 0, TradeType.SELL: 0}
         pending_creates = {}
+        covered = set()
+        outstanding = 0
         for row in self.executors_info:
             if not row.is_active or row.status == RunnableStatus.SHUTTING_DOWN:
                 continue
@@ -2371,6 +2407,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             # The report immediately after executor creation can precede
             # place_open_order. Count that turn too, before a tracker ID exists.
             order = self._acknowledged_entry(connector, row.config, ids, include_pending=True)
+            # An executor without a tracker ID already holds its first slot.
+            # This is a pacing hint only, never evidence of a working order.
+            if order is not None or not _filled_entry(row):
+                outstanding += 1
+                if row.id not in self._stops_requested and (order is None or order.current_state != OrderState.PENDING_CANCEL):
+                    covered.add(row.config.side)
             if order is None or order.current_state in (OrderState.PENDING_CREATE, OrderState.PENDING_CANCEL):
                 pending[row.config.side] += 1
                 if (order is not None and order.current_state == OrderState.PENDING_CREATE
@@ -2395,15 +2437,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 and self._requote.follows_opening_pair(actions[0].executor_config, time.monotonic_ns(), pending_creates)):
             room = 1
 
-        if len(actions) <= room:
-            if not self._stops_requested:
-                self._spot_depth_limit = None
-            return actions
-        self._spot_depth_limit = limit
-        self._balance_spot_depth(actions, pending)
+        preview = getattr(connector, 'spot_cancel_slots', None)
+        capacity = preview() if room and callable(preview) else None
+        if len(actions) > room:
+            self._balance_spot_depth(actions, pending)
         # Order only admitted candidates within each side's existing slots.
         # Preserve nearest-price cap allocation, minimum inventory and BUY/SELL fairness.
-        if room and self._spot_fill_priority and self._inventory_floor is None:
+        if len(actions) > room and room and self._spot_fill_priority and self._inventory_floor is None:
             now = time.monotonic_ns()
             self._spot_fill_priority = {key: expiry for key, expiry in self._spot_fill_priority.items() if expiry > now}
             for side in {key[0] for key in self._spot_fill_priority}:
@@ -2415,7 +2455,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         for action in actions[room:]:
             entry = action.executor_config
             self._quote_reason('proposal_pending_confirmation', entry.side, level_id=entry.level_id)
-        return actions[:room]
+        ready = actions[:room]
+        if isinstance(capacity, tuple):
+            ready = self._pace_cancel_demand(ready, capacity, outstanding, covered)
+        if len(ready) < len(actions):
+            self._spot_depth_limit = limit
+        elif not self._stops_requested:
+            self._spot_depth_limit = None
+        return ready
 
     def _prioritize_missing_sides(self, connector, actions, remaining):
         """Keep retiring orders reserved and give each missing side a viable first level."""

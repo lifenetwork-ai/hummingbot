@@ -66,7 +66,7 @@ def test_missing_evidence_never_becomes_successful_eligible_time():
     assert value['measurement_ready'] is True
 
 
-@pytest.mark.parametrize('reason', [None, 'wallet_requote_wait'])
+@pytest.mark.parametrize('reason', [None, 'wallet_requote_wait', 'cancel_capacity_wait'])
 def test_pending_ack_is_missing_eligible_quotes_rather_than_a_guard_exception(reason):
     observer = LiquidityObserver()
     sample(observer, 1000, restriction=reason, quotes=False, pending=True)

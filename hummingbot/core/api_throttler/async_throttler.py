@@ -1,14 +1,20 @@
 import collections
 import time
 from decimal import Decimal
-from typing import List, Tuple
+from typing import NamedTuple, Optional
 
 from hummingbot.core.api_throttler.async_request_context_base import (
     MAX_CAPACITY_REACHED_WARNING_INTERVAL,
     AsyncRequestContextBase,
 )
 from hummingbot.core.api_throttler.async_throttler_base import AsyncThrottlerBase
-from hummingbot.core.api_throttler.data_types import RateLimit
+
+
+class RequestCapacity(NamedTuple):
+    total: int
+    free: int
+    next_expiry_seconds: Optional[float]
+    idle_seconds: Optional[float]
 
 
 class AsyncRequestContext(AsyncRequestContextBase):
@@ -26,29 +32,57 @@ class AsyncRequestContext(AsyncRequestContextBase):
             raise ValueError("A capacity preview needs at least one request")
         return self._within_capacity(requests, warn=False)
 
-    def _within_capacity(self, requests: int, *, warn: bool) -> bool:
-        if self._rate_limit is not None:
-            list_of_limits: List[Tuple[RateLimit, int]] = [(self._rate_limit,
-                                                            self._rate_limit.weight)] + self._related_limits
-            limit_id_to_task_log_map = collections.defaultdict(list)
-            for task in self._task_logs:
-                limit_id_to_task_log_map[task.rate_limit.limit_id].append(task)
-            now: float = self._time()
-            for rate_limit, weight in list_of_limits:
-                capacity_used: int = sum([task.weight
-                                          for task in limit_id_to_task_log_map[rate_limit.limit_id]
-                                          if
-                                          Decimal(str(now)) - Decimal(str(task.timestamp)) - Decimal(str(task.rate_limit.time_interval * self._safety_margin_pct)) <= task.rate_limit.time_interval])
+    def _usage(self, now: float, *, with_expiry=False):
+        if self._rate_limit is None:
+            return
+        by_limit = collections.defaultdict(list)
+        for task in self._task_logs:
+            by_limit[task.rate_limit.limit_id].append(task)
+        timestamp = Decimal(str(now))
+        for rule, weight in [(self._rate_limit, self._rate_limit.weight), *self._related_limits]:
+            used = 0
+            next_change = idle = None
+            for task in by_limit[rule.limit_id]:
+                interval = task.rate_limit.time_interval
+                elapsed = timestamp - Decimal(str(task.timestamp))
+                age = elapsed - Decimal(str(interval * self._safety_margin_pct))
+                if age <= interval:
+                    used += task.weight
+                    if with_expiry:
+                        if idle is None or elapsed < idle:
+                            idle = elapsed
+                        remaining = Decimal(interval) - age
+                        if next_change is None or remaining < next_change:
+                            next_change = remaining
+            yield rule, weight, used, next_change, idle
 
-                if capacity_used + requests * weight > rate_limit.limit:
-                    if warn and self._last_max_cap_warning_ts < now - MAX_CAPACITY_REACHED_WARNING_INTERVAL:
-                        msg = f"API rate limit on {rate_limit.limit_id} ({rate_limit.limit} calls per " \
-                              f"{rate_limit.time_interval}s) has almost reached. Limits used " \
-                              f"is {capacity_used} in the last " \
-                              f"{rate_limit.time_interval} seconds"
-                        self.logger().notify(msg)
-                        AsyncRequestContextBase._last_max_cap_warning_ts = now
-                    return False
+    def capacity_snapshot(self) -> Optional[RequestCapacity]:
+        """Preview the same weighted limits without acquiring, refunding or flushing any slots."""
+        total = free = next_change = idle = None
+        for rule, weight, used, remaining, elapsed in self._usage(self._time(), with_expiry=True):
+            size = int(rule.limit // weight)
+            slots = max(0, int((rule.limit - used) // weight))
+            total = size if total is None else min(total, size)
+            free = slots if free is None else min(free, slots)
+            if remaining is not None:
+                next_change = remaining if next_change is None else min(next_change, remaining)
+                idle = elapsed if idle is None else min(idle, elapsed)
+        if total is None:
+            return None
+        return RequestCapacity(total, free, float(next_change) if next_change is not None else None,
+                               float(idle) if idle is not None else None)
+
+    def _within_capacity(self, requests: int, *, warn: bool) -> bool:
+        now = self._time()
+        for rule, weight, used, _, _ in self._usage(now):
+            if used + requests * weight > rule.limit:
+                if warn and self._last_max_cap_warning_ts < now - MAX_CAPACITY_REACHED_WARNING_INTERVAL:
+                    msg = (f"API rate limit on {rule.limit_id} ({rule.limit} calls per "
+                           f"{rule.time_interval}s) has almost reached. Limits used "
+                           f"is {used} in the last {rule.time_interval} seconds")
+                    self.logger().notify(msg)
+                    AsyncRequestContextBase._last_max_cap_warning_ts = now
+                return False
         return True
 
     def _time(self):

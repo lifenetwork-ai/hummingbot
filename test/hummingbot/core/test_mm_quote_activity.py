@@ -50,11 +50,15 @@ def sample(observer, at, value, *, generation=1, owner=1, status='running', thre
                             warning_seconds=threshold)['markets']['spot']['quote_activity']
 
 
-def test_wallet_requote_wait_is_a_pending_cooldown():
-    value = observation(empty=True, reasons={'BUY': ['wallet_requote_wait']})
+@pytest.mark.parametrize('reason,detail', [
+    ('wallet_requote_wait', 'balance recheck'), ('cancel_capacity_wait', 'cancellation capacity'),
+])
+def test_requote_wait_is_a_pending_cooldown(reason, detail):
+    value = observation(empty=True, reasons={'BUY': [reason]})
     side = sample(LiquidityObserver(), 1000, value)['sides']['BUY']
     assert side['state'] == 'pending'
-    assert side['reason_codes'] == ['wallet_requote_wait']
+    assert side['reason_codes'] == [reason]
+    assert detail in side['diagnosis']['next_action']
     assert side['diagnosis']['stage'] == 'cooldown'
 
 

@@ -52,6 +52,7 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
     # Currency clocks can lag a fill. All levels share a short burst of
     # retries followed by one-second intervals while proof is outstanding.
     _fill_retry_delays = (.25,) * 4 + (1.0,) * 8
+    _cancel_burst_quiet_seconds = 1.0
 
     def __init__(self,
                  okx_api_key: str,
@@ -373,7 +374,28 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
                     delay = self.wallet_evidence.first_fill_retry_delay(self, fill_received_ns, delay)
                 self._fill_retry = loop.call_later(delay, self._retry_fill_confirmation, self._poll_notifier)
 
+    def spot_cancel_slots(self) -> Optional[Tuple[int, float]]:
+        """Hint for optional depth only. Small rolling refreshes keep their normal cadence."""
+        snapshot = self.throttler.execute_task(CONSTANTS.OKX_ORDER_CANCEL_PATH).capacity_snapshot()
+        if snapshot is None or snapshot.next_expiry_seconds is None:
+            return None
+        # Keep half the scaled allowance for an urgent second withdrawal.
+        # After a quiet second, reopen up to actual headroom even if earlier
+        # cancellations still count against the exchange window.
+        ordinary = snapshot.total // 2
+        used = snapshot.total - snapshot.free
+        if used * 2 < ordinary:
+            return None
+        quiet_in = self._cancel_burst_quiet_seconds - snapshot.idle_seconds
+        if quiet_in > 0:
+            return max(0, ordinary - used), min(quiet_in, snapshot.next_expiry_seconds)
+        if snapshot.free < ordinary:
+            return snapshot.free, snapshot.next_expiry_seconds
+        return None
+
     def can_refresh_spot_quotes(self) -> bool:
+        if self.spot_cancel_slots() is not None:
+            return False
         # A rolling cancel and its replacement can each trigger a signed
         # balance read. This scheduling hint never delays a wallet read.
         if not self.wallet_refresh_busy() and self.throttler.execute_task(CONSTANTS.OKX_BALANCE_PATH).has_capacity_for(2):
