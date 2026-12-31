@@ -1316,7 +1316,7 @@ def publish_peer_completion(state):
 
 
 async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free='9900', full_ladder=False,
-                                 base_free=None, fill_clocks=None):
+                                 base_free=None, fill_clocks=None, delivery=None):
     from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
 
     from hummingbot.core.data_type import in_flight_order
@@ -1422,7 +1422,38 @@ async def wallet_mark_with_fills(monkeypatch, side, case, *, buys=5, quote_free=
         now += 5_000_000
         return dict(code='0', data=[dict(uTime=str(native + 100), details=[base, signed])])
 
-    if case in ('delayed_mark', 'predates_fill'):
+    if delivery:
+        # Demo 00647. WS envelopes dated 103 ms and 4 ms before the
+        # signed response can be delivered on either side of that read.
+        native = 1000999 if case == 'earlier_currency' else 1001000
+        monkeypatch.setattr(time, 'time', lambda: (native + 200) / 1000)
+        signed.update(uTime=str(native))
+        base = dict(base, uTime=str(native))
+        changes = {'debit': dict(cashBal='9999'), 'short': dict(availEq='20'),
+                   'allocation': dict(availBal='9899'), 'excess': dict(frozenBal='101'),
+                   'limit': dict(availEq='9899')}
+        frames = {
+            'a': dict(uTime=str(native + 75), details=[dict(signed, eq='10000', frozenBal='99')]),
+            'b': dict(uTime=str(native + 174), details=[
+                {**signed, 'eq': '9998', 'frozenBal': '97', **changes.get(case, {})}]),
+        }
+        first, last = delivery.split('r')
+
+        async def deliver(sequence):
+            nonlocal now
+            for key in sequence:
+                now += 2_000_000
+                await private_account_update(wallet, frames[key])
+
+        async def overlapping_read(**kwargs):
+            record_fills()
+            await deliver(first)
+            return dict(code='0', data=[dict(uTime=str(native + 178), details=[base, signed])])
+
+        wallet._api_get = overlapping_read
+        await wallet._update_balances()
+        await deliver(last)
+    elif case in ('delayed_mark', 'predates_fill'):
         # Receive the execution after the signed snapshot, then a trailing
         # WS valuation for that same currency clock.
         native = 1000999 if case == 'predates_fill' else 1001000

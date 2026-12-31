@@ -979,3 +979,58 @@ SELLs and eliminated the modeled queue wait. Recheck actual signed reads
 per fill, cancel wait, full depth and two-sided coverage together in
 matched Demo windows. The replay cannot establish production coverage
 or predict how often a wallet dispute will occur.
+
+## 2026-12-31 · Late wallet valuations during a fill on Demo 00647-hwj
+
+Before the change, the window ending 10:45:16 UTC contained 25 BUY and
+63 SELL fills. Two-sided quotes covered 1,660.31 of 1,670.74 eligible
+seconds (99.38%) and 1,756.72 of 1,800 total seconds (97.60%). Eligibility
+was unknown for 129.26 seconds. These are separate measurements.
+
+At 10:37:26.916 UTC the signed read disputed a private USDT valuation
+during a BUY fill. The next private message arrived 3 ms later. Its
+envelope time preceded the signed envelope by 4 ms at the same currency
+timestamp. At 10:37:27.006 the controller reported
+`signed_evidence_changed` and requested 15 withdrawals. Order history
+showed nine BUY and five SELL cancellations in that second. The logs
+establish timing and counts. They cannot prove the cash cover of each
+order at the time.
+
+The [replay](../../test/hummingbot/strategy_v2/controllers/test_spot_resting_cover.py)
+uses synthetic balances with the two private envelopes at +75 and
++174 ms and the signed envelope at +178 ms relative to the currency
+clock. Before the change, all six delivery permutations withdrew every
+peer in the funded fixture. With one fill in a 20-order book, all six
+retain the 19 independently acknowledged peers for either fill side.
+Removing one peer ACK excludes that peer. Replays preserve the original
+deadline. New sends still need verified balances.
+
+### Post-deploy verification
+
+- [x] Exercise both fill sides, all six delivery orders, missing ACKs,
+  changed cash and free limits, inadequate cover, a changed fill set,
+  stale currency time, shared accounts, expiry and a later signed read.
+- [x] Run the local regression selection (6,888 passed), the 70-test
+  submission diagnostics suite including the mixed fast and slow sample,
+  2,048 OKX replay sequences, and 142 PostgreSQL tests from
+  `test_send_gate_progress.py` and `test_quote_activity.py`. The offline
+  `quote-guards` and `rolling-refresh` scenarios passed on one image.
+  The test selections overlap and cover a subset of CI.
+- [ ] Compare 24 hours of matched Demo activity with the baseline.
+  Separate owners, revisions and connector restarts. Count withdrawals
+  and completed cancellations separately. Investigate each mass
+  withdrawal and every gap over five seconds.
+- [ ] Check both coverage denominators, unknown time, signed reads per
+  fill, and healthy fill-to-durable-OPEN latency against the
+  [release criteria](../../docs/plans/MM_OKX_WALLET_ADMISSION_TDD_PLAN.md).
+  Keep the check open if the observation stream lacks linked evidence.
+
+Use deltas of `wallet_fill_keeps_total`, `wallet_fill_buy_peers_total`
+and `wallet_fill_sell_peers_total` on wallet rechecks within a connector
+lifetime. These count retention decisions and peers at the first decision
+per proof. A peer can appear in several decisions. They cannot establish
+how many cancellations were prevented. The `quote_replacement` summary
+on slow replacement warnings includes up to 1,024 recent completed links
+per side, including fast replacements. It is a process-local rolling
+sample. Use linked traces to classify healthy replacements and verify
+durable OPEN. Do not average warning percentiles.

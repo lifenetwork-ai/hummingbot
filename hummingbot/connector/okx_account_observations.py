@@ -49,6 +49,9 @@ class WalletReadMetrics:
     urgent_polls: int = 0
     open_peers_skipped: int = 0
     refresh_deferrals: int = 0
+    fill_keeps: int = 0
+    fill_buy_peers: int = 0
+    fill_sell_peers: int = 0
     fault_ns: int = 0
     last_confirmed_ns: dict[str, int] = field(default_factory=dict)
     started_ns: int | None = None
@@ -76,6 +79,9 @@ class WalletReadMetrics:
                     wallet_principal_sell_dispatch_total=self.principal_sell_dispatch,
                     wallet_cash_capped_marks_total=self.cash_capped_marks,
                     wallet_signed_surplus_marks_total=self.signed_surplus_marks,
+                    wallet_fill_keeps_total=self.fill_keeps,
+                    wallet_fill_buy_peers_total=self.fill_buy_peers,
+                    wallet_fill_sell_peers_total=self.fill_sell_peers,
                     wallet_urgent_polls_total=self.urgent_polls,
                     wallet_open_peers_skipped_total=self.open_peers_skipped,
                     wallet_refresh_deferrals_total=self.refresh_deferrals,
@@ -231,6 +237,9 @@ class _PrivateConflict(NamedTuple):
     def same_receipt(self, other):
         return (self.event_ms, self.native_ms, self.amounts) == (other.event_ms, other.native_ms, other.amounts)
 
+    def within_read(self, through_ms):
+        return self.native_ms < self.event_ms < through_ms and through_ms - self.event_ms <= WALLET_CLOCK_TOLERANCE_MS
+
     def follows_usdt_mark(self, previous):
         """Only valuation and frozen funds moved since the preceding disputed row."""
         before, after = dict(previous.amounts), dict(self.amounts)
@@ -302,6 +311,32 @@ class _SignedOverlap:
     read_ns: int
     delayed_mark: bool
     latest_tie: _PrivateConflict | None = field(default=None, repr=False)
+    delayed_fill: bool = False
+
+    def constrain_fill(self, connector, frame, through_ms):
+        """Fold a same-currency valuation into the minimum cover, independent of arrival order."""
+        if (not self.fill_checks or self.assets != {'USDT'} or connector.name != 'okx'
+                or frame.native_ms != self.native_ms or frame.event_ms <= self.native_ms
+                or not 0 < abs(frame.event_ms - through_ms) <= WALLET_CLOCK_TOLERANCE_MS):
+            return None
+        signed = dict(self.amounts)
+        delayed = frame.event_ms < through_ms
+        if delayed:
+            # Match the REST-first path. A delayed valuation cannot
+            # establish either free limit, even when the book fits both.
+            for evidence in (self.private_frame, frame):
+                if (not evidence or not evidence.within_read(through_ms)
+                        or _available_change(signed, dict(evidence.amounts)) != 'equity'):
+                    return None
+        row = dict(frame.amounts)
+        split = _cash_split_and_gap(connector, 'USDT', row)
+        if (_cash_hold_failure(connector, 'USDT', row, split=split, overlap=self)
+                or row['available_cash'] != signed['available_cash']):
+            return None
+        hold = _SpotCashHold.from_row(row, split[1], previous=self.hold)
+        if hold is None:
+            return None
+        return replace(self, hold=hold, require_peer_ack=True, latest_tie=frame, delayed_fill=self.delayed_fill or delayed)
 
 
 class _OverlapReview(NamedTuple):
@@ -335,6 +370,9 @@ class _BalanceFault(NamedTuple):
     signed_overlap: _SignedOverlap | None = None
     signed_mark_echo_ns: int | None = None
     availability_only: bool = False
+    # A tie during the GET clears spendable collateral immediately. Keep
+    # the preceding split only for validating both rows against that GET.
+    prior_frozen: tuple | None = None
 
     @property
     def retention_row(self):
@@ -382,26 +420,20 @@ class _BalanceFault(NamedTuple):
         snapshot = connector.balance_snapshot
         if (not overlap or not overlap.private_frame or not self.signed_dispute
                 or self.retention_snapshot is not snapshot or self.retention_read_ns is None
-                or frame.reason != 'wallet_private_tie' or frame.native_ms != overlap.native_ms
-                or frame.event_ms <= max(self.account_ms, snapshot.venue_ms, connector._wallet_frame_ms.get(asset, 0))):
+                or frame.reason != 'wallet_private_tie' or frame.native_ms != overlap.native_ms):
             return None
-        hold = overlap.hold
+        fence = max(self.account_ms, snapshot.venue_ms, connector._wallet_frame_ms.get(asset, 0))
         if overlap.fill_checks:
-            # During a fill even an exact echo needs the full handoff and
-            # independent ACKs. Each valuation can only lower the free floor.
-            if (asset != 'USDT' or connector.name != 'okx' or overlap.assets != {'USDT'}
-                    or frame.event_ms - snapshot.venue_ms > WALLET_CLOCK_TOLERANCE_MS):
+            if snapshot.venue_ms < frame.event_ms <= fence:
                 return None
-            row = dict(frame.amounts)
-            split = _cash_split_and_gap(connector, asset, row)
-            if (_cash_hold_failure(connector, asset, row, split=split, overlap=overlap)
-                    or row['available_cash'] != dict(overlap.amounts)['available_cash']):
+            overlap = overlap.constrain_fill(connector, frame, snapshot.venue_ms)
+            if overlap is None:
                 return None
-            hold = _SpotCashHold.from_row(row, split[1], previous=overlap.hold)
-        elif frame.amounts != overlap.amounts:
-            return None
-        overlap = replace(overlap, hold=hold, require_peer_ack=True, latest_tie=frame)
-        return self._replace(account_ms=frame.event_ms, received_ns=received_ns,
+        else:
+            if frame.event_ms <= fence or frame.amounts != overlap.amounts:
+                return None
+            overlap = replace(overlap, require_peer_ack=True, latest_tie=frame)
+        return self._replace(account_ms=max(fence, frame.event_ms), received_ns=received_ns,
                              signed_overlap=overlap, cash_hold=overlap.hold)
 
     def signed_decision(self, asset, snapshot, started_ns, *, present, matching_freeze=False):
@@ -738,6 +770,15 @@ def _signed_spot_overlap(live, detail, native_ms, snapshot_ms, started_ns, asset
     private = {key: observation.get(key) for key in signed}
     row_ms = confirmed_currency_ms(live, asset)
     frozen = live.frozen_quote_observation
+    tie = live.balance_faults.get('USDT')
+    # Only the first private tie received during this very request can
+    # contribute a second row. Never revive a previously disputed split.
+    if (tie and live.balance_faults.keys() == assets == {'USDT'} and tie.prior_frozen
+            and not tie.needs_signed_read and tie.currency_ms == row_ms == native_ms
+            and started_ns and started_ns < tie.received_ns and tie.account_ms < (snapshot_ms or 0)):
+        frozen = tie.prior_frozen
+    elif live.balance_faults:
+        tie = None
     if base:
         private['frozenBal'] = observation.get('private_frozen')
     elif frozen and frozen[1] == row_ms:
@@ -766,7 +807,7 @@ def _signed_spot_overlap(live, detail, native_ms, snapshot_ms, started_ns, asset
     def deny(reason):
         return _OverlapReview(None, reason, diagnostics)
 
-    if live.balance_faults:
+    if live.balance_faults and tie is None:
         return deny('wallet_disputed')
     # Preserve both cash floors for the controller. A pending fill still
     # vetoes retention unless every waiter matches a proved handoff.
@@ -821,7 +862,15 @@ def _signed_spot_overlap(live, detail, native_ms, snapshot_ms, started_ns, asset
                         or bool(checks and diagnostics['wallet_available_change'] == 'available_equity'))
     proof = _SignedOverlap(native_ms, tuple(signed.items()), hold, frame, checks, consumed, resolved, require_peer_ack,
                            assets, snapshot.read_started_ns if delayed_mark else started_ns, delayed_mark=delayed_mark)
+    if tie:
+        proof = proof.constrain_fill(live, tie.private_conflict, snapshot_ms)
+        if proof is None or not frame:
+            return deny('wallet_disputed')
     return _OverlapReview(proof, None, diagnostics)
+
+
+def _inside_signed_interval(frame, snapshot):
+    return frame.signed_through == snapshot.venue_ms and frame.within_read(snapshot.venue_ms)
 
 
 def delayed_usdt_mark(connector, faults, *, handoff=None):
@@ -831,9 +880,7 @@ def delayed_usdt_mark(connector, faults, *, handoff=None):
     fault = faults['USDT']
     frame = fault.private_conflict
     snapshot = connector.balance_snapshot
-    if (frame is None or frame.signed_through != snapshot.venue_ms
-            or not frame.native_ms < frame.event_ms < snapshot.venue_ms
-            or snapshot.venue_ms - frame.event_ms > WALLET_CLOCK_TOLERANCE_MS):
+    if frame is None or not _inside_signed_interval(frame, snapshot):
         return False
     checks = _spot_fill_checks(connector)
     if handoff:
@@ -917,6 +964,8 @@ def spot_retention_faults(connector, base, snapshot, *, handoff=None):
                 return None, 'fill_handoff_mismatch'
             if not faults['USDT'].retention_started_ns or handoff.latest_ns > faults['USDT'].retention_started_ns:
                 return None, 'fill_after_dispute'
+            if overlap.delayed_fill and (handoff.latest_venue_ms > overlap.native_ms or not _spot_only_wallet(connector)):
+                return None, 'fill_cover_unverified'
         elif overlap.require_peer_ack:
             # A completed confirmation can leave both queues empty. Its
             # timestamp must still precede the read underpinning this hold.
@@ -1100,6 +1149,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                 private_conflict=None, signed_dispute=False, available_change=None):
     faults = connector.balance_faults
     previous = faults.get(asset)
+    prior_frozen = getattr(connector, 'frozen_quote_observation', None) if asset == 'USDT' and not faults else None
     if asset in (None, 'USDT'):
         connector.frozen_quote_observation = None
     # A later dated fault cannot establish the order of an earlier undated one.
@@ -1117,8 +1167,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     spot_tie = private_conflict is not None and private_conflict.reason == 'wallet_private_tie' and connector.name == 'okx'
     if confirmation is None and (signed_dispute or spot_tie):
         confirmation = asyncio.Event()
-    # Only a strictly newer, valid wallet update can continue the original
-    # hold. The latest receipt still fences any signed reads already in flight.
+    # Retaining a lower bound never lets an in-flight GET settle a later receipt.
     if not faults:
         connector.wallet_evidence.begin_wait(received_ns)
     if previous and spot_tie:
@@ -1134,6 +1183,18 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
             retention_read_ns, retention_started_ns = snapshot.read_started_ns, received_ns
         elif _disputed_spot_fault(previous, asset, snapshot) is None:
             failure = previous.retention_failure or 'signed_evidence_changed'
+        elif (asset == 'USDT' and previous.usdt_mark_only and available_change == 'equity'
+              and previous.retention_read_ns == snapshot.read_started_ns
+              and _inside_signed_interval(previous.private_conflict, snapshot)
+              and _inside_signed_interval(private_conflict, snapshot)
+              and private_conflict.native_ms == previous.private_conflict.native_ms
+              and _spot_fill_checks(connector)):
+            # REST arrived first. Keep the original dispute window and
+            # intersect cash floors just as for a tie during the GET.
+            failure = (_cash_hold_failure(connector, asset, dict(previous.private_conflict.amounts))
+                       or _cash_hold_failure(connector, asset, dict(private_conflict.amounts)))
+            if failure is None:
+                retention_read_ns, retention_started_ns = previous.retention_read_ns, previous.retention_started_ns
         elif private_conflict.event_ms <= previous.account_ms:
             failure = 'frame_not_newer'
         else:
@@ -1220,7 +1281,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
                                   signed_mark_echo_ns=signed_mark_echo_ns, availability_only=availability_only,
                                   cash_split_since_ns=cash_split_since_ns,
                                   allocation_since_ns=allocation_since_ns, usdt_mark_only=usdt_mark_only,
-                                  usdt_cash_capped=usdt_cash_capped)
+                                  usdt_cash_capped=usdt_cash_capped, prior_frozen=prior_frozen if spot_tie else None)
 
 
 def _cash_change(previous, current, gap_match):
@@ -1273,6 +1334,7 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                                   reason='wallet_invalid_row', private_conflict=None, signed_dispute=False,
                                   changed_fields=None, mark_recheck_reason=None, review=None):
     first_dispute = not connector.balance_faults
+    previous = connector.balance_faults.get(asset)
     amounts = available_change = None
     if private_conflict and connector.name == 'okx':
         amounts = dict(private_conflict.amounts)
@@ -1284,9 +1346,10 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
     if overlap is not None:
         fault = connector.balance_faults[asset]
         snapshot = connector.balance_snapshot
+        first = previous.received_ns if previous else fault.received_ns
         connector.balance_faults[asset] = fault._replace(
             signed_overlap=overlap, cash_hold=overlap.hold, retention_read_ns=overlap.read_ns,
-            retention_started_ns=fault.received_ns, retention_snapshot=snapshot)
+            retention_started_ns=first, retention_snapshot=snapshot)
     elif review and review.failure:
         connector.balance_faults[asset] = connector.balance_faults[asset]._replace(retention_failure=review.failure)
     notifier = connector._poll_notifier
@@ -1476,9 +1539,10 @@ def request_wallet_recheck(connector, asset, through_ms, *, currency_ms=None, lo
     previous = faults.get(asset)
     if (not previous or not previous.needs_signed_read or previous.account_ms < through_ms
             or previous.currency_ms < (currency_ms or 0)):
+        covers_previous = review and review.proof and review.proof.latest_tie
         _request_balance_verification(connector, asset, currency_ms, through_ms, require_signed=True,
                                       reason='wallet_signed_dispute', signed_dispute=local_dispute,
-                                      review=review if previous is None and local_dispute else None)
+                                      review=review if local_dispute and (previous is None or covers_previous) else None)
 
 
 @dataclass(frozen=True, slots=True, repr=False)

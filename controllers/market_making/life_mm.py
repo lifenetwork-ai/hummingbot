@@ -2010,6 +2010,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if proof != self._last_resting_proof:
                 self._last_resting_proof = proof
                 buys = sum(row.config.side == TradeType.BUY for row in plan.executors if row.id in plan.keep)
+                if plan.resting_basis == 'fill':
+                    evidence.metrics.fill_keeps += 1
+                    evidence.metrics.fill_buy_peers += buys
+                    evidence.metrics.fill_sell_peers += len(plan.keep) - buys
                 self.logger().info('Retaining acknowledged Spot orders during verification', extra=dict(
                     event=f'mm_spot_resting_{plan.resting_basis}', wallet_retained_buy_peers=buys,
                     wallet_retained_sell_peers=len(plan.keep) - buys, **evidence.wait_fields(time.monotonic_ns())))

@@ -299,6 +299,9 @@ def test_transport_and_wallet_diagnostics_include_only_bounded_request_evidence(
     assert result['elapsed_ms'] == 32 and result['error_type'] == record.error_type
     record.event, record.asset, record.currency_ms, record.account_ms = 'okx_wallet_recheck', 'USDT', 100, 101
     record.wallet_retained_sell_peers = 9
+    record.wallet_fill_keeps_total = 2
+    record.wallet_fill_buy_peers_total = 19
+    record.wallet_fill_sell_peers_total = 18
     record.proof_cancel_prefetch = True
     record.proof_apply_us = 27123
     record.wallet_mark_echo_matches_total = 3
@@ -308,6 +311,9 @@ def test_transport_and_wallet_diagnostics_include_only_bounded_request_evidence(
     record.wallet_prefetch_retry_confirmed_total = 3
     wallet = json.loads(formatter.format(record))
     assert wallet['wallet_retained_sell_peers'] == 9
+    assert wallet['wallet_fill_keeps_total'] == 2
+    assert wallet['wallet_fill_buy_peers_total'] == 19
+    assert wallet['wallet_fill_sell_peers_total'] == 18
     assert wallet['proof_cancel_prefetch'] is True
     assert wallet['proof_apply_us'] == 27123
     assert wallet['wallet_mark_echo_matches_total'] == 3

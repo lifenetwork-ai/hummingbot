@@ -294,6 +294,22 @@ def test_stopped_profile_retires_its_wait_without_crediting_the_next_open(monkey
     assert tracer._quote_fills['old'][0] == 'restart-fill'
 
 
+def test_replacement_warning_percentiles_include_fast_opens_on_the_same_side():
+    now, records = [100_000_000_000], []
+    tracer = EngineDiagnostics(clock=lambda: now[0], emit=records.append)
+    for i in range(20):
+        tracer.record_quote_marker('quote.buy_fill', f'fill-{i}', lane='bid')
+        tracer.record_quote_marker('quote.buy_send', f'order-{i}', lane='bid')
+        now[0] += 100_000_000 if i < 19 else 6_000_000_000
+        tracer.record_quote_marker('quote.buy_open', f'order-{i}')
+    tracer._publish_slow_quotes(now[0])
+    warning, = records
+    assert len(warning['replacements']) == 1
+    summary = warning['quote_replacement']
+    assert summary['buy']['samples'] == 20 and summary['sell']['samples'] == 0
+    assert summary['buy']['p95_ms'] == 100 and summary['buy']['p99_ms'] == 6000
+
+
 def test_quote_milestones_bound_pending_state_and_do_not_link_stale_fills():
     now = [10_000_000_000]
     tracer = EngineDiagnostics(clock=lambda: now[0])
@@ -596,6 +612,8 @@ def test_spot_replacement_reports_an_unfinished_gap_and_then_end_to_end_time(mon
     assert sample['fill_to_open_ms'] == 6000
     summary = tracer.snapshot()['quote_replacement'][side]
     assert summary['completed'] == summary['samples'] == 1 and summary['max_ms'] == 6000
+    assert pending['quote_replacement'][side]['samples'] == 0
+    assert completed['quote_replacement'] == tracer.snapshot()['quote_replacement']
 
 
 @pytest.mark.parametrize('continued_evaluation,release_ms,policy_wait', [

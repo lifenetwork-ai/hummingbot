@@ -1403,6 +1403,7 @@ class EngineDiagnostics:
                     items = sorted(pending[side], key=lambda row: row['age_ms'], reverse=True)
                     batches.append(dict(event=f'spot_{side}_replacement_slow', at_ns=now, wall_time_ns=time.time_ns(),
                                         process_id=os.getpid(), replacements=list(self._slow_quotes[side]),
+                                        quote_replacement=self._quote_replacement_summary(),
                                         pending=items[:8], pending_count=len(items), dropped=self._dropped_slow_quotes[side]))
                     self._last_quote_warning_ns[side] = now
                     self._slow_quotes[side].clear()
