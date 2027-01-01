@@ -60,7 +60,7 @@ class SpotRetentionProof(NamedTuple):
     buy_handoff_covered: bool
     sell_handoff_covered: bool
     require_peer_ack: bool
-    resting_basis: Literal['read', 'allocation', 'allocation_dust', 'fill'] | None = None
+    resting_basis: Literal['read', 'allocation', 'allocation_dust', 'fill', 'fill_read'] | None = None
 
     @classmethod
     def acknowledged(cls, deadline_ns, *, buy, sell, quote_disputed, discounted_base=False):
@@ -159,6 +159,9 @@ class WalletComparison:
     dropped: int = 0
     last: WalletDecision | None = None
     previous: str | None = None
+    fill_peers: int = 0
+    fill_reviews: int = 0
+    last_fill_review: tuple | None = None
 
     def observe(self, reference, action, *, buy, **inputs):
         if not self.enabled:
@@ -175,7 +178,8 @@ class WalletComparison:
             self.dropped += 1
 
     def fields(self):
-        fields = dict(wallet_shadow_total=self.compared, wallet_shadow_differences_total=self.differences,
+        fields = dict(wallet_fill_reviews_total=self.fill_reviews, wallet_fill_peers_total=self.fill_peers,
+                      wallet_shadow_total=self.compared, wallet_shadow_differences_total=self.differences,
                       wallet_shadow_unsupported_total=self.unsupported, wallet_shadow_dropped_total=self.dropped)
         if self.last is not None:
             row = self.last

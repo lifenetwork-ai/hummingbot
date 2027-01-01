@@ -355,7 +355,9 @@ class OkxExchange(OKXAccountPolling, ExchangePyBase):
         pending = self._fill_confirmation_pending
         key = (fill_received_ns, scope)
         self._resolved_reading_fill_checks.discard(key)
-        self._pending_fill_checks.add(key)
+        if key not in self._pending_fill_checks:
+            self.wallet_evidence.new_fill_request()
+            self._pending_fill_checks.add(key)
         super().request_fill_confirmation(fill_received_ns)
         if new_fill:
             self._cancel_fill_retry()

@@ -722,12 +722,12 @@ async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_
         assert evidence.p90_ns == (142 if case == 'p90_142' else 126) * 1_000_000
 
 
-async def acknowledged_book(monkeypatch, *, full_ladder=False):
+async def acknowledged_book(monkeypatch, *, full_ladder=False, depth=10, pair='BTC-USDT', limit_enabled=True):
     """Expose the same tracked orders and signed wallet to the controller and the reader."""
-    state = await ladder(monkeypatch, buys=10 if full_ladder else 9, depth=10 if full_ladder else 13,
-                         skew=True, full_ladder=full_ladder)
-    guard = committed_buy_guard(state, monkeypatch)
-    set_base_lot(state)
+    state = await ladder(monkeypatch, buys=depth if full_ladder else 9, depth=depth if full_ladder else 13,
+                         skew=True, full_ladder=full_ladder, pair=pair)
+    guard = committed_buy_guard(state, monkeypatch, limit_enabled=limit_enabled)
+    set_base_lot(state, '1e-8' if pair == 'BTC-USDT' else '.001')
     wallet, connector = state.wallet, state.connector
     wallet.account_uid, wallet.trading_environment = connector.account_uid, connector.trading_environment
     for level in state.levels:
@@ -987,3 +987,256 @@ async def test_resting_quotes_during_post_conflict_read(monkeypatch, case, caplo
             await task
     if case == 'funded':
         assert all(event.is_set() for event in confirmations)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "demo"])
+@pytest.mark.parametrize("during_fill_read", [False, True], ids=["stable_book", "fill_read"])
+@pytest.mark.parametrize("case", ["duplicate", "rest_ws", "private_tie", "covered", "short_quote"])
+@pytest.mark.parametrize('pair,limit_enabled', [('BTC-USDT', True), ('LIFE-USDT', False), ('LIFE-USDT', True)])
+async def test_keep_after_fill_confirmation_read(monkeypatch, case, during_fill_read, mode, caplog, pair, limit_enabled):
+    """Characterize decisions on 10 BUY + 10 SELL. No network and no real balances."""
+    caplog.set_level("INFO")
+    monkeypatch.setenv("MM_SPOT_FILL_RETENTION_MODE", mode)
+    state, guard = await acknowledged_book(monkeypatch, full_ladder=True, pair=pair, limit_enabled=limit_enabled)
+    wallet, stamp = state.wallet, state.stamp
+    start = now = wallet.balance_snapshot.read_started_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    base = dict(state.rows[0], availBal="998", availEq="998", frozenBal="2")
+    quote = dict(state.rows[1], availBal="9900", availEq="9899", eq="9990", frozenBal="90")
+    with monkeypatch.context() as patch:
+        patch.setattr(guard.owner, "connectors", {"okx": wallet})
+        if during_fill_read:
+            # A synthetic earlier fill request, not a change to any of the twenty resident orders.
+            side = state.levels[-1].order.trade_type
+            wallet.request_fill_confirmation(now - 1_000_000, scope=(pair, side, (stamp - 1) / 1000))
+        await read_wallet(wallet, stamp + 110, base, quote)
+    assert (wallet.balance_snapshot.spot_book is None) == during_fill_read
+
+    if case != "rest_ws":
+        now = start + 180_000_000
+        quote = dict(quote, uTime=str(stamp + 210))
+        await private_account_update(wallet, dict(uTime=str(stamp + 220), details=[quote]))
+    now = start + 290_000_000
+    row = dict(quote, availBal="9800", availEq="9799", eq="9991", frozenBal="180")
+    if case == "duplicate":
+        row = quote
+    if case == "short_quote":
+        row.update(availBal="0", availEq="0", frozenBal="9980")
+    await private_account_update(wallet, dict(uTime=str(stamp + 315), details=[row]))
+    if case == "covered":
+        now += 40_000_000
+        with monkeypatch.context() as patch:
+            patch.setattr(guard.owner, "connectors", {"okx": wallet})
+            await read_wallet(wallet, stamp + 378, base, row)
+    state.sync()
+    now = start + 336_000_000
+    actions = await state.run()
+    assert all(isinstance(action, StopExecutorAction) for action in actions)
+    assert not state.controller.create_actions_proposal()
+    expected = 0
+    if case in {"private_tie", "short_quote"}:
+        if during_fill_read and mode == "shadow":
+            expected = 20
+            assert state.controller.processed_data.get("wallet_fault_cause") == "signed_evidence_changed"
+        elif case == "short_quote":
+            expected = 10
+            assert {a.executor_id for a in actions} == {level.executor.config.id for level in state.levels[:10]}
+    assert len(actions) == expected
+    assert bool(balance_trusted(wallet, "USDT")) == (case in {"covered", "duplicate"})
+
+    if during_fill_read and case in {"private_tie", "short_quote"}:
+        assert wallet.balance_snapshot.spot_book is None
+        assert any(getattr(r, "wallet_book_cause", None) == "fill_read" for r in caplog.records)
+        assert wallet.wallet_evidence.comparison.fill_peers == (10 if case == "short_quote" else 20)
+        review, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_fill_read_review']
+        fields = json.loads(ServiceFormatter('json', {}).format(review))
+        assert fields['wallet_fill_applied'] == (mode == 'demo')
+        assert len(fields['wallet_keep_ids'].split(',')) == wallet.wallet_evidence.comparison.fill_peers
+        assert bool(fields['wallet_fill_denials']) == (case == 'short_quote')
+        assert fields['wallet_keep_deadline_ns'] == start + 590_000_000
+        assert not any(level.order.client_order_id in json.dumps(fields) for level in state.levels)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize("case", [
+    "timeout", "cancel", "missing_base", "late_fill", "equal_receipt", "same_key", "same_key_resolved",
+    "changed_ack", "missing_identity", "private_during_io", "second_covered", "second_uncovered",
+    "duplicate", "requeue_after_publication", "partial", "stale_currency", "foreign_pair",
+])
+async def test_confirmation_read_is_not_proof_of_a_settled_batch(monkeypatch, side, case):
+    state, guard = await acknowledged_book(monkeypatch, full_ladder=True)
+    wallet, stamp = state.wallet, state.stamp
+    now = wallet.balance_snapshot.read_started_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    received = now if case == "equal_receipt" else now - 1
+    scope = ("LINK-USDT" if case == "foreign_pair" else "BTC-USDT", side, (stamp - 1) / 1000)
+    wallet.request_fill_confirmation(received, scope=scope)
+    peer = TradeType.SELL if side == TradeType.BUY else TradeType.BUY
+    second = ("BTC-USDT", peer, (stamp + (300 if case == "second_uncovered" else -1)) / 1000)
+    if case.startswith("second_"):
+        wallet.request_fill_confirmation(received - 1, scope=second)
+    if case == "duplicate":
+        wallet.request_fill_confirmation(received, scope=scope)
+    order = state.levels[0].order
+
+    async def read(**kwargs):
+        assert wallet._reading_fill_checks and wallet.spot_wallet_book() is None
+        if case == "timeout":
+            raise asyncio.TimeoutError
+        if case == "cancel":
+            raise asyncio.CancelledError
+        if case.startswith("same_key"):
+            wallet.request_fill_confirmation(received, scope=scope)
+            if case == "same_key_resolved":
+                wallet.resolve_fill_confirmation(received, scope=scope)
+        if case == "late_fill":
+            wallet.request_fill_confirmation(now + 1, scope=second)
+        if case == "changed_ack":
+            order._spot_wallet_ack = None
+        if case == "missing_identity":
+            order.exchange_order_id = None
+        if case == "partial":
+            order.current_state = OrderState.PARTIALLY_FILLED
+        base, quote = state.rows
+        if case == "private_during_io":
+            await private_account_update(wallet, dict(uTime=str(stamp + 10), details=[quote]))
+        if case == "stale_currency":
+            base = dict(base, uTime=str(stamp - 10))
+        details = [quote] if case == "missing_base" else [base, quote]
+        return dict(code="0", data=[dict(uTime=str(stamp + 110), details=details)])
+
+    wallet._api_get = read
+    with monkeypatch.context() as patch:
+        patch.setattr(guard.owner, "connectors", {"okx": wallet})
+        if case in {"timeout", "cancel"}:
+            with pytest.raises(asyncio.CancelledError if case == "cancel" else asyncio.TimeoutError):
+                await wallet._update_balances()
+        else:
+            await wallet._update_balances()
+        assert not wallet._reading_fill_checks
+        if case == "requeue_after_publication":
+            wallet.request_fill_confirmation(received, scope=scope)
+            wallet.resolve_fill_confirmation(received, scope=scope)
+        cash = wallet.wallet_evidence.resting_cash
+        assert bool(cash and cash.fill_read) == (case in {"second_covered", "duplicate"})
+        assert bool(wallet._pending_fill_checks) == (case in {"same_key", "late_fill"})
+        wallet._cancel_fill_retry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('depth', range(1, 11))
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', [
+    'just_before', 'deadline', 'just_after', 'ack_lost', 'new_generation', 'stop', 'shared', 'principal',
+    'debit', 'pending_handoff', 'later_fill', 'new_terms', 'off', 'live', 'sink_error',
+])
+async def test_fill_read_rechecks_the_exact_peers_and_original_deadline(monkeypatch, depth, side, case):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+
+    monkeypatch.setenv('MM_SPOT_FILL_RETENTION_MODE', 'off' if case == 'off' else 'demo')
+    state, guard = await acknowledged_book(monkeypatch, full_ladder=True, depth=depth)
+    wallet, connector, stamp = state.wallet, state.connector, state.stamp
+    if case == 'live':
+        wallet.trading_environment = connector.trading_environment = 'live'
+    now = wallet.balance_snapshot.read_started_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    base = dict(state.rows[0], availBal='998', availEq='998', frozenBal='2')
+    quote = dict(state.rows[1], availBal='9900', availEq='9899', eq='9990', frozenBal='90')
+    with monkeypatch.context() as patch:
+        patch.setattr(guard.owner, 'connectors', {'okx': wallet})
+        wallet.request_fill_confirmation(now - 1, scope=('BTC-USDT', side, (stamp - 1) / 1000))
+        await read_wallet(wallet, stamp + 110, base, quote)
+    assert wallet.balance_snapshot.spot_book is None
+    first = dict(quote, uTime=str(stamp + 210))
+    if case == 'debit':
+        first.update(availBal='0', availEq='0', frozenBal='9980')
+    if case == 'principal':
+        first.update(cashBal='9999')
+    now += 180_000_000
+    await private_account_update(wallet, dict(uTime=str(stamp + 220), details=[first]))
+    now += 110_000_000
+    second = dict(quote, uTime=str(stamp + 210), availBal='9800', availEq='9799', eq='9991', frozenBal='180')
+    await private_account_update(wallet, dict(uTime=str(stamp + 315), details=[second]))
+    state.sync()
+    order = state.levels[0 if side == TradeType.BUY else -1].order
+    if case == 'new_generation':
+        guard.owner.generation += 1
+    if case == 'stop':
+        guard.owner.allow_new_orders = False
+    if case == 'shared':
+        guard.owner.connectors['okx_perpetual'] = object()
+    if case == 'ack_lost':
+        order._spot_wallet_ack = None
+    if case == 'pending_handoff':
+        connector._mm_entry_fills = {order.client_order_id: object()}
+    if case == 'later_fill':
+        assert fill(order, 'new', str(order.amount / 2))
+    if case == 'new_terms':
+        order.price += 1
+    if case == 'sink_error':
+        def broken_sink(*args, **kwargs):
+            raise OSError('offline sink unavailable')
+        monkeypatch.setattr(state.controller.logger(), 'info', broken_sink)
+    deadline = now + 300_000_000
+    now = deadline + {'just_before': -1, 'deadline': 0, 'just_after': 1}.get(case, -10_000_000)
+    state.controller.executors_info = [level.executor.executor_info for level in state.levels]
+    before = guard.projection.status(), set(guard.terminal_pending)
+    plan = state.controller.spot_quote_retention()
+    kept = plan.keep if plan else set()
+    expected = {level.executor.config.id for level in state.levels if case in ('just_before', 'sink_error')
+                or case == 'debit' and level.order.trade_type == TradeType.SELL}
+    assert kept == expected
+    if kept:
+        assert plan.deadline_ns == deadline and plan.resting_basis == 'fill_read'
+    assert before == (guard.projection.status(), set(guard.terminal_pending))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', ['partial', 'terminal_tracked', 'stale_base', 'settled'])
+async def test_fee_bearing_fill_must_leave_the_book_and_both_rows_must_confirm(monkeypatch, side, case):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_recheck, retain_entry_fill
+
+    state, guard = await acknowledged_book(monkeypatch, full_ladder=True, depth=2)
+    wallet = state.wallet
+    order = state.levels[0 if side == TradeType.BUY else -1].order
+    pair = order.trading_pair
+    now = wallet.balance_snapshot.read_started_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    partial = case == 'partial'
+    amount = str(order.amount / 2 if partial else order.amount)
+    assert fill(order, '901', amount) and not fill(order, '901', amount)
+    order.current_state = OrderState.PARTIALLY_FILLED if partial else OrderState.FILLED
+    evidence = EntryFillEvidence.from_orders([order])
+    monkeypatch.setattr("time.time", lambda: 1002.)
+    retain_entry_fill(wallet, pair, side, evidence)
+    released = entry_fill_recheck(wallet, 'okx', pair, side)
+    with monkeypatch.context() as patch:
+        patch.setattr(guard.owner, 'connectors', {'okx': wallet})
+
+        def wait():
+            return evidence.wait(wallet, 'okx', pair, side, 1002, 10, guard.owner.connectors)
+        assert wait() and not released.is_set()
+        if case in ('settled', 'stale_base'):
+            wallet._order_tracker.stop_tracking_order(order.client_order_id)
+        now += 10_000_000
+        base, quote = [dict(row, uTime='1001100') for row in state.rows]
+        if case == 'stale_base':
+            base['uTime'] = str(state.stamp)
+        before = guard.projection.status()
+        await read_wallet(wallet, 1001200, base, quote)
+        assert not released.is_set()
+        assert wallet.balance_snapshot.spot_book is None
+        cash = wallet.wallet_evidence.resting_cash
+        assert bool(cash and cash.fill_read) == (case == 'settled')
+        if cash and cash.fill_read:
+            assert cash.fill_read.checks == {evidence.confirmation_key(pair, side)}
+            assert all(term[0] != order.client_order_id for term in cash.fill_read.book.terms)
+        assert bool(wait()) == (case == 'stale_base')
+        assert released.is_set() == (case != 'stale_base')
+        assert guard.projection.status() == before
+        wallet._cancel_fill_retry()

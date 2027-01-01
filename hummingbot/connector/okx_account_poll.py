@@ -475,22 +475,36 @@ class OKXAccountPolling:
 
     def spot_wallet_book(self):
         """Only acknowledged, unfilled maker orders can corroborate a Spot valuation."""
+        if getattr(self, '_reading_fill_checks', None):
+            return None
+        return OKXAccountPolling._inspect_spot_book(self)[0]
+
+    def _inspect_spot_book(self, *, fill_read=False):
+        """Only KEEP may inspect the peers of an in-flight fill confirmation."""
         from hummingbot.core.order_submission_guard import spot_wallet_scope
         from hummingbot.core.spot_wallet_policy import SpotBook
 
         tracker = self._order_tracker
         scope = spot_wallet_scope(self)
-        if (scope is None or tracker.lost_orders or self._poll_notifier.pending_cancels
-                or self._fill_confirmation_pending or getattr(self, '_reading_fill_checks', None)):
-            return None
+        if scope is None:
+            return None, 'scope'
+        if tracker.lost_orders:
+            return None, 'lost_order'
+        if self._poll_notifier.pending_cancels:
+            return None, 'pending_cancel'
+        if self._fill_confirmation_pending:
+            return None, 'queued_fill'
         terms = []
         for key, order in tracker.active_orders.items():
-            if (order.order_type != OrderType.LIMIT_MAKER or key != order.client_order_id
-                    or not getattr(order, '_managed_recovery_order', False)
+            if order.order_type != OrderType.LIMIT_MAKER or key != order.client_order_id:
+                return None, 'order_identity'
+            if fill_read and not getattr(order, '_spot_wallet_ack', None):
+                return None, 'missing_ack'
+            if (not getattr(order, '_managed_recovery_order', False)
                     or self._order_needs_wallet_poll(order, for_mark=True)):
-                return None
+                return None, 'unstable_order'
             terms.append((key, order.exchange_order_id, order.trading_pair, order.trade_type, order.amount, order.price))
-        return SpotBook(scope, tracker.tracking_generation, tuple(terms))
+        return SpotBook(scope, tracker.tracking_generation, tuple(terms)), None
 
     def spot_wallet_obligations(self, anchor):
         from hummingbot.core.order_submission_guard import spot_buy_obligations

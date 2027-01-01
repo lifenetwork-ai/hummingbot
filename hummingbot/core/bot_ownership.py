@@ -331,6 +331,7 @@ class BotOwnership:
         self.mm_wallet_scope = None
         self.mm_ready_check = None
         self.mm_order_ready_check = None
+        self.mm_spot_entry_denial = None
         self.mm_order_readiness_reason = None
         self.mm_quote_check = None
         self._drain_mm_drawdown_checkpoint = None
@@ -1328,6 +1329,24 @@ class BotOwnership:
         self._next_entry = scheduled + .1
         return min(scheduled, self._busy_until) - now
 
+    def _reject_stopped_entry(self, connector, order):
+        from hummingbot.core.cleanup_authority import current_cleanup_scope
+
+        if (self.mm_spot_entry_denial is None or connector.name != 'okx' or connector.trading_environment != 'demo'
+                or order.order_type != OrderType.LIMIT_MAKER or order.position == PositionAction.CLOSE
+                or not order.is_pending_create or order.exchange_order_id or order.client_order_id in self.sent_intents
+                or current_cleanup_scope() is not None or current_session_scope() is None):
+            return
+        scope = current_executor_scope()
+        if not isinstance(scope, dict) or not scope.get('mm_session_id'):
+            return
+        denial = self.mm_spot_entry_denial(scope)
+        if denial in ('executor_stopping', 'executor_scope_changed'):
+            error = MarketDataOrderWait(f'Obsolete Spot entry before writer admission. entry_denial={denial}')
+            error.blocked_gate = 'intent'
+            error.blocked_reason = denial
+            raise error
+
     @trace_runtime('order.admission', order_parameter='order')
     async def admit_order(self, connector, order):
         """Serialize native intent writes and yield while waiting for durable admission."""
@@ -1351,12 +1370,14 @@ class BotOwnership:
             if delay > 0:
                 with submission_timing('ownership_backoff_ms'):
                     await asyncio.sleep(delay)
+            self._reject_stopped_entry(connector, order)
             if await wallet.wait_before_writer():
                 # A single wallet update can wake both fresh intents and
                 # already prepared sends. Let the latter reach the writer
                 # first, regardless of who subscribed to the wallet first.
                 # No slot is held and the ordinary admission checks still run.
                 await asyncio.sleep(0)
+                self._reject_stopped_entry(connector, order)
             checkpoint_ready = self.position_checkpoint_ready
             try:
                 if not await self._admit_intent_turn(connector, order, wallet):

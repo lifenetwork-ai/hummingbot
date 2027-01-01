@@ -393,3 +393,65 @@ async def test_rebuild_gives_the_next_paced_slot_to_a_filled_level_without_bypas
     assert [a.executor_config.level_id for a in wave if a.executor_config.side == side] == [filled.level_id]
     assert not c._spot_fill_priority
     assert not await state.run()  # A priority slot still consumes the normal pacing interval.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('when', ['before_wait', 'during_wait', 'while_queued', 'current', 'live'])
+async def test_replacement_rechecks_stops_before_joining_writer(monkeypatch, side, when):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from hummingbot.cli.service import ServiceHost
+    from hummingbot.core import order_submission_guard as gates
+    from hummingbot.core.bot_ownership import BotOwnership
+
+    state = await cold_ladder(monkeypatch, recent=True)
+    controller = state.controller
+    action = next(a for a in await state.run() if a.executor_config.side == side)
+    entry = pending(monkeypatch, state, action)
+    cfg = entry.executor.config
+    scope = dict(id=cfg.id, controller_id=cfg.controller_id, mm_session_id=cfg.mm_session_id,
+                 mm_generation=cfg.mm_generation, level_id=cfg.level_id)
+    state.connector.trading_environment = 'live' if when == 'live' else 'demo'
+    owner = BotOwnership(None, 'test')
+    strategy = SimpleNamespace(controllers={cfg.controller_id: controller})
+    host = SimpleNamespace(hb=SimpleNamespace(trading_core=SimpleNamespace(strategy=strategy)))
+    owner.mm_spot_entry_denial = lambda info: ServiceHost.mm_spot_entry_denial(host, info)
+    owner._track_submission_task = lambda order: None
+    waiting, confirmed = asyncio.Event(), asyncio.Event()
+
+    def rechecks(*args):
+        waiting.set()
+        return () if confirmed.is_set() else (confirmed,)
+
+    async def writer(*args):
+        if when == 'while_queued':
+            controller._stops_requested.add(cfg.id)
+            assert controller.native_entry_denial(state.connector, entry.order, cfg.level_id, scope) == 'executor_stopping'
+            raise gates.MarketDataOrderWait('executor_stopping')
+        return True
+
+    owner._quote_wallet_rechecks = rechecks
+    owner._admit_intent_turn = AsyncMock(side_effect=writer)
+    if when == 'before_wait':
+        controller._stops_requested.add(cfg.id)
+    with gates.session_order_scope(cfg.mm_session_id, cfg.mm_generation, level_id=cfg.level_id, executor=scope):
+        task = asyncio.create_task(owner.admit_order(state.connector, entry.order))
+        try:
+            if when != 'before_wait':
+                await asyncio.wait_for(waiting.wait(), 1)
+            if when in ('during_wait', 'live'):
+                controller._stops_requested.add(cfg.id)
+            confirmed.set()
+            if when in ('current', 'live'):
+                await task
+            else:
+                with pytest.raises(gates.MarketDataOrderWait, match='executor_stopping'):
+                    await task
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert waiting.is_set() == (when != 'before_wait')
+    assert owner._admit_intent_turn.await_count == int(when in ('current', 'live', 'while_queued'))
+    assert not owner.active_intents

@@ -297,6 +297,15 @@ class ServiceHost:
                 f"ready={controller.processed_data.get('ready')} reason={controller.processed_data.get('reason')} "
                 f"policy={controller.processed_data.get('spread_policy')}")
 
+    def mm_spot_entry_denial(self, scope):
+        """Fast negative check only. The writer still checks the authoritative session and current quote."""
+        strategy = self.hb.trading_core.strategy if self.hb else None
+        controllers = getattr(strategy, 'controllers', None)
+        controller = controllers.get(scope.get('controller_id')) if isinstance(controllers, dict) else None
+        if controller is not None and not controller.reduction_enabled:
+            return controller.quote_executor_denial(scope)
+        return None
+
     def mm_runtime_order_ready(self, connector, order):
         from hummingbot.core.data_type.common import OrderType, PositionAction
         from hummingbot.core.order_submission_guard import (
@@ -1498,6 +1507,9 @@ class ServiceHost:
         self.owner.mm_wallet_scope = mm_identity
         self.owner.mm_ready_check = self.mm_runtime_ready if self.mm_session else None
         self.owner.mm_order_ready_check = self.mm_runtime_order_ready if self.mm_session else None
+        self.owner.mm_spot_entry_denial = (
+            self.mm_spot_entry_denial if os.getenv('MM_SPOT_EARLY_STOP_CHECK') == 'demo'
+            and self.mm_session and self.mm_session.request.market_mode == 'spot' else None)
         self.owner.mm_quote_check = (self.mm_quote_valid if self.mm_session and any(
             config.spread_policy.enabled for config in self.mm_session.catalogue.markets.values()) else None)
         version = row["control_version"]

@@ -2379,7 +2379,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--image", default="hummingbot-cloudrun:local")
     parser.add_argument(
-        "--scenario", choices=("all", "quote-timing", "quote-timing-spaced", "order-recovery-supervisor",
+        "--scenario", choices=("all", "quote-timing", "quote-timing-spaced", "quote-timing-fill", "order-recovery-supervisor",
                                "managed-lifecycle", "managed-cleanup-faults", "life-mm-recovery",
                                *all_scenarios(has_previous_image=True)), default="all")
     parser.add_argument("--previous-image", help="Cached compatible prior image; required for the release upgrade gate.")
@@ -2564,9 +2564,9 @@ def main():
                             scenario as rolling_refresh_scenario,
                         )
                         rolling_refresh_scenario(harness)
-                    elif scenario in ('quote-timing', 'quote-timing-spaced'):
+                    elif scenario in ('quote-timing', 'quote-timing-spaced', 'quote-timing-fill'):
                         from test.e2e.offline.scenarios.mm_quote_timing import scenario as quote_timing
-                        quote_timing(harness, spaced=scenario == 'quote-timing-spaced')
+                        quote_timing(harness, spaced=scenario == 'quote-timing-spaced', fill_tie=scenario == 'quote-timing-fill')
                     elif scenario == 'profile-switch':
                         harness.profile_switch_scenario()
                     elif scenario == "inventory-skew":

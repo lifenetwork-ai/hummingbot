@@ -4,6 +4,7 @@ Engine balances may represent equity. Keep exchange cash fields for reporting
 without changing the connector's trading balance semantics or valuing positions.
 """
 import asyncio
+import os
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -650,17 +651,56 @@ def _spot_fill_checks(connector, consumed=frozenset(), *, resolved=frozenset()):
     return checks
 
 
+# One full ten-level ladder per side. Larger batches always use existing verification.
+MAX_FILL_READ_CHECKS = 20
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FillReadBook:
+    """One GET's pre-I/O identities. Never publish these as the signed valuation book."""
+    book: SpotBook
+    acks: tuple
+    checks: frozenset
+    private_version: int
+    request_version: int
+
+    @classmethod
+    def capture(cls, connector):
+        checks = connector._reading_fill_checks
+        if len(checks) > MAX_FILL_READ_CHECKS:
+            return None, 'batch_limit'
+        if not checks or connector.balance_faults:
+            return None, 'pending_dispute'
+        book, reason = connector._inspect_spot_book(fill_read=True)
+        if not book or not book.terms or len(book.terms) > MAX_FILL_READ_CHECKS:
+            return None, reason or 'empty_book'
+        acks = tuple(order._spot_wallet_ack for order in connector._order_tracker.active_orders.values())
+        evidence = connector.wallet_evidence
+        return cls(book, acks, checks, evidence.private_version, evidence.request_version), 'fill_read'
+
+    def covered(self, connector):
+        from hummingbot.core.balance_verifier import BalanceVerifier
+
+        snapshot = connector.balance_snapshot
+        if (not snapshot.spot_mark or connector.balance_faults or connector._pending_fill_checks
+                or connector._last_confirmation_requested_ns >= snapshot.read_started_ns
+                or not _spot_only_wallet(connector) or self.capture(connector)[0] != self):
+            return False
+        return BalanceVerifier.signed_spot_batch_covers(connector, snapshot, self.book.terms[0][2], self.checks)
+
+
 @dataclass(slots=True, repr=False)
 class _RestingCash:
     """Lower bounds for KEEP only. Every private frame can reduce, never replenish, either leg."""
     snapshot: BalanceSnapshot
     holds: dict[str, _SpotCashHold]
     first_dispute_ns: int | None = None
+    fill_read: _FillReadBook | None = None
 
     @classmethod
-    def capture(cls, connector):
+    def capture(cls, connector, fill_read=None):
         snapshot = connector.balance_snapshot
-        book = snapshot.spot_book
+        book = fill_read.book if fill_read else snapshot.spot_book
         if (not isinstance(book, SpotBook) or not book.terms or connector.balance_faults
                 or not connector.account_uid or not connector.trading_environment):
             return None
@@ -676,7 +716,7 @@ class _RestingCash:
             if hold is None or not hold.bounded(connector, asset):
                 return None
             holds[asset] = hold
-        return cls(snapshot, holds)
+        return cls(snapshot, holds, fill_read=fill_read)
 
     def constrain(self, connector, asset, values, native_ms, event_ms):
         # Compare before publishing the incoming row. A change in principal
@@ -709,6 +749,8 @@ class _RestingCash:
             return False
         floor = self.snapshot.confirmed_times[asset]
         through = self.snapshot.venue_ms
+        if self.fill_read and (frame.reason != 'wallet_private_tie' or asset != 'USDT'):
+            return False
         if frame.reason == 'wallet_signed_conflict':
             if frame.signed_through != through or frame.floor_ms != floor or not floor <= frame.native_ms <= through:
                 return False
@@ -718,10 +760,12 @@ class _RestingCash:
             self.first_dispute_ns = received_ns
         return True
 
-    def cover(self, connector, base, now, *, depth_deadline_ns=None):
+    def cover(self, connector, base, now, *, depth_deadline_ns=None, review_fill=False):
         snapshot = self.snapshot
         evidence = connector.wallet_evidence
         first = self.first_dispute_ns
+        if self.fill_read and (not review_fill or depth_deadline_ns is not None):
+            return None
         if depth_deadline_ns is not None:
             # Never stack two windows. Public depth can only wait on an
             # unchanged signed book with both wallet legs undisputed.
@@ -741,7 +785,10 @@ class _RestingCash:
         # The split discounted each observed excess from its own free floor.
         # Recheck the worst excess against the current pair's lot at KEEP.
         if (now >= deadline or not self.holds[base].bounded(connector, base)
-                or connector.spot_wallet_book() != snapshot.spot_book):
+                or connector.spot_wallet_book() != (self.fill_read.book if self.fill_read else snapshot.spot_book)):
+            return None
+        if self.fill_read and tuple(getattr(o, '_spot_wallet_ack', None)
+                                    for o in connector._order_tracker.active_orders.values()) != self.fill_read.acks:
             return None
         for fault in evidence.faults.values():
             frame = fault.private_conflict
@@ -753,11 +800,11 @@ class _RestingCash:
         return deadline, self.holds[base], self.holds['USDT']
 
 
-def resting_spot_cover(connector, base, snapshot, *, depth_deadline_ns=None):
+def resting_spot_cover(connector, base, snapshot, *, depth_deadline_ns=None, review_fill=False):
     """Take immutable debit floors for this decision without exporting mutable wallet history."""
     resting = getattr(getattr(connector, 'wallet_evidence', None), 'resting_cash', None)
     if isinstance(resting, _RestingCash) and resting.snapshot is snapshot:
-        return resting.cover(connector, base, monotonic_ns(), depth_deadline_ns=depth_deadline_ns)
+        return resting.cover(connector, base, monotonic_ns(), depth_deadline_ns=depth_deadline_ns, review_fill=review_fill)
     return None
 
 
@@ -1400,13 +1447,15 @@ def _request_balance_verification(connector, asset, currency_ms, account_ms, *, 
                  **connector.wallet_evidence.diagnostics(connector.balance_faults[asset].received_ns),
                  wallet_changed_fields=changed_fields, wallet_cash_split=split,
                  wallet_signed_cash_split=signed_split, wallet_cash_gap_match=gap_match)
+    extra['wallet_book_cause'] = connector.wallet_evidence.book_cause
     if isinstance(mark_recheck_reason, _MarkPnlConflict):
         extra.update(wallet_mark_recheck_reason='mark_pnl_conflict', wallet_mark_gap_band=mark_recheck_reason.gap_band,
                      wallet_mark_upl_changed=mark_recheck_reason.upl_changed, wallet_mark_blocker=mark_recheck_reason.blocker)
     active_overlap = connector.balance_faults[asset].signed_overlap
     if reason == 'wallet_private_tie' and active_overlap:
         extra.update(wallet_overlap_retention=True, wallet_overlap_fill_checks=len(active_overlap.fill_checks))
-    elif reason == 'wallet_private_tie' and connector.name == 'okx' and connector.wallet_evidence.resting_cash is None:
+    elif (reason == 'wallet_private_tie' and connector.name == 'okx'
+          and (connector.wallet_evidence.resting_cash is None or connector.wallet_evidence.resting_cash.fill_read)):
         book = connector.balance_snapshot.spot_book
         extra['wallet_fault_cause'] = 'resting_book_missing' if not book or not book.terms else 'resting_cover_missing'
     if reason == 'wallet_signed_dispute' and connector.name == 'okx' and (review or asset == 'USDT'):
@@ -1677,6 +1726,18 @@ class WalletEvidence:
     retry_started_ns: int | None = None
     retry_need: WalletReadNeed | None = None
     resting_cash: _RestingCash | None = None
+    private_version: int = 0
+    request_version: int = 0
+    book_cause: str | None = None
+    fill_read_mode: str = field(default_factory=lambda: os.getenv('MM_SPOT_FILL_RETENTION_MODE', 'shadow'))
+
+    def new_fill_request(self):
+        # Even if a waiter resolves during the same GET, its requeue invalidates
+        # the captured batch. Neither set equality nor the maximum receipt suffices.
+        self.request_version += 1
+        if self.resting_cash and self.resting_cash.fill_read:
+            self.resting_cash = None
+            self.book_cause = 'queued_fill'
 
     def begin_wait(self, now_ns):
         """One interval across currencies. Count only the overlap of an existing GET."""
@@ -1967,7 +2028,17 @@ async def refresh_account_balances(connector, request):
               | connector._account_available_balances.keys()}
     equity_version = connector._account_equity_version
     evidence = connector.wallet_evidence
-    book = connector.spot_wallet_book() if connector.name == 'okx' and _spot_only_wallet(connector) else None
+    book = fill_read = cause = None
+    if connector.name == 'okx' and _spot_only_wallet(connector):
+        if getattr(connector, '_reading_fill_checks', None):
+            cause = 'fill_read'
+            if evidence.fill_read_mode in ('shadow', 'demo'):
+                fill_read, cause = _FillReadBook.capture(connector)
+        else:
+            book = connector.spot_wallet_book()
+            if book is None:
+                _, cause = connector._inspect_spot_book()
+                cause = cause or 'missing_book'
     started_ns, duration_ns, response = await evidence.read(connector._poll_notifier, request)
     if isinstance(response, dict) and 'code' in response and response['code'] != '0':
         raise IOError(response.get('msg', 'OKX account balance request failed'))
@@ -1983,7 +2054,7 @@ async def refresh_account_balances(connector, request):
         raise ValueError('Invalid OKX wallet timestamp')
     if snapshot_ms is None or snapshot_ms >= connector.balance_snapshot.venue_ms:
         try:
-            _merge_balance_snapshot(connector, account['details'], before, snapshot_ms, started_ns, book)
+            _merge_balance_snapshot(connector, account['details'], before, snapshot_ms, started_ns, book, fill_read, cause)
         except (KeyError, TypeError, ValueError, ArithmeticError):
             # The entire response was discarded, including otherwise valid changes.
             _invalidate(connector, account_ms=snapshot_ms)
@@ -2023,7 +2094,7 @@ class _WalletUpdate:
     balance_observation_times: dict
 
 
-def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns, book):
+def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns, book, fill_read, cause):
     # Each accepted currency replaces its whole observation. Shallow copies
     # preserve the identity checks for private updates during the REST read.
     connector = _WalletUpdate(
@@ -2153,7 +2224,10 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns, book
         request_wallet_recheck(live, asset, live.balance_snapshot.venue_ms, currency_ms=currency_ms,
                                local_dispute=snapshot_ms is not None, review=reviews.get(asset))
     live.wallet_evidence.settle(live, matching_freezes=matching_freezes)
-    live.wallet_evidence.resting_cash = _RestingCash.capture(live)
+    if fill_read and not fill_read.covered(live):
+        fill_read, cause = None, 'unverified_fill_read'
+    live.wallet_evidence.resting_cash = _RestingCash.capture(live, fill_read)
+    live.wallet_evidence.book_cause = cause or ('missing_mark' if book and not spot_mark else None)
     # Confirmation takes precedence. Only a surviving dispute can carry its
     # original deadlines, including when the reader scheduled a lagging retry.
     for asset, (conflict, failure) in hold_checks.items():
@@ -2202,6 +2276,7 @@ def apply_private_account_update(connector, account):
 
 def apply_balance_detail(connector, detail, *, event_ms=None):
     """Apply one private row, isolating faults so valid siblings can still advance."""
+    connector.wallet_evidence.private_version += 1
     asset = _currency(detail)
     native_ms = venue_update_ms(detail) if asset else None
     if asset and not valid_account_time(detail, native_ms, event_ms):

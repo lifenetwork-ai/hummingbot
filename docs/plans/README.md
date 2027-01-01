@@ -10,6 +10,10 @@ covers the OKX opening schedule, a bounded Spot catalogue, read-only
 preflight, failure rehearsals and a separately approved Live pilot.
 The existing offline bootstrap tests establish the starting point.
 
+The [OKX Spot fill retention plan](MM_OKX_SPOT_FILL_RETENTION_TDD_PLAN.md)
+tracks unnecessary withdrawals after a fill confirmation, per-order
+cash verification, quote restoration and matched busy-period measurements.
+
 The [OKX wallet and order admission refactor](MM_OKX_WALLET_ADMISSION_TDD_PLAN.md)
 separates account observations, order reservations and permission to keep or
 send Spot quotes. It tracks five phases from diagnostic attribution through

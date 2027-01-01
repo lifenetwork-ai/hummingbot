@@ -51,12 +51,12 @@ def acknowledge(entry):
     entry.executor._open_order.order = entry.order
 
 
-async def ladder(monkeypatch, *, buys=0, skew=False, full_ladder=False, depth=10):
+async def ladder(monkeypatch, *, buys=0, skew=False, full_ladder=False, depth=10, pair='BTC-USDT'):
     if skew:
         monkeypatch.setattr(time, 'time', lambda: 1000.)  # Match the provider clock.
     state = await setup_lifecycle(
         monkeypatch, 'okx', TradeType.SELL, runtime_config_managed=True, mm_session_id='session',
-        mm_generation=3, trading_pair='BTC-USDT', max_price='200', initial_anchor='100',
+        mm_generation=3, trading_pair=pair, max_price='200', initial_anchor='100',
         buy_spreads=[.001 * (i + 1) for i in range(buys)] if buys > 1 else [.01],
         sell_spreads=[.001 * (i + 1) for i in range(depth)])
     controller, connector = state.controller, state.connector
@@ -85,7 +85,7 @@ async def ladder(monkeypatch, *, buys=0, skew=False, full_ladder=False, depth=10
 
     wallet = OkxExchange('', '', '', trading_pairs=[], trading_required=False)
     stamp = int(time.time() * 1000) - 500
-    rows = [cash('BTC', 1000, stamp), cash('USDT', 10000, stamp)]
+    rows = [cash(pair.split('-')[0], 1000, stamp), cash('USDT', 10000, stamp)]
 
     def sync():
         for key in ('balance_snapshot', 'balance_faults', 'balance_observation_times',
@@ -2560,7 +2560,7 @@ async def test_wallet_retention_reports_sanitized_failure(monkeypatch, caplog, c
     assert '2.00000001' not in record.getMessage()
 
 
-def committed_buy_guard(state, monkeypatch):
+def committed_buy_guard(state, monkeypatch, *, limit_enabled=True):
     from hummingbot.core import order_submission_guard
     from hummingbot.core.spot_outflow import SpotOutflowProjection
     from hummingbot.core.spot_outflow_guard import SpotOutflowGuard
@@ -2571,11 +2571,12 @@ def committed_buy_guard(state, monkeypatch):
     owner = SimpleNamespace(connectors={'okx': connector}, lost=False, allow_new_orders=True,
                             automatic_recovery=SimpleNamespace(active=False), intent_scopes={},
                             active_intents=set(), sent_intents=set(), cleanup_intents={}, _submission_order_tasks={})
+    pair = state.controller.config.trading_pair
     guard = owner.spot_outflow = SpotOutflowGuard(owner, dict(
-        trading_pair='BTC-USDT', window_seconds=60, max_net_outflow_quote='500', fee_allowance_rate='.01'))
+        trading_pair=pair, buy_limit_enabled=limit_enabled, window_seconds=60, max_net_outflow_quote='500', fee_allowance_rate='.01'))
     guard.binding = guard.identity()
     guard.reason_code = None
-    guard.projection = SpotOutflowProjection(guard.config, 'BTC-USDT', coverage_start_ms=0)
+    guard.projection = SpotOutflowProjection(guard.config, pair, coverage_start_ms=0)
     guard.projection.advance(1000000)
     for level in state.levels:
         order = level.order
@@ -3325,9 +3326,10 @@ async def test_incomplete_base_evidence_cannot_fund_a_sell_on_retry(monkeypatch,
 
 
 def set_base_lot(state, lot='1e-8'):
-    rule = TradingRule('BTC-USDT', min_base_amount_increment=Decimal(lot))
+    pair = state.controller.config.trading_pair
+    rule = TradingRule(pair, min_base_amount_increment=Decimal(lot))
     for connector in (state.wallet, state.connector):
-        connector.trading_rules['BTC-USDT'] = rule
+        connector.trading_rules[pair] = rule
 
 
 @pytest.mark.asyncio

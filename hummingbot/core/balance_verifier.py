@@ -457,7 +457,7 @@ class BalanceVerifier:
 
     def spot_retention_proof(self, connector, quote, *, reserved_base, sell_costs_known, buy_notional, inventory_cap,
                              committed_cost, scoped_buy_ack, inventory_time=None, settled_buys=False, settled_sells=False,
-                             handoff=None, depth_deadline_ns=None):
+                             handoff=None, depth_deadline_ns=None, review_fill=False):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
@@ -490,7 +490,8 @@ class BalanceVerifier:
             cover = None
             if (settled_buys and settled_sells and not handoff
                     and (depth_deadline_ns is not None or failure == 'signed_evidence_changed')):
-                cover = resting_spot_cover(connector, self.asset, self.snapshot, depth_deadline_ns=depth_deadline_ns)
+                cover = resting_spot_cover(connector, self.asset, self.snapshot,
+                                           depth_deadline_ns=depth_deadline_ns, review_fill=review_fill)
             if cover is None:
                 raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause=failure)
             if self.trusted:
@@ -501,10 +502,13 @@ class BalanceVerifier:
                 raise SpotRetentionDenied('wallet_amount_conflict')
             deadline, base_hold, quote_hold = cover
             headroom = self._inventory_after_excess(headroom, base_hold)
-            return SpotRetentionProof.acknowledged(
+            proof = SpotRetentionProof.acknowledged(
                 deadline, quote_disputed=not quote.trusted, buy=buys_covered(quote._retention_floor(quote_hold), headroom),
                 sell=sell_costs_known and reserved_base <= self._retention_floor(base_hold),
                 discounted_base=bool(base_hold.max_excess))
+            if review_fill and connector.wallet_evidence.resting_cash.fill_read is not None:
+                return proof._replace(resting_basis='fill_read')
+            return proof
         for balance in (self, quote):
             if balance.asset not in faults:
                 balance.shared()
@@ -706,6 +710,29 @@ class BalanceVerifier:
         return self.venue_ms > ms or (
             snapshot is not None and type(received_ns) is int and 0 < received_ns < snapshot.read_started_ns
             and snapshot.confirmed_times.get(self.asset) == ms)
+
+    @classmethod
+    def signed_spot_batch_covers(cls, connector, snapshot, pair, checks):
+        """Require both dated rows of this GET. No peer, earlier frame or omitted currency can substitute."""
+        from hummingbot.core.data_type.common import TradeType
+
+        if not checks:
+            return False
+        try:
+            base, quote = pair.split('-')
+            rows = [cls.capture(connector, asset) for asset in (base, quote)]
+            if any(row.snapshot is not snapshot or not row.present or not row.venue_ms
+                   or snapshot.confirmed_times.get(row.asset) != row.venue_ms for row in rows):
+                return False
+            for received_ns, scope in checks:
+                if (type(received_ns) is not int or not 0 < received_ns < snapshot.read_started_ns
+                        or not isinstance(scope, tuple) or len(scope) != 3 or scope[0] != pair
+                        or scope[1] not in (TradeType.BUY, TradeType.SELL)
+                        or not all(row.covers(scope[2], received_ns) for row in rows)):
+                    return False
+            return True
+        except (ValueError, TypeError, ArithmeticError):
+            return False
 
     @classmethod
     def spot_covers_fill(cls, connector, pair, side, fill_at, received_ns, now, max_age, *, connectors=None):

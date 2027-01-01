@@ -719,6 +719,27 @@ class Exchange:
             await asyncio.sleep(self.terminal_read_delay_seconds)
 
     async def control(self, data):
+        if data.get('prepare_fill_tie'):
+            # Only the fill timing scenario uses a balanced cash fixture.
+            # The connector sample contains freezes from an unrelated account.
+            account = self.fixtures['balances']['data'][0]
+            account['uTime'] = millis()
+            for row in account['details']:
+                assert row['cashBal'] == row['availBal']
+                row.update(frozenBal='0', ordFrozen='0', upl='0', uTime=account['uTime'])
+        if data.get('private_allocation_tie'):
+            # Send two distinct allocations at one currency timestamp, with
+            # a later signed truth. Never change principal or simulate a fill.
+            account = self.fixtures['balances']['data'][0]
+            quote = next(row for row in account['details'] if row['ccy'] == 'USDT')
+            stamp = max(int(millis()), int(account['uTime']) + 1)
+            for offset in (1, 2):
+                available = str(Decimal(quote['cashBal']) - offset)
+                row = dict(quote, uTime=str(stamp), availBal=available, availEq=available, frozenBal=str(offset))
+                await self.broadcast(dict(arg=dict(channel='account'),
+                                          data=[dict(uTime=str(stamp + offset), details=[row])]))
+            account['uTime'] = quote['uTime'] = str(stamp + 3)
+
         if 'disconnect_public_feeds' in data and type(data['disconnect_public_feeds']) is not bool:
             return web.json_response({'error': 'invalid_public_disconnect_fault'}, status=400)
         if 'reject_public_handshakes' in data:

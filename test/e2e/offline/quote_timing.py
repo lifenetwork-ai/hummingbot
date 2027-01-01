@@ -87,6 +87,82 @@ def venue_items(ledger):
                        for r in ledger['fills'] if r.get('instType') == 'SPOT'])
 
 
+def fill_window_losses(before, after):
+    """Replay one Spot pair on the venue clock, excluding profile changes and Stop.
+
+    A zero gap is a tie at venue precision. None means no replacement by the
+    end of the observation. Only a positive interval proves a measured gap.
+    """
+    working = ('live', 'partially_filled')
+    seen = {r['clOrdId'] for r in before}
+    active = {r['clOrdId'] for r in before if r['state'] in working}
+    changes = {'buy': defaultdict(dict), 'sell': defaultdict(dict)}
+    assert seen <= {r['clOrdId'] for r in after}
+    assert len({r['instId'] for r in after}) == 1 and all(r['tdMode'] == 'cash' for r in after)
+    for row in after:
+        key = row['clOrdId']
+        if key in seen and key not in active:
+            continue
+        events = changes[row['side']]
+        if key not in active:
+            events[int(row['cTime'])][key] = 'open'
+        if row['state'] not in working:
+            assert row['state'] in ('filled', 'canceled') and int(row['uTime']) >= int(row['cTime'])
+            # A new order closed in its creation tick has no measurable lifetime.
+            events[int(row['uTime'])][key] = row['state']
+
+    result = {'buy': [], 'sell': []}
+    for side, events in changes.items():
+        current = {r['clOrdId'] for r in before if r['side'] == side and r['state'] in working}
+        lost_at = None
+        for timestamp, updates in sorted(events.items()):
+            closing = current.intersection(updates)
+            if current and closing == current:
+                result[side].append(dict(terminal=sorted(updates[key] for key in closing), gap_ms=None))
+                lost_at = timestamp
+            current.difference_update(closing)
+            current.update(key for key, state in updates.items() if state == 'open')
+            if current and lost_at is not None:
+                result[side][-1]['gap_ms'] = timestamp - lost_at
+                lost_at = None
+        assert current == {r['clOrdId'] for r in after if r['side'] == side and r['state'] in working}
+    return result
+
+
+def withdrawal_outcomes(logs, venue, durable):
+    """Count requested levels. Missing or conflicting evidence never counts as a cancellation."""
+    def opaque(identity):
+        return hashlib.sha256(identity.encode()).hexdigest()[:16]
+
+    states = {opaque(row['clOrdId']): (row['state'], durable.get(row['clOrdId'])) for row in venue}
+    counts = defaultdict(Counter)
+    for entry in logs:
+        if entry.get('event') != 'mm_spot_withdrawal':
+            continue
+        refs = json.loads(entry['message'].removeprefix('Spot withdrawal requested '))
+        reasons = (entry.get('withdrawal_decisions') or '').split(',')
+        for i, (side, _, ids) in enumerate(refs):
+            reason = reasons[i] if i < len(reasons) and reasons[i] else 'unknown'
+            result = states.get(ids[0]) if len(ids) == 1 else None
+            outcome = 'unverified'
+            if result == ('canceled', 'OrderCancelled'):
+                outcome = 'canceled'
+            elif side in ('BUY', 'SELL') and result == ('filled', side.title() + 'OrderCompleted'):
+                outcome = 'filled'
+            counts[reason][outcome] += 1
+    return {reason: dict(items) for reason, items in counts.items()}
+
+
+def submission_bounds(logs):
+    """Lifetime bounds from the complete producer log starting at process startup."""
+    ends = Counter()
+    for scope, body in _events(logs):
+        if body['event'] == 'order_submission_stages' and valid_submission_batch(body):
+            key = _engine(scope)
+            ends[key] = max(ends[key], body['to_sequence'])
+    return {key: (1, end) for key, end in ends.items()}
+
+
 def _events(logs):
     seen = set()
     for log in logs:
@@ -183,12 +259,14 @@ def valid_submission_batch(body):
             and all(row.get('completion_sequence') == i for i, row in enumerate(rows, begin + dropped)))
 
 
-def summarize(logs, *, orders=None, fills=None):
+def summarize(logs, *, orders=None, fills=None, sequence_bounds=None):
+    """Bounds must come from the producer or an independent stream, never the export under test."""
     orders, fills = _index(orders or (), 'id'), _index(fills or (), 'order_id')
     opened, pending, snapshots = {}, set(), {}
     slow, stalls = {}, {}
     submissions = defaultdict(dict)
     sequences = defaultdict(list)
+    sent, acknowledged, failures = set(), set(), set()
     intervals = defaultdict(list)
     bursts, totals = defaultdict(dict), Counter()
     metric = {name: defaultdict(list) for name in ('buy', 'sell', 'bursts', 'partition_ms', 'slow_dispatch_ms', 'slow_submit_ms')}
@@ -209,30 +287,49 @@ def summarize(logs, *, orders=None, fills=None):
         if 'quote_replacement' in body and body['at_ns'] > snapshots.get(engine, (0,))[0]:
             snapshots[engine] = body['at_ns'], body['quote_replacement']
         for row in body.get('pending', ()):
-            pending.add((scope, row['lane'], row['order'], row['fill_at_ns']))
+            pending.add((engine, row['lane'], row['order'], row['fill_at_ns']))
         for field in ('completed', 'replacements', 'submission_recent'):
             for row in body.get(field, ()):
                 if (row['operation'] == 'order.submit' and row.get('order') and row.get('error') is False
                         and type(row.get('id')) is int and type(row.get('at_ns')) is int and type(row.get('end_ns')) is int):
                     submissions[engine, row['order']][row['id'], row['at_ns']] = row
+                if row['operation'] == 'order.submit' and row.get('error') is True:
+                    failures.add((engine, row.get('order'), row.get('id'), row.get('at_ns')))
+                if row['operation'] in ('quote.buy_fill', 'quote.sell_fill'):
+                    pending.add((engine, row['lane'], row['order'], row['at_ns']))
                 if row['operation'] not in ('quote.buy_open', 'quote.sell_open', 'quote.buy_send', 'quote.sell_send'):
                     continue
+                attempt = (engine, row['lane'], row['order'], row.get('sent_at_ns'))
+                (sent if row['operation'].endswith('_send') else acknowledged).add(attempt)
                 if 'burst_at_ns' in row:
                     group = bursts[_burst(scope, row)]
                     group.setdefault(_attempt(row), None)
                 if row['operation'].endswith('_open'):
                     opened[scope, row['lane'], row['order'], row['at_ns']] = row
 
-    # Cloud logs may arrive out of order. Count gaps inside the export only.
-    for ranges in sequences.values():
-        previous = None
+    totals['failed_submissions'] = len(failures)
+    totals['sends_without_open'] = len(sent - acknowledged)
+    # Partial exports can only prove internal gaps. A full-run comparison
+    # also accounts for missing processes and truncated first/last batches.
+    for engine in sequences.keys() | (sequence_bounds or {}).keys():
+        ranges = sequences[engine]
+        bounds = (sequence_bounds or {}).get(engine)
+        if sequence_bounds is not None and not bounds:
+            totals['invalid_batches'] += 1
+        previous = bounds[0] - 1 if bounds else None
         for begin, end in sorted(ranges):
             if previous is not None:
                 totals['missing_sequences'] += max(0, begin - previous - 1)
                 if begin <= previous:
                     totals['invalid_batches'] += 1
             previous = max(previous or 0, end)
+        if bounds:
+            totals['missing_sequences'] += max(0, bounds[1] - previous)
+            if previous > bounds[1] or not 0 < bounds[0] <= bounds[1]:
+                totals['invalid_batches'] += 1
         totals['submission_batches'] += len(ranges)
+    totals['window_complete'] = None if sequence_bounds is None else bool(
+        sequence_bounds and not (totals['missing_sequences'] or totals['invalid_batches'] or totals['dropped']))
 
     for (scope, lane, order, _), row in opened.items():
         side = row['side']
@@ -274,6 +371,7 @@ def summarize(logs, *, orders=None, fills=None):
             else:
                 totals['slow_dispatch_unattributed'] += 1
         for name, left, right in (
+            ('first_to_final_proposal_ms', 'first_proposal_at_ns', 'proposal_at_ns'),
             ('proposal_to_write_ms', 'proposal_at_ns', 'headers_sent_at_ns'),
             ('proposal_to_open_ms', 'proposal_at_ns', 'durable_open_at_ns'),
             ('fill_receipt_to_open_ms', 'fill_received_at_ns', 'durable_open_at_ns'),
@@ -292,7 +390,7 @@ def summarize(logs, *, orders=None, fills=None):
                 and proposal == row.get('first_proposal_at_ns')
                 and release and proposal and write and row['fill_at_ns'] <= release <= proposal <= write <= row['at_ns']):
             metric[side]['release_report_to_first_write_ms'].append((write - release) / 1e6)
-        pending.discard((scope, lane, row['replaces'], row['fill_at_ns']))
+        pending.discard((_engine(scope), lane, row['replaces'], row['fill_at_ns']))
         pair_side = orders.get(order)
         verified = pair_side and pair_side[1] == side and pair_side == fills.get(row['replaces'])
         totals['verified_replacements' if verified else 'unverified_replacements'] += 1

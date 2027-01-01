@@ -294,3 +294,131 @@ def test_paced_ladder_requires_complete_bursts_and_durable_session_for_each_orde
         assert ladder_step([first, event(rows[4], extra)], orders, order_sessions=sessions) is None
     assert ladder_step([first, event(rows[4])], orders, order_sessions=sessions) is None
     assert ladder_step([*logs, event(opened('outside', burst_size=4))], orders, order_sessions=sessions) is None
+
+
+def test_qualification_requires_both_edges_per_engine_even_with_duplicate_batches():
+    engine = ('rev', 'owner', 1, 8)
+    bounds = {engine: (1, 3)}
+    batches = [event(opened(completion_sequence=i), from_sequence=i, to_sequence=i) for i in range(1, 4)]
+    for logs, missing in (([], 3), (batches[:2], 1), (batches[1:], 1), ([batches[1]] * 2, 2),
+                          (batches + batches, 0), (list(reversed(batches)), 0)):
+        result = summarize(logs, sequence_bounds=bounds)
+        assert result['missing_sequences'] == missing
+        assert result['window_complete'] is (missing == 0)
+    assert summarize(batches)['window_complete'] is None
+    assert not summarize([*batches, event(opened(completion_sequence=1), process=9,
+                                          from_sequence=1, to_sequence=1)], sequence_bounds=bounds)['window_complete']
+    assert not summarize([event(from_sequence=1, to_sequence=3, dropped_since_previous=3)],
+                         sequence_bounds=bounds)['window_complete']
+
+
+def test_no_open_and_late_open_do_not_disappear_from_a_healthy_percentile():
+    fill = dict(operation='quote.buy_fill', lane='lane', order='prior', at_ns=4)
+    sent = opened(operation='quote.buy_send', replaces='prior', sent_at_ns=10, fill_at_ns=4)
+    final = opened(replaces='prior', sent_at_ns=10, fill_at_ns=4, fill_to_open_ms=20,
+                   first_proposal_at_ns=2_000_000, proposal_count=2)
+    failed = dict(operation='order.submit', order='lost', error=True, at_ns=9, id=5)
+    trace = event(fill, sent, failed)
+    for logs in ([trace], [trace, event(final, generation=2)]):
+        report = summarize(logs)
+        assert report['pending'] == report['sends_without_open'] == report['failed_submissions'] == 1
+    result = summarize([event(final), trace, trace])
+    assert result['pending'] == result['sends_without_open'] == 0
+    assert result['buy']['first_to_final_proposal_ms']['p95'] == 3
+    assert result['failed_submissions'] == 1
+
+
+def test_withdrawal_outcomes_require_matching_durable_and_exchange_evidence():
+    from test.e2e.offline.quote_timing import withdrawal_outcomes
+
+    refs = [['BUY', 'opaque', [hashlib.sha256(b'local').hexdigest()[:16]]], ['SELL', 'another', []]]
+    logs = [dict(event='mm_spot_withdrawal', withdrawal_decisions='quote_refresh,other',
+                 message='Spot withdrawal requested ' + json.dumps(refs))]
+    venue = [dict(clOrdId='local', state='canceled')]
+    assert withdrawal_outcomes(logs, venue, {'local': 'OrderCancelled'}) == {
+        'quote_refresh': {'canceled': 1}, 'other': {'unverified': 1}}
+    assert withdrawal_outcomes(logs, venue, {'local': 'BuyOrderCompleted'})['quote_refresh'] == {'unverified': 1}
+
+
+def test_seeded_wallet_tie_keeps_principal_and_leaves_the_signed_fixture_consistent():
+    import asyncio
+    from decimal import Decimal
+    from test.e2e.offline.exchange import Exchange
+    from unittest.mock import AsyncMock
+
+    account = dict(uTime='500', details=[dict(ccy='USDT', cashBal='100', availBal='100', eq='100', uTime='500')])
+    exchange = Exchange(dict(balances=dict(data=[account])))
+    exchange.broadcast = AsyncMock()
+    # The borrowed connector fixture carries a historical freeze even though
+    # the offline venue models all cash as available.
+    quote = exchange.fixtures['balances']['data'][0]['details'][0]
+    quote['frozenBal'] = '5'
+    asyncio.run(exchange.control(dict(prepare_fill_tie=True)))
+    assert quote['frozenBal'] == '0'
+    asyncio.run(exchange.control(dict(private_allocation_tie=True)))
+    first, second = [call.args[0]['data'][0] for call in exchange.broadcast.await_args_list]
+    a, b = first['details'][0], second['details'][0]
+    assert a['uTime'] == b['uTime'] and int(first['uTime']) < int(second['uTime'])
+    assert a['availBal'] != b['availBal']
+    for row in (a, b):
+        assert Decimal(row['availBal']) + Decimal(row['frozenBal']) == Decimal(row['cashBal']) == 100
+    signed = exchange.fixtures['balances']['data'][0]
+    assert signed['details'][0]['availBal'] == '100' and int(signed['uTime']) > int(second['uTime'])
+
+
+def test_flush_after_switch_keeps_exact_attempt_on_the_same_engine_only():
+    first = event(dict(operation='quote.buy_fill', lane='lane', order='prior', at_ns=4),
+                  opened(operation='quote.buy_send', replaces='prior', sent_at_ns=10, fill_at_ns=4))
+    last = event(opened(replaces='prior', sent_at_ns=10, fill_at_ns=4, fill_to_open_ms=20))
+    last['session_id'] = 'next'
+    assert summarize([first, last])['sends_without_open'] == summarize([first, last])['pending'] == 0
+    last['owner_uuid'] = 'successor'
+    assert summarize([first, last])['sends_without_open'] == summarize([first, last])['pending'] == 1
+
+
+def test_timing_export_preserves_cursor_and_rejects_missing_prefix_and_restarts():
+    from test.e2e.offline.scenarios.mm_quote_timing import SubmissionExport
+    from unittest.mock import Mock
+
+    import pytest
+
+    def page(position, *rows, gap=False, more=False):
+        return 200, dict(items=list(rows), next_cursor=f'stream-{position}', discontinuity=gap, has_more=more)
+
+    harness = Mock()
+    harness.admin.side_effect = [page(0), page(1, 'first', more=True), page(2, 'second'), page(2, gap=True)]
+    export = SubmissionExport(harness, 123)
+    export.drain()
+    export.drain()
+    assert export.items == ['first', 'second']
+    assert harness.admin.call_args.args[-1].endswith('cursor=stream-1')
+    with pytest.raises(AssertionError):
+        export.drain()
+    harness.admin.side_effect = [page(3, 'only last retained')]
+    with pytest.raises(AssertionError):
+        SubmissionExport(harness, 123).drain()
+
+
+def test_last_quote_loss_distinguishes_partial_ladder_cancel_and_fill_gaps():
+    from test.e2e.offline.quote_timing import fill_window_losses
+
+    def order(key, side, start, end=None, state='live'):
+        return dict(clOrdId=key, side=side, instId='LIFE-USDT', tdMode='cash', cTime=str(start),
+                    uTime=str(end or start), state=state)
+
+    initial = [order('a', 'buy', 1), order('b', 'buy', 2), order('c', 'sell', 3)]
+    final = [order('a', 'buy', 1, 5, 'filled'), order('b', 'buy', 2, 6, 'canceled'),
+             order('c', 'sell', 3, 10, 'filled'), order('d', 'buy', 9, 11, 'filled'),
+             order('e', 'sell', 10), order('f', 'sell', 12)]
+    result = fill_window_losses(initial, final)
+    assert result['buy'] == [{'terminal': ['canceled'], 'gap_ms': 3}, {'terminal': ['filled'], 'gap_ms': None}]
+    assert result['sell'] == [{'terminal': ['filled'], 'gap_ms': 0}]
+    assert fill_window_losses(initial, [*final, order('g', 'buy', 4)])['buy'] == []
+
+
+def test_same_tick_new_order_cancel_does_not_lose_an_existing_quote():
+    from test.e2e.offline.quote_timing import fill_window_losses
+
+    original = dict(clOrdId='resident', side='buy', instId='LIFE-USDT', tdMode='cash', cTime='5', state='live')
+    short_lived = dict(original, clOrdId='peer', cTime='8', uTime='8', state='canceled')
+    assert fill_window_losses([original], [original, short_lived])['buy'] == []

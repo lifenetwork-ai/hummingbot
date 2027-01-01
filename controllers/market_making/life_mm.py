@@ -1956,7 +1956,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 settled_buys=settled_ladder and len(matched) + len(retired_buys) == len(resident),
                 settled_sells=settled_ladder and len(matched) == len(resident),
                 inventory_cap=cfg.max_base_inventory - pending_buy, inventory_time=now if cfg.inventory_skew.enabled else None,
-                depth_deadline_ns=hold.deadline_ns if depth_wait else None)
+                depth_deadline_ns=hold.deadline_ns if depth_wait else None, review_fill=not depth_wait)
             comparison = getattr(getattr(connector, 'wallet_evidence', None), 'comparison', None)
             versions = quote.evidence_ms, base.evidence_ms
             for identity, side in resident.items():
@@ -1972,6 +1972,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if reason:
                     withdrawals.setdefault(identity, reason)
             keep = resident.keys() - withdrawals.keys()
+            deadline = min(proof.deadline_ns, handoff_deadline) if handoff_deadline else proof.deadline_ns
+            if refresh_deadline:
+                deadline = min(deadline, refresh_deadline)
+            if proof.resting_basis == 'fill_read':
+                # Without the candidate the verifier rejected the entire book
+                # before individual ACKs could be evaluated.
+                evidence = connector.wallet_evidence
+                active = evidence.fill_read_mode == 'demo' and connector.trading_environment == 'demo'
+                self._observe_fill_review(evidence, resident, keep, withdrawals, deadline, active)
+                if not active:
+                    raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause='signed_evidence_changed')
             if not keep:
                 # Preserve the per-level decision even on a full withdrawal.
                 causes = set(withdrawals.values())
@@ -1981,9 +1992,6 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 elif causes == {'quote_refresh'}:
                     denial = 'quote_refresh'
                 self.processed_data['retention_denial'] = denial
-            deadline = min(proof.deadline_ns, handoff_deadline) if handoff_deadline else proof.deadline_ns
-            if refresh_deadline:
-                deadline = min(deadline, refresh_deadline)
             if depth_wait and (withdrawals or not keep or time.monotonic_ns() >= deadline):
                 return reject('no_verified_quotes')
             retained_sells = sum(resident[key] == TradeType.SELL for key in keep) if proof.sell_handoff_covered else 0
@@ -2003,6 +2011,29 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if self._executor_progress is not None and self.config.connector_name == 'okx':
             self._wallet_confirmations = okx_account_observations.pending_wallet_rechecks(
                 connector, self.config.trading_pair, for_retention=True)
+
+    def _observe_fill_review(self, evidence, resident, keep, withdrawals, deadline, active):
+        """A missing diagnostic must never change either KEEP or the reference denial."""
+        comparison = evidence.comparison
+        try:
+            keep_ids = tuple(sorted(diagnostic_executor_id(dict(id=key)) for key in keep))
+            denied = tuple(sorted((diagnostic_executor_id(dict(id=key)), reason)
+                                  for key, reason in withdrawals.items()))
+            review = (evidence.snapshot.read_started_ns, deadline, keep_ids, denied)
+            if comparison.last_fill_review != review:
+                comparison.last_fill_review = review
+                comparison.fill_reviews += 1
+                comparison.fill_peers += len(keep)
+                buys = sum(resident[key] == TradeType.BUY for key in keep)
+                self.logger().info('Reviewed Spot peers after a fill read', extra=dict(
+                    event='mm_spot_fill_read_review', reason_code='signed_evidence_changed',
+                    wallet_fill_applied=active, wallet_retained_buy_peers=buys,
+                    wallet_retained_sell_peers=len(keep) - buys,
+                    wallet_book_cause=evidence.book_cause, wallet_keep_ids=','.join(keep_ids),
+                    wallet_fill_denials=','.join(f'{key}={reason}' for key, reason in denied),
+                    wallet_keep_deadline_ns=deadline, **evidence.wait_fields(time.monotonic_ns())))
+        except Exception:
+            comparison.dropped += 1
 
     def apply_spot_retention(self, plan):
         if plan.resting_basis and plan.keep:
@@ -2233,6 +2264,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         return (self._quote_executor_authorized(config.id, config.controller_id, config.mm_session_id, config.mm_generation)
                 and config.level_id in self.get_not_active_levels_ids([]))
 
+    def quote_executor_denial(self, scope):
+        return self._quote_executor_denial(scope.get('id'), scope.get('controller_id'),
+                                           scope.get('mm_session_id'), scope.get('mm_generation'))
+
     def native_entry_denial(self, connector, order, level_id, scope):
         """Revalidate immutable terms without mutating the last proposal's evidence."""
         denial = None
@@ -2242,8 +2277,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             denial = reason
 
         try:
-            denial = self._quote_executor_denial(scope.get('id'), scope.get('controller_id'),
-                                                 scope.get('mm_session_id'), scope.get('mm_generation'))
+            denial = self.quote_executor_denial(scope)
             if denial:
                 return denial
             if (scope.get('level_id') != level_id or scope.get('connector_name') != self.config.connector_name
