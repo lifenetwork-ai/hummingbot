@@ -155,9 +155,17 @@ An enabled guard starts waiting. At least two distinct public book observations
 must pass the tighter boundary and the configured delay must elapse. Only the
 controller's existing control loop samples recovery. Readiness/final-send checks
 can revoke admission but cannot advance recovery or manufacture samples. Invalid
-observations reset recovery; restart resets the delay while retaining session
-anchors/deadlines. First admission captures `session_start_mid` from qualified
+observations reset the sample count and delay. Restart resets the delay while
+retaining session anchors and deadlines. First admission captures `session_start_mid` from qualified
 target depth. Repeated checks preserve the existing spread multiplier.
+
+When an admitted strict guard briefly loses usable depth, it can resume
+within the outer deviation limit after two newer qualified public books and
+the full configured delay. This applies to filtered or empty depth, inconsistent
+own depth and a book that changed during observation. A gap longer than
+`max_data_age_seconds` between recovery observations, a stale feed, a price
+breach or a reset requires the tighter band again. Manual sideways ranges
+retain their tighter resume rules. No invalid book grants admission.
 
 Guard breaches block new orders immediately. An already admitted OKX Spot-only
 session can briefly keep its existing ladder when exactly one acknowledged price
@@ -590,9 +598,12 @@ BUY estimates are null. Every ordinary trading gate must still pass. Owner loss
 marks the snapshot stale and hides current capacity. A cold stopped process shows
 the binding with unknown current amounts until reconstruction.
 
-When a managed BUY has filled completely but its native terminal check is
-pending, a matching signed order, full fill history and unchanged order
-recheck can finish the pending update through the same tracker. In
+For a fully executed managed Spot BUY, a matching signed order, complete
+fill history and unchanged order recheck can finish the update through the
+same tracker even before the private terminal update arrives. The first
+live pass permits one additional fill-history read after 250 ms when the
+history lags a full execution. Missing evidence keeps the reservation and
+the normal retry schedule. In
 `spot_terminal_proof_timing` with `scope=outflow`, `proof_apply_us` measures
 that attempt including the ownership recheck. Look for `reason_code=verified`
 to confirm settlement. A deferred write leaves the reservation in place.
@@ -803,7 +814,12 @@ scaled down if necessary to fit ordinary allocation (or the smaller active
 bootstrap allocation). Existing connector quantization rounds down; zero/below-
 minimum levels are skipped. Active/shutting-down executors reserve their full
 original proposed allocation, including partial fills, before additional levels
-are accepted. Rejected allocation is never redistributed to another side.
+are accepted. When both sides already have active orders and several Spot
+levels need replacement, the controller protects exchange minimum lots for
+later candidates that fit the remaining budget. It gives the opposite side
+the next slot when available. Each candidate still has to pass the ordinary
+funding, inventory and price checks. No candidate can grow beyond its
+skew-adjusted size.
 
 Ordinary spot outflow, available-balance and inventory caps then apply. These
 remain independent risk checks. Perpetual/shared-collateral admission still uses

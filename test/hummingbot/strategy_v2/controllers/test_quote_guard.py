@@ -487,3 +487,49 @@ def test_full_fill_conflict_during_book_scan_invalidates_the_visibility_hint():
                              ask_entries=lambda: [OrderBookRow(101, 20, 1000)])
     view = observe_market(connector, sample, own.trading_pair, now=1000, max_age_seconds=10, max_levels=5, max_orders=10)
     assert view.market_mid is None and view.detail == "inconsistent_own_depth"
+
+
+@pytest.mark.parametrize('own_depth', [True, False])
+def test_admitted_book_gap_in_outer_band_requires_fresh_samples_and_full_delay(own_depth):
+    guard = ready_guard()
+    ref = Decimal('101.42574')
+    gap = (observation([order(price='100')], bids=[(99, 100)], timestamp=1003, now=1003)
+           if own_depth else observation(bids=[], timestamp=1003, now=1003))
+    assert not guard.evaluate(gap, ref, 3)['ready']
+    assert not guard.evaluate(gap, ref, 3.1, sample=True)['ready']
+    for ts, now, samples in [(1003, 3.2, 0), (1004, 4, 1), (1004, 4.5, 1), (1005, 5, 2)]:
+        state = guard.evaluate(observation(timestamp=ts, now=ts), ref, now, sample=True)
+        assert not state['ready'] and state['recovery_valid_samples'] == samples
+    fresh = observation(timestamp=1006, now=1006)
+    assert not guard.evaluate(fresh, ref, 6)['ready']
+    assert guard.evaluate(fresh, ref, 6, sample=True)['ready']
+
+
+@pytest.mark.parametrize('interruption', ['cold', 'price', 'price_after_gap', 'stale', 'explicit_reset'])
+def test_book_gap_cannot_clear_strict_recovery(interruption):
+    guard = QuoteGuard(policy()) if interruption == 'cold' else ready_guard()
+    if interruption == 'price':
+        guard.evaluate(observation(), Decimal('103'), 2.5)
+    guard.evaluate(observation(bids=[], timestamp=1003, now=1003), Decimal('100'), 3)
+    if interruption == 'price_after_gap':
+        guard.evaluate(observation(timestamp=1004, now=1004), Decimal('103'), 4)
+    if interruption == 'stale':
+        guard.evaluate(observation(timestamp=980), Decimal('100'), 4)
+    if interruption == 'explicit_reset':
+        guard.invalidate()
+    for ts in range(1005, 1010):
+        assert not guard.evaluate(observation(timestamp=ts, now=ts), Decimal('101.5'), ts - 1000, sample=True)['ready']
+
+
+@pytest.mark.parametrize('qualified_first', [False, True])
+def test_long_gap_requires_inner_band_even_after_one_good_book(qualified_first):
+    guard = QuoteGuard(policy(), max_gap_seconds=3)
+    ref = Decimal('100')
+    guard.evaluate(observation(), ref, 0, sample=True)
+    assert guard.evaluate(observation(timestamp=1002, now=1002), ref, 2, sample=True)['ready']
+    assert not guard.evaluate(observation(bids=[], timestamp=1003, now=1003), ref, 3)['ready']
+    if qualified_first:
+        guard.evaluate(observation(timestamp=1004, now=1004), ref, 4, sample=True)
+    for now in range(8, 12):
+        fresh = observation(timestamp=1000 + now, now=1000 + now)
+        assert not guard.evaluate(fresh, Decimal('101.5'), now, sample=True)['ready']

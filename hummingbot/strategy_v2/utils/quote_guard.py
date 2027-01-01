@@ -267,7 +267,8 @@ def _observe_market(connector, book, pair, now, max_age_seconds, max_levels, max
 
 
 class QuoteGuard:
-    def __init__(self, config, sideways_range=None):
+    def __init__(self, config, sideways_range=None, *, max_gap_seconds=10):
+        self.max_gap_seconds = float(max_gap_seconds)
         self.config, self.sideways_range = config, sideways_range
         self.invalidate()
 
@@ -275,15 +276,17 @@ class QuoteGuard:
         self.blocked = True
         self.good_since = self.good_since_epoch = self.last_token = None
         self.valid_samples = 0
-        self._own_depth_recovery_after = None
+        self._book_after = None
+        self._book_progress_at = None
+        self._fast_depth = False
 
     @property
     def recovering_own_depth(self):
-        return self._own_depth_recovery_after is not None
+        return self._fast_depth
 
     @property
     def own_depth_recovery_after(self):
-        return self._own_depth_recovery_after
+        return self._book_after if self._fast_depth else None
 
     def price_check(self, midpoint, reference):
         if midpoint is None:
@@ -301,39 +304,52 @@ class QuoteGuard:
             inner = inner and limits.resume_lower_price <= midpoint <= limits.resume_upper_price
         return reason, deviation, inner
 
+    def _sample(self, observation, now):
+        # Tracker-only corrections cannot substitute for newer public books.
+        if self._book_after is not None and (observation.book_at is None or observation.book_at < self._book_after):
+            return
+        newer = self._book_after is None or observation.book_at > self._book_after
+        if newer and observation.token != self.last_token:
+            if self.good_since is None or now < self.good_since:
+                self.good_since, self.good_since_epoch = now, observation.observed_at
+                self.valid_samples = 0
+            self.last_token = observation.token
+            self.valid_samples = min(2, self.valid_samples + 1)
+            if self._book_after is not None:
+                self._book_after = observation.book_at
+                self._book_progress_at = now
+        if self.valid_samples >= 2 and (self._fast_depth or now - self.good_since >= float(self.config.recovery_delay_seconds)):
+            self.blocked = False
+            self._fast_depth = False
+            self._book_after = self._book_progress_at = None
+
     def evaluate(self, observation, reference, monotonic_now, *, sample=False):
         reason, deviation, inner = self.price_check(observation.market_mid, reference)
-        if reason is not None or (self.blocked and not inner):
-            depth_recovery_after = None
-            if (self.config.mode == "strict" and observation.market_mid is None
-                    and observation.detail == "inconsistent_own_depth" and observation.book_at is not None):
-                # An admitted market can briefly see its own order change
-                # on one stream before the other. Block new orders immediately.
-                if not self.blocked:
-                    depth_recovery_after = observation.book_at
-                elif self._own_depth_recovery_after is not None:
-                    depth_recovery_after = max(self._own_depth_recovery_after, observation.book_at)
+        # A brief loss of usable depth is not a price excursion. Only an
+        # already admitted guard can retain the outer price band. A breach,
+        # stale feed or explicit reset always restores strict hysteresis.
+        if self._book_progress_at is not None and not 0 <= monotonic_now - self._book_progress_at <= self.max_gap_seconds:
             self.invalidate()
-            self._own_depth_recovery_after = depth_recovery_after
-        elif self.blocked and sample:
-            # A tracker-only correction or a different view of the same
-            # public book cannot substitute for two newer qualified books.
-            recovering_depth = self._own_depth_recovery_after is not None
-            if (observation.token != self.last_token
-                    and (not recovering_depth
-                         or (observation.book_at is not None and observation.book_at > self._own_depth_recovery_after))):
-                if self.good_since is None or monotonic_now < self.good_since:
-                    self.good_since, self.good_since_epoch = monotonic_now, observation.observed_at
-                    self.valid_samples = 0
-                self.last_token = observation.token
-                self.valid_samples = min(2, self.valid_samples + 1)
-                if recovering_depth:
-                    self._own_depth_recovery_after = observation.book_at
-            # The current observation is still qualified. The timer can finish
-            # recovery once two distinct samples have already qualified.
-            if self.valid_samples >= 2 and (recovering_depth or monotonic_now - self.good_since >= float(self.config.recovery_delay_seconds)):
-                self.blocked = False
-                self._own_depth_recovery_after = None
+        if reason is not None:
+            book_gap = (self.config.mode == "strict" and observation.market_mid is None
+                        and observation.book_at is not None and (not self.blocked or self._book_after is not None)
+                        and observation.detail in ("inconsistent_own_depth", "empty_or_filtered_depth",
+                                                   "inconsistent_observation"))
+            fast = (observation.detail == "inconsistent_own_depth" and (not self.blocked or self._fast_depth))
+            after, progress = self._book_after, self._book_progress_at
+            self.invalidate()
+            if book_gap:
+                self._book_after = observation.book_at if after is None else max(after, observation.book_at)
+                self._book_progress_at = monotonic_now if progress is None else progress
+                self._fast_depth = fast
+        elif self.blocked and not inner and (self._book_after is None or self.sideways_range is not None):
+            self.invalidate()
+        elif self.blocked:
+            # Outside the inner band never take the expedited own-depth path.
+            if not inner:
+                self._fast_depth = False
+            if sample:
+                self._sample(observation, monotonic_now)
         return dict(enabled=True, mode="strict", ready=not self.blocked,
                     reason_code=reason or ("guard_recovering" if self.blocked else None),
                     data_quality=observation.quality, detail=observation.detail,

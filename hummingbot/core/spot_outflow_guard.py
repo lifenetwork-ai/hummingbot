@@ -1130,10 +1130,12 @@ class SpotOutflowGuard:
                     and committed_full_fill(self.projection, connector, order)
                     and await self._confirm_committed_fill(client_id))
 
-        # An ordered read follows the speculative one. Only the first live
-        # pass with a missing native execution gets one more visibility retry.
+        # Either stream can lead. Give a lagging fills page one bounded
+        # visibility retry on the first live pass, never on every backoff.
         delays = [0, .15] if fetch is not None else [.15]
-        if (full and order.current_state == OrderState.FILLED and order.executed_amount_base < expected_amount
+        if (full and ((order.current_state == OrderState.FILLED and order.executed_amount_base < expected_amount)
+                      or (order.is_open and order.executed_amount_base == expected_amount
+                          and acknowledged_managed_order(order)))
                 and client_id not in self.terminal_failures and retry_deadline is None and self.owner.allow_new_orders
                 and not evidence.conflicts and not evidence.unresolved_ids):
             delays.append(.25)
@@ -1267,11 +1269,10 @@ class SpotOutflowGuard:
             return True
 
     def _can_resume_pending_fill(self, recorder, connector, order, status, total, snapshot):
-        """A complete signed proof can supply the poll a pending native BUY was waiting for."""
+        """A signed order/fills/order proof can precede the private terminal update."""
         evidence = order_evidence(order)
         return (status.new_state == OrderState.FILLED and order.is_open
                 and total == order.amount == order.executed_amount_base
-                and getattr(order, '_terminal_proof_pending', False) is True
                 and not getattr(order, '_terminal_proof_active', False)
                 and acknowledged_managed_order(order) and recorder.cleanup_operation_id is None
                 and self.owner.spot_outflow is self and self.owner.allow_new_orders

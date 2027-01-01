@@ -337,7 +337,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._startup_retry = None
         self._startup_stage = "not_started"
         self._startup_retry_sleep = asyncio.sleep
-        self._quote_guard = QuoteGuard(config.quote_guards, config.sideways_range)
+        self._quote_guard = QuoteGuard(config.quote_guards, config.sideways_range, max_gap_seconds=config.max_data_age_seconds)
         self._own_depth_recheck_until = 0.
         self._depth_hold: Optional[_DepthHold] = None
         self.quote_guard_recovered: Optional[asyncio.Event] = None
@@ -703,8 +703,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             except ValueError:
                 self.config = previous
                 raise
-            if (self.config.quote_guards, self.config.sideways_range) != (previous.quote_guards, previous.sideways_range):
-                self._quote_guard = QuoteGuard(self.config.quote_guards, self.config.sideways_range)
+            if (self.config.quote_guards, self.config.sideways_range, self.config.max_data_age_seconds) != (
+                    previous.quote_guards, previous.sideways_range, previous.max_data_age_seconds):
+                self._quote_guard = QuoteGuard(self.config.quote_guards, self.config.sideways_range,
+                                               max_gap_seconds=self.config.max_data_age_seconds)
 
     def _fresh_price(self, connector_name, pair, initial_anchor=None):
         connector = self.market_data_provider.get_connector_with_fallback(connector_name)
@@ -2120,7 +2122,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             reject('fee_basis_unavailable', side, level_id=level_id)
             return None
 
-    def _admit_entry(self, connector, budget, side, level_id, price, amount, *, candidate=None, first_limit=None, reject=None):
+    def _admit_entry(self, connector, budget, side, level_id, price, amount, *, candidate=None, allocation_limit=None, reject=None):
         """Consume the budget only on acceptance. Native orders have immutable terms."""
         from hummingbot.core.order_submission_guard import recovery_side_permitted, spot_buy_preview
 
@@ -2139,7 +2141,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return None
         spot = self.config.connector_name == 'okx'
         buy = side == TradeType.BUY
-        available = first_limit if first_limit is not None else budget.allocation
+        available = allocation_limit if allocation_limit is not None else budget.allocation
         reason = 'allocation_limit'
         debit = None
         if spot and self.config.runtime_config_managed:
@@ -2198,9 +2200,9 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             budget.planned_buy += cost
         return amount
 
-    def _admit_candidate(self, connector, budget, config, *, first_limit=None):
+    def _admit_candidate(self, connector, budget, config, *, allocation_limit=None):
         amount = self._admit_entry(connector, budget, config.side, config.level_id, config.entry_price, config.amount,
-                                   candidate=config, first_limit=first_limit)
+                                   candidate=config, allocation_limit=allocation_limit)
         if amount is None:
             return None
         return config if amount == config.amount else config.model_copy(update={'amount': amount})
@@ -2304,7 +2306,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if self._inventory_floor is None:
                     ready.sort(key=lambda a: not self._requote.is_handoff(a.executor_config))
                 actions = ready
-            first_limit = self._prioritize_missing_sides(connector, actions, budget.allocation) if budget.fit_spot else None
+            reserves = self._spot_batch_reserves(connector, actions, budget.allocation) if budget.fit_spot else {}
             accepted = []
             for index, action in enumerate(actions):
                 candidate = action.executor_config
@@ -2314,8 +2316,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                     else:
                         self._quote_reason('wallet_requote_wait', candidate.side, level_id=candidate.level_id)
                     continue
-                config = self._admit_candidate(connector, budget, candidate,
-                                               first_limit=first_limit if index == 0 else None)
+                limit = budget.allocation - reserves[index] if index in reserves else None
+                config = self._admit_candidate(connector, budget, candidate, allocation_limit=limit)
                 if config is None:
                     continue
                 if rebuilding:
@@ -2475,31 +2477,54 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._spot_depth_limit = None
         return ready
 
-    def _prioritize_missing_sides(self, connector, actions, remaining):
-        """Keep retiring orders reserved and give each missing side a viable first level."""
+    def _spot_batch_reserves(self, connector, actions, remaining):
+        """Protect later viable lots without spending funds held by retiring orders."""
         working = {e.config.side for e in self.executors_info if e.is_active and e.status != RunnableStatus.SHUTTING_DOWN}
         if len(working) == 1:
             actions.sort(key=lambda action: action.executor_config.side in working)
-        if working or len(actions) < 2 or remaining <= 0 or remaining >= self._quote_budget():
-            return None
+            return {}
+        if len(actions) < 2 or remaining <= 0 or remaining >= self._quote_budget():
+            return {}
+        if working and sum(a.executor_config.amount * a.executor_config.entry_price for a in actions) <= remaining:
+            return {}
         first = actions[0].executor_config
-        other = next((i for i, action in enumerate(actions) if action.executor_config.side != first.side), None)
-        if other is None:
-            return None
-        second = actions[other].executor_config
-        actions.insert(1, actions.pop(other))
-        cost = first.entry_price * first.amount
-        combined = cost + second.entry_price * second.amount
-        if combined <= remaining:
-            return None
+        other = next((i for i, a in enumerate(actions) if a.executor_config.side != first.side), None)
+        if other is not None:
+            actions.insert(1, actions.pop(other))
         rule = connector.trading_rules[self.config.trading_pair]
         if not rule.min_base_amount_increment.is_finite() or rule.min_base_amount_increment <= 0:
-            return None
-        minimum = self._minimum_quantity(rule, first.entry_price) * first.entry_price
-        reserve = self._minimum_quantity(rule, second.entry_price) * second.entry_price
-        if minimum + reserve > remaining:
-            return None
-        return max(minimum, min(remaining - reserve, remaining * cost / combined))
+            return {}
+        if not working:
+            # Preserve the proportional opening pair before funding any depth.
+            if other is None:
+                return {}
+            second = actions[1].executor_config
+            cost = first.entry_price * first.amount
+            combined = cost + second.entry_price * second.amount
+            minimum = self._minimum_quantity(rule, first.entry_price) * first.entry_price
+            reserve = self._minimum_quantity(rule, second.entry_price) * second.entry_price
+            if combined <= remaining or minimum + reserve > remaining:
+                return {}
+            return {0: remaining - max(minimum, min(remaining - reserve, remaining * cost / combined))}
+
+        # Concurrent fills can leave several holes on the same side. Only
+        # reserve minimum lots that fit, then let each admission use any
+        # surplus left by earlier resizing or rejections.
+        minimums = []
+        free = remaining
+        for action in actions:
+            price = action.executor_config.entry_price
+            minimum = self._minimum_quantity(rule, price) * price
+            if minimum > free:
+                break
+            minimums.append(minimum)
+            free -= minimum
+        reserves = {}
+        protected = Decimal(0)
+        for index in range(len(minimums) - 1, 0, -1):
+            protected += minimums[index]
+            reserves[index - 1] = protected
+        return reserves
 
     def _fit_managed_spot_amount(self, connector, config, remaining_quote):
         """Use free allocation while retaining the full reservation of every working order."""

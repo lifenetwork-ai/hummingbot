@@ -1426,11 +1426,11 @@ def test_spot_outflow_dispatch_only_verifies_existing_reservation(owned, monkeyp
 
 
 @pytest.mark.parametrize('case', [
-    'pending', 'pending_during_read', 'busy', 'replaced', 'stopping', 'changed', 'missing_fill',
+    'rest_first', 'late_page', 'pending', 'pending_during_read', 'busy', 'replaced', 'stopping', 'changed', 'missing_fill',
     'unconfirmed', 'prior_conflict', 'tracker_deferred',
 ])
 def test_outflow_full_proof_finishes_pending_native_buy_without_waiting_for_next_poll(owned, case, caplog):
-    """A complete signed order/fills/order proof arrives after the native update failed."""
+    """A complete signed proof may race or follow the native terminal update."""
     from test.hummingbot.cli.test_service_availability import host
 
     from hummingbot.core.okx_fill_proof import order_evidence
@@ -1439,7 +1439,8 @@ def test_outflow_full_proof_finishes_pending_native_buy_without_waiting_for_next
     order, event = fully_executed_buy(owned)
     order.current_state = OrderState.OPEN
     order._managed_recovery_order = True
-    order._terminal_proof_pending = case not in ('pending', 'pending_during_read')
+    if case not in ('rest_first', 'late_page'):
+        order._terminal_proof_pending = case not in ('pending', 'pending_during_read')
     order._terminal_proof_active = case == 'busy'
     tracker = owned.market._order_tracker
     tracker.start_tracking_order(order)
@@ -1480,6 +1481,9 @@ def test_outflow_full_proof_finishes_pending_native_buy_without_waiting_for_next
     owned.market._request_order_update = status
     owned.market._request_order_fills = AsyncMock(return_value=dict(code='0', data=[] if case == 'missing_fill' else [fill]))
 
+    if case == 'late_page':
+        owned.market._request_order_fills.side_effect = [dict(code='0', data=[])] * 3 + [dict(code='0', data=[fill])]
+
     async def run():
         if case == 'pending':
             # The native FILLED update arrived before its durable read could succeed.
@@ -1489,18 +1493,24 @@ def test_outflow_full_proof_finishes_pending_native_buy_without_waiting_for_next
             assert order._terminal_proof_pending and order.current_state == OrderState.OPEN
         service.poll_outflow()
         await service.outflow_task
-        if case == 'pending':
+        if case == 'missing_fill':
+            assert owned.market._request_order_fills.await_count == 4
+            assert service._outflow_retry_at > time.monotonic()
+            assert not await guard.reconcile_terminal()
+            assert owned.market._request_order_fills.await_count == 7
+        if case in ('pending', 'rest_first', 'late_page'):
+            update = owned.market._order_update_from_data(order, detail)
             assert order.current_state == OrderState.FILLED
             await tracker.process_order_update(update)  # A late poll must not settle the order twice.
 
     owned.loop.run_until_complete(run())
-    if case in ('pending', 'pending_during_read'):
-        assert order.current_state == OrderState.FILLED and not order._terminal_proof_pending
+    if case in ('pending', 'pending_during_read', 'rest_first', 'late_page'):
+        assert order.current_state == OrderState.FILLED and not getattr(order, '_terminal_proof_pending', False)
         assert len([r for r in caplog.records if hasattr(r, 'proof_apply_us') and r.reason_code == 'verified']) == 1
         assert not guard.terminal_pending and not guard.projection.reservations
         assert guard.projection.net == order.amount * order.price
         assert service._outflow_retry_at == 0
-        assert statuses == [order, order] and owned.market._request_order_fills.await_count == 1
+        assert statuses == [order, order] and owned.market._request_order_fills.await_count == (4 if case == 'late_page' else 1)
         controller.notify_spot_outflow_ready.assert_called_once_with(order.trading_pair)
         with owned.manager.get_new_session() as db:
             assert db.get(Order, 'a').last_status == 'BuyOrderCompleted'

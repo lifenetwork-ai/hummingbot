@@ -102,7 +102,8 @@ def btc_edge_controller(pct, *, fee_floor=True, **updates):
     from test.hummingbot.strategy_v2.controllers.test_quote_guard import book
     item, prices = make_controller(configuration(
         trading_pair='BTC-USDT', min_price='1', max_price='1000000', initial_anchor='63816.75',
-        total_amount_quote='100', max_base_inventory='2', buy_spreads=[.001, .002], sell_spreads=[.001, .002],
+        total_amount_quote='100', max_base_inventory='2',
+        buy_spreads=updates.pop('buy_spreads', [.001, .002]), sell_spreads=updates.pop('sell_spreads', [.001, .002]),
         inventory_skew=dict(enabled=True, inventory_range_pct='.02'), spread_policy=dict(fee_floor=fee_floor), **updates))
     prices['BTC-USDT'] = Decimal('63816.75')
     connector = item.market_data_provider.get_connector_with_fallback.return_value
@@ -585,3 +586,49 @@ async def test_native_gate_rechecks_without_resizing_or_double_counting(monkeypa
         connector.get_available_balance.side_effect = lambda _: Decimal('.00004')
         assert not host.mm_runtime_order_ready(connector, order)
         assert order.amount == entry.amount
+
+
+def working_spot_quote(connector, side, index, notional):
+    from hummingbot.core.data_type.common import OrderType
+    from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState
+
+    level = f'{side.name.lower()}_{index}'
+    price = Decimal(63000 - index if side == TradeType.BUY else 64000 + index)
+    pair = 'BTC-USDT'
+    amount = connector.quantize_order_amount(pair, Decimal(notional) / price)
+    config = SimpleNamespace(id=level, trading_pair=pair, side=side, level_id=level, amount=amount, entry_price=price)
+    connector.in_flight_orders[level] = InFlightOrder(
+        level, pair, OrderType.LIMIT_MAKER, side, amount, 999, price, 'ack-' + level, OrderState.OPEN)
+    return SimpleNamespace(id=level, is_active=True, is_trading=False, status=RunnableStatus.RUNNING, close_type=None,
+                           custom_info={'level_id': level, 'order_ids': [level]}, config=config)
+
+
+@pytest.mark.parametrize('working_buy,working_sell', [('1.32', '94.84'), ('94.84', '1.32')])
+def test_managed_refill_reserves_room_for_both_sides_with_existing_quotes(working_buy, working_sell):
+    item, connector = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    item.executors_info = [working_spot_quote(connector, TradeType.BUY, 1, working_buy),
+                           working_spot_quote(connector, TradeType.SELL, 1, working_sell)]
+    proposals = [a.executor_config for a in item.create_actions_proposal()]
+    assert {c.side for c in proposals} == {TradeType.BUY, TradeType.SELL}
+    assert item._reserved_quote() + sum(c.entry_price * c.amount for c in proposals) <= 100
+    for config in proposals:
+        assert config.amount >= connector.trading_rules['BTC-USDT'].min_order_size
+        queued = config.model_copy(update={'controller_id': item.config.id})
+        assert item.prepare_entry_order(queued) == queued
+
+
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('occupied,levels', [('47.42', [0, 2]), ('48.4', [0]), ('49', [])])
+def test_two_fills_on_one_side_share_remaining_allocation_with_a_live_peer(side, occupied, levels):
+    item, connector = btc_edge_controller('.5', runtime_config_managed=True, mm_session_id='mm', mm_generation=1,
+                                          **{side.name.lower() + '_spreads': [.001, .002, .004]})
+    item.admit_session('mm', 1)
+    other = TradeType.SELL if side == TradeType.BUY else TradeType.BUY
+    item.executors_info = [working_spot_quote(connector, side, 1, '1.32'),
+                           working_spot_quote(connector, other, 0, occupied),
+                           working_spot_quote(connector, other, 1, occupied)]
+    proposals = [a.executor_config for a in item.create_actions_proposal()]
+    assert [c.level_id for c in proposals] == [f'{side.name.lower()}_{index}' for index in levels]
+    assert item._reserved_quote() + sum(c.entry_price * c.amount for c in proposals) <= 100
+    assert all(c.amount >= connector.trading_rules['BTC-USDT'].min_order_size for c in proposals)
