@@ -636,20 +636,31 @@ def test_managed_controller_startup_is_fenced_off_loop_and_all_or_nothing(owned,
                 assert retained._staged_rate_sources is None and retained._rates_update_task is None
             assert not [task for task in asyncio.all_tasks() - before if not task.done()]
         else:
-            fence = owned.owner.fence_recorder_session
-            attempted = asyncio.Event()
+            store = owned.recorder.store_managed_controller_configs
+            conflicts = []
 
-            def observe_fence(*args, **kwargs):
-                owned.loop.call_soon_threadsafe(attempted.set)
-                return fence(*args, **kwargs)
+            async def store_under_contention(batch):
+                # History and position reads must finish before the test takes
+                # the lock. Only the event loop can release it for the retry.
+                with owned.engine.connect() as blocker:
+                    blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE')).all()
 
-            monkeypatch.setattr(owned.owner, 'fence_recorder_session', observe_fence)
-            with owned.engine.begin() as blocker:
-                blocker.execute(text('SELECT bot_id FROM bot_state FOR UPDATE'))
-                task = asyncio.create_task(V2WithControllers.create_with_async_history({}, config))
-                await asyncio.wait_for(attempted.wait(), 3)
-                assert not task.done()
-            strategy = await asyncio.wait_for(task, 4)
+                    def release_after_conflict(context):
+                        if ('FOR SHARE NOWAIT' in (context.statement or '')
+                                and getattr(context.original_exception, 'pgcode', None) == '55P03'):
+                            conflicts.append(threading.get_ident())
+                            owned.loop.call_soon_threadsafe(blocker.rollback)
+
+                    event.listen(owned.engine, 'handle_error', release_after_conflict)
+                    try:
+                        await store(batch)
+                        assert not blocker.in_transaction()
+                    finally:
+                        event.remove(owned.engine, 'handle_error', release_after_conflict)
+
+            monkeypatch.setattr(owned.recorder, 'store_managed_controller_configs', store_under_contention)
+            strategy = await V2WithControllers.create_with_async_history({}, config)
+            assert conflicts and main not in conflicts
             assert set(strategy.controllers) == {'first', 'second'}
 
     try:
