@@ -15,6 +15,7 @@ import pytest
 from hummingbot.connector import okx_account_observations, okx_account_poll
 from hummingbot.connector.exchange.okx.okx_exchange import OkxExchange
 from hummingbot.connector.trading_rule import TradingRule
+from hummingbot.core.data_type import in_flight_order
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee
@@ -27,6 +28,8 @@ from hummingbot.strategy_v2.utils.mm_spread import SpreadPolicy, SpreadPolicyCon
 
 def use_wallet_clock(monkeypatch, clock, *, observation_clock=None):
     monkeypatch.setattr(time, 'monotonic_ns', clock)
+    # Fill receipts and REST reads must share the same process-local clock.
+    monkeypatch.setattr(in_flight_order, 'monotonic_ns', clock)
     monkeypatch.setattr(okx_account_poll, 'monotonic_ns', clock)
     monkeypatch.setattr(okx_account_observations, 'monotonic_ns', observation_clock or clock)
 

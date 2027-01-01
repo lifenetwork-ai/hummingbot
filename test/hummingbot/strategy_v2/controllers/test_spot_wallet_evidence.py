@@ -1321,6 +1321,7 @@ async def test_signed_fill_book_spans_only_the_proved_retirement(monkeypatch, si
     if case == 'partial_status':
         order.current_state = OrderState.PARTIALLY_FILLED
     assert fill(order, '901', order.amount / 2 if case == 'partial' else order.amount)
+    assert order.last_fill_received_ns == start
     trade = order.order_fills['901']._replace(fill_timestamp=stamp / 1000)
     order.order_fills['901'] = trade
     if case != 'missing_receipt':
