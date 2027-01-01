@@ -678,15 +678,33 @@ class _FillReadBook:
         evidence = connector.wallet_evidence
         return cls(book, acks, checks, evidence.private_version, evidence.request_version), 'fill_read'
 
-    def covered(self, connector):
+    def denial(self, connector):
+        """Report the first failed publication check without exposing wallet or order data."""
         from hummingbot.core.balance_verifier import BalanceVerifier
 
         snapshot = connector.balance_snapshot
-        if (not snapshot.spot_mark or connector.balance_faults or connector._pending_fill_checks
-                or connector._last_confirmation_requested_ns >= snapshot.read_started_ns
-                or not _spot_only_wallet(connector) or self.capture(connector)[0] != self):
-            return False
-        return BalanceVerifier.signed_spot_batch_covers(connector, snapshot, self.book.terms[0][2], self.checks)
+        if connector._pending_fill_checks:
+            return 'queued_fill'
+        if connector._last_confirmation_requested_ns >= snapshot.read_started_ns:
+            return 'read_too_early'
+        if connector.wallet_evidence.request_version != self.request_version:
+            return 'requeued_fill'
+        if connector.wallet_evidence.private_version != self.private_version:
+            return 'private_update'
+        if not snapshot.spot_mark:
+            return 'missing_mark'
+        if connector.balance_faults:
+            return 'pending_dispute'
+        if not _spot_only_wallet(connector):
+            return 'scope'
+        current, reason = self.capture(connector)
+        if current is None:
+            return reason or 'missing_book'
+        if current != self:
+            return 'changed_book'
+        if not BalanceVerifier.signed_spot_batch_covers(connector, snapshot, self.book.terms[0][2], self.checks):
+            return 'uncovered_batch'
+        return None
 
 
 @dataclass(slots=True, repr=False)
@@ -1729,6 +1747,9 @@ class WalletEvidence:
     private_version: int = 0
     request_version: int = 0
     book_cause: str | None = None
+    fill_reads: int = 0
+    fill_books: int = 0
+    fill_read_result: str | None = None
     fill_read_mode: str = field(default_factory=lambda: os.getenv('MM_SPOT_FILL_RETENTION_MODE', 'demo'))
 
     def new_fill_request(self):
@@ -1832,6 +1853,8 @@ class WalletEvidence:
 
     def diagnostics(self, now_ns):
         return dict(**self.metrics.fields(now_ns), **self.wait_fields(now_ns), **self.comparison.fields(),
+                    wallet_fill_reads_total=self.fill_reads, wallet_fill_books_total=self.fill_books,
+                    wallet_fill_read_result=self.fill_read_result,
                     wallet_read_p90_ms=self.p90_ns // 1_000_000,
                     wallet_prefetch_after_ms=self.prefetch_interval_ns // 1_000_000,
                     wallet_read_age_ms=max(0, now_ns - self.snapshot.read_started_ns) // 1_000_000
@@ -2224,10 +2247,20 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns, book
         request_wallet_recheck(live, asset, live.balance_snapshot.venue_ms, currency_ms=currency_ms,
                                local_dispute=snapshot_ms is not None, review=reviews.get(asset))
     live.wallet_evidence.settle(live, matching_freezes=matching_freezes)
-    if fill_read and not fill_read.covered(live):
-        fill_read, cause = None, 'unverified_fill_read'
-    live.wallet_evidence.resting_cash = _RestingCash.capture(live, fill_read)
-    live.wallet_evidence.book_cause = cause or ('missing_mark' if book and not spot_mark else None)
+    if fill_read and (denial := fill_read.denial(live)) is not None:
+        fill_read, cause = None, denial
+    evidence = live.wallet_evidence
+    evidence.resting_cash = _RestingCash.capture(live, fill_read)
+    if fill_read and evidence.resting_cash is None:
+        cause = 'unbounded_cash'
+    evidence.book_cause = cause or ('missing_mark' if book and not spot_mark else None)
+    # Count each published confirmation read once, even when the next GET
+    # replaces its snapshot before any private tie can trigger a KEEP review.
+    if getattr(live, '_reading_fill_checks', None) and evidence.fill_read_mode in ('shadow', 'demo'):
+        evidence.fill_reads += 1
+        verified = fill_read is not None and evidence.resting_cash is not None
+        evidence.fill_books += int(verified)
+        evidence.fill_read_result = 'verified' if verified else (cause or 'scope')
     # Confirmation takes precedence. Only a surviving dispute can carry its
     # original deadlines, including when the reader scheduled a lagging retry.
     for asset, (conflict, failure) in hold_checks.items():

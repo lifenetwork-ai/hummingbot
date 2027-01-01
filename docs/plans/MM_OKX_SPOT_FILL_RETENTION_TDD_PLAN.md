@@ -1,6 +1,6 @@
 # OKX Spot quote retention during fill confirmation — implementation plan and checklist
 
-2027-01-01 · Local verification in progress · Code reviewed at `a0d967533` · Demo baseline `00649-ndt`
+2027-01-01 · Demo Spot coverage verified on `00651-26g`, release qualification open · Code reviewed at `a0d967533` · Demo baseline `00649-ndt`
 
 **Goal.** Preserve funded, acknowledged Spot orders when a wallet update
 arrives just after a fill confirmation. Reduce the time to restore a missing
@@ -213,6 +213,18 @@ another intent. Later invalidation follows the durable unsent or uncertain
 path as appropriate. Report first restored side, last level OPEN, retries,
 cancel wait and signed GETs together to detect displaced latency.
 
+### 2027-01-01 local follow-up
+
+- [x] Replay the slow BUY batch and SELL handoff. Separate prefetch, writer
+  wait and planning from the guarded write. Check duplicate rejection with
+  and without a checkpoint and assert one baseline query for 1, 6 and 101 holds.
+- [x] Exercise both sides with a retired full fill and a missing tracker
+  without fill evidence. Keep the filled level occupied until release.
+- [x] Distinguish published reads, verified books and KEEP reviews. Capture
+  the latest rejection at the seeded private tie in the
+  [offline run](../../reports/performance/mm-okx-spot-fill-retention.md#local-candidate-based-on-86e16f65c).
+  No promotion credit for a run with zero qualifying books.
+
 ## Phase 5 — Qualify and roll out (P0 release gate)
 
 - [x] Detect gaps at both boundaries against independent sequence bounds,
@@ -254,6 +266,11 @@ cancel wait and signed GETs together to detect displaced latency.
   decision boundary for the proved Spot scope. Fall back to the reference
   on unsupported input. Verify image, traffic and active owner after each
   handoff. Leave Live unchanged.
+- [x] **Spot Demo coverage on 00651-26g.** Verify the ≥ 99% conditional
+  two-sided target for BTC-USDT in complete, non-overlapping 30-minute
+  windows with `measurement_ready=true`. The [three measured windows](../../reports/performance/mm-okx-spot-fill-retention.md#demo-00651-spot-coverage)
+  reached 99.94%, 99.84% and 99.79%. Cross-revision continuity, unknown time
+  and handoff performance still require matched evidence.
 - [ ] Compare complete, non-overlapping 30-minute Demo windows with
   `measurement_ready` on each revision. Match pair, profile, depth, fill
   density and side mix, outflow utilization and switches. Include busy

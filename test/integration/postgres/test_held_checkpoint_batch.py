@@ -120,6 +120,11 @@ def test_held_checkpoint_batches_metadata_reads_and_fill_journal_update(owned, c
     assert len(commits) == 1
     assert sum(sql.startswith('UPDATE runtime_checkpoints') for sql in statements) == 1
     selects = [sql for sql in statements if sql.lstrip().upper().startswith('SELECT')]
+    # The guarded replay check and baseline must share a single snapshot.
+    baseline = [sql for sql in selects
+                if 'runtime_checkpoints' in sql or ('FROM runtime_journal' in sql and 'event_key IN' in sql)]
+    assert len(baseline) == 1
+    assert 'runtime_journal' in baseline[0] and 'runtime_checkpoints' in baseline[0]
     chunks = (count + 99) // 100
     assert sum('FROM executors' in sql for sql in selects) == chunks
     assert sum('FROM orders' in sql for sql in selects) == chunks
@@ -141,6 +146,15 @@ def test_held_checkpoint_batches_metadata_reads_and_fill_journal_update(owned, c
         checkpoint = session.get(RuntimeCheckpoint, 'test.yml')
         assert checkpoint.financial_hash == financial_hash(session)
         assert checkpoint.payload['spot_entry_fills'] == {'BTC-USDT': {'BUY': 1700000000}}
+    with pytest.raises(ValueError, match='application changed'):
+        owned.recorder.checkpoint_held_positions(positions, infos)
+
+
+def test_applied_hold_still_blocks_replay_without_checkpoint(owned):
+    infos, positions = group(owned, 1)
+    owned.recorder.checkpoint_held_positions(positions, infos)
+    with owned.engine.begin() as db:
+        db.execute(delete(RuntimeCheckpoint))
     with pytest.raises(ValueError, match='application changed'):
         owned.recorder.checkpoint_held_positions(positions, infos)
 

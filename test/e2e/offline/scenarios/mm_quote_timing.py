@@ -143,9 +143,14 @@ def measure(harness, pause, *, fill_tie=False):
                    if line.startswith('{') and any(token in line for token in (
                        'Engine diagnostic ', 'mm_spot_withdrawal', 'okx_wallet_recheck', 'mm_spot_fill_read_review'))]
         if fill_tie:
-            harness.metrics['private_ties'] = sum(row.get('event') == 'okx_wallet_recheck'
-                                                  and row.get('reason_code') == 'wallet_private_tie'
-                                                  and row.get('asset') == 'USDT' for row in entries)
+            ties = [row for row in entries if row.get('event') == 'okx_wallet_recheck'
+                    and row.get('reason_code') == 'wallet_private_tie' and row.get('asset') == 'USDT']
+            harness.metrics['private_ties'] = len(ties)
+            if ties:
+                # Older reference images omit these counters. Missing is not zero.
+                harness.metrics['last_private_tie'] = {
+                    key: ties[-1][key] for key in ('wallet_book_cause', 'wallet_fill_reads_total',
+                                                   'wallet_fill_books_total', 'wallet_fill_read_result') if key in ties[-1]}
             harness.metrics['fill_read_reviews'] = sum(row.get('event') == 'mm_spot_fill_read_review' for row in entries)
         withdrawals[:] = [row for row in entries if row.get('event') == 'mm_spot_withdrawal']
         stream = [entry for entry in entries if entry.get('message', '').startswith('Engine diagnostic ') and json.loads(

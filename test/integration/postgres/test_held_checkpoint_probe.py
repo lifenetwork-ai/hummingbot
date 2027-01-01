@@ -105,7 +105,7 @@ def test_slow_held_checkpoint_preserves_live_and_only_publishes_durable_hold(own
         release.wait(1.5)
 
     def query(connection, cursor, statement, parameters, context, executemany):
-        if stage == 'read' and 'FROM runtime_checkpoints' in statement and not entered.is_set():
+        if stage == 'read' and statement.startswith('SELECT') and 'runtime_checkpoints' in statement and not entered.is_set():
             hold()
         if stage == 'commit' and statement.startswith('INSERT INTO positions'):
             connection.info['test_hold_commit'] = True
@@ -162,6 +162,8 @@ def test_slow_held_checkpoint_preserves_live_and_only_publishes_durable_hold(own
         assert runtime.executors_ids_position_held == {'hold-probe'}
         tracer.record_quote_marker('quote.sell_send', 'replacement', lane=lane)
         reopened = tracer.record_quote_marker('quote.sell_open', 'replacement')
+        assert (reopened['checkpoint_prefetch_at_ns'] <= reopened['checkpoint_writer_wait_at_ns']
+                <= reopened['checkpoint_writer_ready_at_ns'] <= reopened['checkpoint_started_at_ns'])
         assert reopened['checkpoint_committed_at_ns'] - reopened['checkpoint_started_at_ns'] == 600_000_000
         assert reopened['release_report_at_ns'] == reopened['checkpoint_committed_at_ns']
 

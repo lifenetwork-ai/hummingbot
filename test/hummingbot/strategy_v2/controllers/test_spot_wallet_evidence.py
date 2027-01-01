@@ -1050,7 +1050,10 @@ async def test_keep_after_fill_confirmation_read(monkeypatch, case, during_fill_
 
     if during_fill_read and case in {"private_tie", "short_quote"}:
         assert wallet.balance_snapshot.spot_book is None
-        assert any(getattr(r, "wallet_book_cause", None) == "fill_read" for r in caplog.records)
+        record = next(r for r in caplog.records if getattr(r, "wallet_book_cause", None) == "fill_read")
+        published = json.loads(ServiceFormatter('json', {}).format(record))
+        assert published['wallet_fill_reads_total'] == published['wallet_fill_books_total'] == 1
+        assert published['wallet_fill_read_result'] == 'verified'
         assert wallet.wallet_evidence.comparison.fill_peers == (10 if case == "short_quote" else 20)
         review, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_fill_read_review']
         fields = json.loads(ServiceFormatter('json', {}).format(review))
@@ -1125,6 +1128,17 @@ async def test_confirmation_read_is_not_proof_of_a_settled_batch(monkeypatch, si
         cash = wallet.wallet_evidence.resting_cash
         assert bool(cash and cash.fill_read) == (case in {"second_covered", "duplicate"})
         assert bool(wallet._pending_fill_checks) == (case in {"same_key", "late_fill"})
+        results = {
+            'private_during_io': 'private_update', 'changed_ack': 'missing_ack', 'partial': 'partial_fill',
+            'same_key_resolved': 'requeued_fill', 'late_fill': 'queued_fill', 'equal_receipt': 'read_too_early',
+            'foreign_pair': 'uncovered_batch', 'second_uncovered': 'uncovered_batch', 'second_covered': 'verified',
+            'duplicate': 'verified', 'requeue_after_publication': 'verified',
+        }
+        if case in results:
+            fields = wallet.wallet_evidence.diagnostics(now)
+            assert fields['wallet_fill_reads_total'] == 1
+            assert fields['wallet_fill_read_result'] == results[case]
+            assert fields['wallet_fill_books_total'] == int(results[case] == 'verified')
         wallet._cancel_fill_retry()
 
 
@@ -1236,6 +1250,8 @@ async def test_fee_bearing_fill_must_leave_the_book_and_both_rows_must_confirm(m
         assert wallet.balance_snapshot.spot_book is None
         cash = wallet.wallet_evidence.resting_cash
         assert bool(cash and cash.fill_read) == (case == 'settled')
+        if case in ('partial', 'terminal_tracked'):
+            assert wallet.wallet_evidence.fill_read_result == ('partial_fill' if partial else 'tracked_fill')
         if cash and cash.fill_read:
             assert cash.fill_read.checks == {evidence.confirmation_key(pair, side)}
             assert all(term[0] != order.client_order_id for term in cash.fill_read.book.terms)
@@ -1243,3 +1259,27 @@ async def test_fee_bearing_fill_must_leave_the_book_and_both_rows_must_confirm(m
         assert released.is_set() == (case != 'stale_base')
         assert guard.projection.status() == before
         wallet._cancel_fill_retry()
+
+
+@pytest.mark.asyncio
+async def test_fill_read_outcomes_survive_normal_refresh_without_extending_keep_proof(monkeypatch):
+    state, guard = await acknowledged_book(monkeypatch, full_ladder=True)
+    wallet, stamp = state.wallet, state.stamp
+    monkeypatch.setattr(guard.owner, 'connectors', {'okx': wallet})
+    evidence = wallet.wallet_evidence
+    received = wallet.balance_snapshot.read_started_ns + 1
+    scope = ('BTC-USDT', TradeType.SELL, (stamp - 1) / 1000)
+    order = state.levels[0].order
+    order.current_state = OrderState.PENDING_CREATE
+    wallet.request_fill_confirmation(received, scope=scope)
+    await read_wallet(wallet, stamp + 100, *state.rows)
+    assert evidence.fill_read_result == 'pending_create'
+    assert (evidence.fill_reads, evidence.fill_books) == (1, 0)
+    order.current_state = OrderState.OPEN
+    wallet.request_fill_confirmation(received + 1, scope=scope)
+    await read_wallet(wallet, stamp + 200, *state.rows)
+    assert evidence.resting_cash.fill_read is not None
+    await read_wallet(wallet, stamp + 300, *state.rows)
+    assert evidence.resting_cash.fill_read is None
+    assert evidence.fill_read_result == 'verified'
+    assert (evidence.fill_reads, evidence.fill_books, evidence.comparison.fill_reviews) == (2, 1, 0)

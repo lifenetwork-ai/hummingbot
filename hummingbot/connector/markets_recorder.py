@@ -903,16 +903,13 @@ class MarketsRecorder:
 
     def _stage_held_positions(self, session, positions, infos, reduction_bases):
         from hummingbot.model.runtime_journal import (
-            RuntimeCheckpoint,
             RuntimeJournal,
             advance_checkpoints,
-            applied_executors,
             financial_hash,
+            held_checkpoint_baseline,
             record_spot_entry_fill,
         )
-        if applied_executors(session, [info.id for info in infos]):
-            raise ValueError('Position application changed; reload its durable checkpoint')
-        checkpoint = session.get(RuntimeCheckpoint, self._config_file_path)
+        checkpoint = held_checkpoint_baseline(session, self._config_file_path, [info.id for info in infos])
         if checkpoint is not None and checkpoint.financial_hash != financial_hash(session):
             raise ValueError('Position checkpoint changed outside its application journal')
         # Stage this batch separately. Mutating the ORM checkpoint before

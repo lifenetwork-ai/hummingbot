@@ -455,3 +455,28 @@ async def test_replacement_rechecks_stops_before_joining_writer(monkeypatch, sid
     assert waiting.is_set() == (when != 'before_wait')
     assert owner._admit_intent_turn.await_count == int(when in ('current', 'live', 'while_queued'))
     assert not owner.active_intents
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('filled', [False, True])
+async def test_retired_fill_does_not_consume_a_writer_slot_while_awaiting_handoff(monkeypatch, side, filled):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+
+    state = await ladder(monkeypatch, buys=10 if side == TradeType.BUY else 0)
+    controller = state.controller
+    actions = [CreateExecutorAction(controller_id=controller.config.id, executor_config=level.executor.config)
+               for level in state.levels[:2]]
+    last = state.levels[-1]
+    if filled:
+        assert fill(last.order, '821', last.order.amount)
+        last.order.current_state = OrderState.FILLED
+    state.levels[:] = [last]
+    state.connector.in_flight_orders.clear()
+    controller.executors_info = [last.executor.executor_info]
+    assert controller.executors_info[0].is_active
+    controller._spot_depth_limit = 2
+    # The executor still owns its level. Only an explicit fill report can
+    # release pacing capacity for other levels after the tracker retires.
+    ready = controller._stage_spot_depth(state.connector, actions)
+    assert len(ready) == (2 if filled else 1)

@@ -287,12 +287,28 @@ def journal_fill(session, fill):
     return late
 
 
+def _applied_holds(identities):
+    keys = ['hold:' + identity for identity in identities]
+    return select(RuntimeJournal.event_key).where(
+        RuntimeJournal.event_key.in_(keys), RuntimeJournal.kind == 'hold', RuntimeJournal.applied.is_(True))
+
+
 def applied_executors(session, identities):
     if not identities:
         return set()
-    keys = ['hold:' + identity for identity in identities]
-    return {key.removeprefix('hold:') for key in session.execute(select(RuntimeJournal.event_key).where(
-        RuntimeJournal.event_key.in_(keys), RuntimeJournal.kind == 'hold', RuntimeJournal.applied.is_(True))).scalars()}
+    return {key.removeprefix('hold:') for key in session.execute(_applied_holds(identities)).scalars()}
+
+
+def held_checkpoint_baseline(session, config_file_path, identities):
+    """Read the replay guard and checkpoint together, including first use with no checkpoint row."""
+    guard = select(_applied_holds(identities).exists().label('applied')).subquery()
+    applied, checkpoint = session.execute(
+        select(guard.c.applied, RuntimeCheckpoint).select_from(guard)
+        .outerjoin(RuntimeCheckpoint, RuntimeCheckpoint.config_file_path == config_file_path)
+    ).one()
+    if applied:
+        raise ValueError('Position application changed; reload its durable checkpoint')
+    return checkpoint
 
 
 def capture_attempt_context(order, owner, connector):

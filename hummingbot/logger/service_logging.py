@@ -61,6 +61,7 @@ class ServiceFormatter(logging.Formatter):
                      "wallet_overlap_fill_checks", "wallet_resolved_fill_checks",
                      "wallet_reads_total", "wallet_fault_reads_total", "wallet_shared_sweeps_total", "wallet_inflight_matches_total", "wallet_fault_ms_total",
                      "wallet_book_cause", "wallet_fill_denials", "wallet_keep_ids", "wallet_keep_deadline_ns", "wallet_fill_applied",
+                     "wallet_fill_reads_total", "wallet_fill_books_total", "wallet_fill_read_result",
                      "wallet_fill_reviews_total", "wallet_fill_peers_total",
                      "wallet_shadow_total", "wallet_shadow_differences_total", "wallet_shadow_unsupported_total", "wallet_shadow_dropped_total",
                      "wallet_shadow_last", "wallet_shadow_quote_ms", "wallet_shadow_base_ms",

@@ -112,6 +112,7 @@ _QUOTE_HANDOFF_TIMINGS = frozenset({
     'base_wait_at_ns', 'quote_wait_at_ns',
     'shutdown_account_wait_at_ns', 'shutdown_account_ready_at_ns', 'session_deferred_at_ns', 'report_deferred_at_ns',
     'fill_report_at_ns', 'account_wait_at_ns', 'account_ready_at_ns', 'handoff_requested_at_ns',
+    'checkpoint_prefetch_at_ns', 'checkpoint_writer_wait_at_ns', 'checkpoint_writer_ready_at_ns',
     'checkpoint_started_at_ns', 'checkpoint_committed_at_ns', 'release_report_at_ns', 'first_proposal_at_ns',
 })
 _HEARTBEAT_INTERVAL_S = .05

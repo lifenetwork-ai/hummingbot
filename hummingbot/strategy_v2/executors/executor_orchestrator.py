@@ -1128,8 +1128,15 @@ class ExecutorOrchestrator:
             reports = self.get_executors_report() if executor_reports is None else executor_reports
             _, candidates = self._held_checkpoint_work(reports)
             prefetched = {info.id for info in candidates}
+            for info in candidates:
+                observe_spot_quote_entry_stage(info, 'checkpoint_prefetch_at_ns')
             applied = await asyncio.to_thread(recorder.applied_position_executors, list(prefetched)) if prefetched else set()
+            for info in candidates:
+                observe_spot_quote_entry_stage(info, 'checkpoint_writer_wait_at_ns')
             async with recorder.order_writes.write('position_checkpoint'):
+                # A fill that joined during the wait did not observe its start.
+                for info in candidates:
+                    observe_spot_quote_entry_stage(info, 'checkpoint_writer_ready_at_ns')
                 if active_guard() is not owner:
                     raise SubmissionBlocked('Trading owner changed before the position checkpoint.')
                 reports = self.get_executors_report() if executor_reports is None else executor_reports

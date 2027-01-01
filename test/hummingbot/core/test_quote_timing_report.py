@@ -422,3 +422,12 @@ def test_same_tick_new_order_cancel_does_not_lose_an_existing_quote():
     original = dict(clOrdId='resident', side='buy', instId='LIFE-USDT', tdMode='cash', cTime='5', state='live')
     short_lived = dict(original, clOrdId='peer', cTime='8', uTime='8', state='canceled')
     assert fill_window_losses([original], [original, short_lived])['buy'] == []
+
+
+def test_checkpoint_distinguishes_waiting_for_the_recorder_from_persistence():
+    row = dict(fill_at_ns=0, at_ns=100, shutdown_account_ready_at_ns=10, checkpoint_started_at_ns=60,
+               checkpoint_committed_at_ns=95)
+    assert partition(row) == dict(unknown=15, before_checkpoint=50, checkpoint=35)
+    row.update(checkpoint_prefetch_at_ns=20, checkpoint_writer_wait_at_ns=30, checkpoint_writer_ready_at_ns=55)
+    assert partition(row) == dict(unknown=15, before_checkpoint=10, checkpoint_prefetch=10,
+                                  checkpoint_writer_wait=25, checkpoint_plan=5, checkpoint=35)

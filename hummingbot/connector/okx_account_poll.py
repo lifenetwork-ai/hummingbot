@@ -25,6 +25,32 @@ from hummingbot.connector.okx_position_evidence import position_contracts, swap_
 from hummingbot.core.data_type.common import OrderType
 from hummingbot.core.data_type.in_flight_order import OrderState
 
+_WALLET_ORDER_STATES = {
+    OrderState.PENDING_CREATE: 'pending_create',
+    OrderState.PENDING_CANCEL: 'pending_cancel',
+    OrderState.PARTIALLY_FILLED: 'partial_fill',
+    OrderState.FILLED: 'tracked_fill',
+}
+
+
+def _wallet_poll_reason(connector, order, *, for_mark):
+    """Use the same stability checks for order polling and signed book diagnostics."""
+    from hummingbot.core.order_submission_guard import managed_order_needs_wallet_poll
+
+    if order.current_state != OrderState.OPEN:
+        return _WALLET_ORDER_STATES.get(order.current_state, 'unstable_order')
+    if not order.exchange_order_id:
+        return 'missing_exchange_id'
+    if order.executed_amount_base != 0 or order.executed_amount_quote != 0 or order.order_fills:
+        return 'tracked_execution'
+    if getattr(order, '_restored_fill_receipts_pending', False):
+        return 'restored_receipts'
+    if connector._order_tracker.order_needs_short_status_poll(order):
+        return 'short_status_poll'
+    if managed_order_needs_wallet_poll(connector, order, for_mark=for_mark):
+        return 'managed_order_unverified'
+    return None
+
 
 async def read_swap_position_rows(connector, **request_options):
     response = await connector._api_get(path_url='/api/v5/account/positions', params={'instType': 'SWAP'},
@@ -465,13 +491,7 @@ class OKXAccountPolling:
         return elapsed is not None and elapsed < self.SHORT_POLL_INTERVAL and self._wallet_stream_fresh(time())
 
     def _order_needs_wallet_poll(self, order, *, for_mark=False):
-        from hummingbot.core.order_submission_guard import managed_order_needs_wallet_poll
-
-        return (order.current_state != OrderState.OPEN or not order.exchange_order_id
-                or order.executed_amount_base != 0 or order.executed_amount_quote != 0 or order.order_fills
-                or getattr(order, '_restored_fill_receipts_pending', False)
-                or self._order_tracker.order_needs_short_status_poll(order)
-                or managed_order_needs_wallet_poll(self, order, for_mark=for_mark))
+        return _wallet_poll_reason(self, order, for_mark=for_mark) is not None
 
     def spot_wallet_book(self):
         """Only acknowledged, unfilled maker orders can corroborate a Spot valuation."""
@@ -500,9 +520,10 @@ class OKXAccountPolling:
                 return None, 'order_identity'
             if fill_read and not getattr(order, '_spot_wallet_ack', None):
                 return None, 'missing_ack'
-            if (not getattr(order, '_managed_recovery_order', False)
-                    or self._order_needs_wallet_poll(order, for_mark=True)):
-                return None, 'unstable_order'
+            if not getattr(order, '_managed_recovery_order', False):
+                return None, 'unmanaged_order'
+            if reason := _wallet_poll_reason(self, order, for_mark=True):
+                return None, reason
             terms.append((key, order.exchange_order_id, order.trading_pair, order.trade_type, order.amount, order.price))
         return SpotBook(scope, tracker.tracking_generation, tuple(terms)), None
 

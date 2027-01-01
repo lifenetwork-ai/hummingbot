@@ -163,3 +163,104 @@ without forcing either switch. It recorded one tie, 24 complete batches,
 two verified replacements and no pending or unmatched sends. It recorded
 zero fill-read reviews, so the controlled wallet cases remain the evidence
 for the changed retention decision. No Cloud Run revision was changed.
+
+## Demo 00651 Spot coverage
+
+**The conditional 99% target passed for Spot BTC-USDT in all three windows.**
+On 2027-01-01 Cloud Run routed 100% of Demo traffic to
+`hummingbot-demo-00651-26g` at the time of inspection. The observed owner
+revision matched. The first two windows are the earliest non-overlapping
+full windows from the archived five-minute snapshots after that owner
+appeared. The third comes from the later status check in the same session.
+There is no continuous capture between the second and third windows.
+
+| Time on Jan 1 (UTC+7) | Eligible two-sided / eligible (s) | Conditional | Two-sided (s) / full window | Conservative | Eligibility unknown (s) | Observation unknown (s) | BUY / SELL fills |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16:55:25–17:25:25 | 1,693.347 / 1,694.284 | 99.94% | 1,788.835 / 99.38% | 94.07% | 105.716 | 7.152 | 1 / 0 |
+| 17:25:39–17:55:39 | 1,717.435 / 1,720.120 | 99.84% | 1,795.315 / 99.74% | 95.41% | 79.880 | 1.815 | 0 / 3 |
+| 22:31:53–23:01:53 | 1,715.510 / 1,719.057 | 99.79% | 1,788.578 / 99.37% | 95.31% | 80.943 | 4.809 | 23 / 5 |
+
+Each admin Spot coverage snapshot had `full_window=true`,
+`measurement_ready=true`, 1,800 elapsed seconds and zero restricted seconds.
+The per-minute buckets, including partial minutes at both ends, sum to the
+reported durations. Ratios use unrounded values. Fill counts use the Spot
+fills endpoint and the exact window bounds. Unknown eligibility and unknown
+observation time measure different things and should not be added together.
+
+At 17:13:20 one sample recorded `recovery.halted=true` and no working
+orders at the transition from step 225 to 226. The next sample at 17:13:50
+reported running with ten orders per side. The interval between samples
+does not establish the duration or cause of that flag. The coverage result
+does not certify uninterrupted operation.
+
+In the last window 3.547 eligible seconds lacked two-sided coverage.
+Cloud Logging recorded 545 wallet rechecks and 16 level withdrawal requests
+marked `collateral_unverified` across three events. The fill-read comparison
+counter stayed at zero in the observed rechecks. The different fill mixes
+and lack of a matched reference leave the effect of the new defaults,
+wallet cost, replacement latency and handoff continuity unqualified.
+
+## 2027-01-01 follow-up on revision `00651-26g`
+
+Replaying 645 archived submission batches linked 41 Spot replacements.
+Times below start at local receipt of the fill and include waits. Each
+replacement contributes a sample, so a batch with three fills can contribute
+three observations of one checkpoint.
+
+| Side | Samples | Receipt to OPEN p50 / p95 (ms) | Shutdown account ready to checkpoint start p95 (ms) | Checkpoint start to commit p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| BUY | 28 | 465 / 1,031 | 148 | 231 |
+| SELL | 13 | 584 / 2,336 | 98 | 71 |
+
+- At 11:12:57 UTC three BUY fills took 616–703 ms from receipt through
+  the same checkpoint. About 147–148 ms elapsed between account readiness
+  and persistence. The persistence interval was 231 ms, including work
+  outside SQL. Prior logs do not distinguish prefetch, writer wait and plan
+  preparation. New traces split these intervals when both endpoints exist.
+- At 11:00:15 UTC one SELL took 2,336 ms from receipt to OPEN. Its checkpoint
+  took 43 ms. The subsequent 1,757 ms to the first proposal included 673 ms
+  of observed pending confirmation, 295 ms of unavailable market price and
+  91 ms of unavailable balance. Gaps between samples remain unclassified.
+  This trace cannot establish which executor held a slot.
+- In the later 22:31–23:01 UTC+7 window, 533 of 545 wallet rechecks were
+  `wallet_signed_conflict`, 11 were `wallet_signed_dispute` and only one
+  was a private tie. That tie recorded `unstable_order`. Elapsed monitoring
+  time alone cannot provide a matched KEEP comparison.
+
+The local writer replay had one retired full fill awaiting handoff and
+two other candidates. Both BUY and SELL now use both available slots,
+up from one. An absent tracker without a completed fill still occupies
+one slot. The filled level remains occupied until durable release. The
+PostgreSQL replay guard and checkpoint baseline now use one SELECT
+instead of two for batches of 1, 6 and 101. A previously applied hold
+still blocks replay when the checkpoint is missing.
+
+For a single connector lifetime, compare changes in `wallet_fill_reads_total`
+(published confirmation reads), `wallet_fill_books_total` (those with a
+verified book) and `wallet_fill_reviews_total` (subsequent KEEP comparisons).
+A book does not imply a comparison. `wallet_fill_read_result` describes
+the last confirmation read and `wallet_book_cause` describes the current
+snapshot. A normal GET can replace that snapshot. Never subtract counters
+across process or connector restarts.
+
+### Local candidate based on `86e16f65c`
+
+- Passed 5,354 focused tests, 85 PostgreSQL checkpoint and handoff cases,
+  15 PostgreSQL wallet cases and 2,048 seeded OKX lifecycle replays.
+- The offline `quote-timing-fill` scenario passed on amd64 image
+  `sha256:71d917554823c858b57c2191d62761a985afbeb64de6c645ed8abbd30763e118`.
+  The run used seed 20270101, ladder depths 1–10, no pause between
+  stimuli and both Demo defaults. The complete 24-batch submission
+  window had two verified replacements, zero pending submissions and
+  zero sends without OPEN. One BUY took 128 ms from receipt to OPEN,
+  one SELL 90 ms. Writer waits were 8–20 ms and persistence took 18–25 ms.
+- At the USDT tie, two confirmation reads had published, zero books
+  qualified and zero fill reviews ran. The last read reported
+  `tracked_execution`. A tracked OPEN order already carried execution
+  evidence, so its original unfilled amount could not support the proof.
+  The earlier Demo trace only reports `unstable_order` and cannot establish
+  that the same condition occurred there.
+
+This synthetic run verifies attribution, not a latency improvement on
+Cloud Run. Preserve the existing release gates and compare matched windows
+after deployment. The two replacements cannot establish a steady-state p95.

@@ -2453,9 +2453,12 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             ids = (row.custom_info or {}).get('order_ids')
             # The report immediately after executor creation can precede
             # place_open_order. Count that turn too, before a tracker ID exists.
-            order = self._acknowledged_entry(connector, row.config, ids, include_pending=True)
-            # An executor without a tracker ID already holds its first slot.
-            # This is a pacing hint only, never evidence of a working order.
+            order, reason = self._match_entry(connector, row.config, ids, include_pending=True)
+            # The level remains occupied until the hold commits, but an explicitly
+            # filled, retired entry no longer has a create or cancel awaiting ACK.
+            if reason == 'entry_not_tracked' and _filled_entry(row):
+                continue
+            # A missing tracker ID alone still occupies a pacing slot.
             if order is not None or not _filled_entry(row):
                 outstanding += 1
                 if row.id not in self._stops_requested and (order is None or order.current_state != OrderState.PENDING_CANCEL):

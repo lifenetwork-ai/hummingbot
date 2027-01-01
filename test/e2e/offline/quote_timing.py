@@ -52,7 +52,13 @@ def partition(row):
         add('resubmit_to_intent', row.get('replacement_submit_at_ns'), row.get('intent_committed_at_ns'))
     else:
         add('proposal_to_intent', row.get('proposal_at_ns'), row.get('intent_committed_at_ns'))
+    # Older traces and late joiners only bound the total gap before persistence.
+    add('before_checkpoint', row.get('shutdown_account_ready_at_ns'),
+        row.get('checkpoint_prefetch_at_ns', row.get('checkpoint_started_at_ns')))
     for label, begin, finish in (
+        ('checkpoint_prefetch', 'checkpoint_prefetch_at_ns', 'checkpoint_writer_wait_at_ns'),
+        ('checkpoint_writer_wait', 'checkpoint_writer_wait_at_ns', 'checkpoint_writer_ready_at_ns'),
+        ('checkpoint_plan', 'checkpoint_writer_ready_at_ns', 'checkpoint_started_at_ns'),
         ('fill_persistence', 'fill_received_at_ns', 'fill_committed_at_ns'),
         ('account_evidence', 'account_wait_at_ns', 'account_ready_at_ns'),
         ('shutdown_account_recheck', 'shutdown_account_wait_at_ns', 'shutdown_account_ready_at_ns'),
