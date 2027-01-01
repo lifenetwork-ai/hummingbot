@@ -402,6 +402,14 @@ def record_spot_fill_receipt(order, trade):
         order._spot_fill_deadline_ns = time.monotonic_ns() + WALLET_RECHECK_WAIT_NS
 
 
+def committed_spot_fill_receipts(order):
+    """Return only the recorder receipts that still match every applied trade by identity."""
+    receipts = getattr(order, '_spot_fill_receipts', None)
+    if not receipts or len(receipts) != len(order.order_fills) or any(receipts.get(k) is not v for k, v in order.order_fills.items()):
+        return None
+    return receipts
+
+
 def spot_fill_handoff_deadline(order):
     """Bound retention of funded peers only. Terminal status still needs its own proof."""
     deadline = getattr(order, '_spot_fill_deadline_ns', 0)
@@ -410,8 +418,7 @@ def spot_fill_handoff_deadline(order):
             or getattr(order, '_terminal_proof_pending', False)
             or getattr(order, '_restored_fill_receipts_pending', False)):
         return None
-    receipts = order._spot_fill_receipts
-    if len(receipts) != len(order.order_fills) or any(receipts.get(k) is not v for k, v in order.order_fills.items()):
+    if not committed_spot_fill_receipts(order):
         return None
     evidence = getattr(order, '_recovery_evidence', None) or OrderEvidence()
     latest = evidence.latest

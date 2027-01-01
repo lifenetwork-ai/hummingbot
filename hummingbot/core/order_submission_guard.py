@@ -407,6 +407,18 @@ def spot_wallet_ack_key(owner, order, *, settled_scope=None):
             order.order_type, order.amount, order.price, order.creation_timestamp)
 
 
+def spot_fill_ack_matches(connector, order):
+    """Bind a full execution to its original local maker ACK, even after intent pruning."""
+    owner = _spot_wallet_owner(connector)
+    local = getattr(order, '_local_quote_scope', None)
+    scope = getattr(owner, 'mm_wallet_scope', None)
+    ack = getattr(order, '_spot_wallet_ack', None)
+    return (owner is not None and scope is not None and isinstance(local, tuple) and len(local) == 4
+            and local[0] == scope and all(local) and isinstance(ack, tuple) and managed_terminal_order(order)
+            and ack == spot_wallet_ack_key(owner, order, settled_scope=scope) and ack[2] == scope
+            and order.client_order_id not in owner.automatic_recovery.quarantined)
+
+
 def acknowledged_spot_peer(connector, order, entry, scope):
     """Keep only a resting order whose original ACK still belongs to this owner and level."""
     owner = _spot_retention_owner(connector, *scope)

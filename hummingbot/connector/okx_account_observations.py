@@ -656,6 +656,51 @@ MAX_FILL_READ_CHECKS = 20
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _RetiringFill:
+    """A pending removal, never an unfilled peer or a source of available funds."""
+    identity: str
+    ack: tuple
+    quote_scope: tuple
+    trades: tuple
+    deadline_ns: int
+
+    @staticmethod
+    def _trades(order):
+        # Bind only identities. The tracker retains the trades and fee payloads.
+        return tuple((key, id(trade)) for key, trade in order.order_fills.items())
+
+    @classmethod
+    def capture(cls, connector, order, pair, checks):
+        from hummingbot.core.entry_fill_guard import spot_fill_handoff
+        from hummingbot.core.okx_fill_proof import spot_fill_handoff_deadline
+        from hummingbot.core.order_submission_guard import spot_fill_ack_matches
+
+        if len(order.order_fills) > MAX_FILL_READ_CHECKS:
+            return None
+        deadline = spot_fill_handoff_deadline(order)
+        if not deadline or not spot_fill_ack_matches(connector, order):
+            return None
+        handoff = spot_fill_handoff(connector, pair, [order])
+        if not handoff or handoff.checks != checks:
+            return None
+        return cls(order.client_order_id, order._spot_wallet_ack, order._local_quote_scope, cls._trades(order), deadline)
+
+    def settled(self, connector):
+        from hummingbot.core.okx_fill_proof import committed_spot_fill_receipts, settled_spot_fill
+        from hummingbot.core.order_submission_guard import spot_fill_ack_matches
+
+        try:
+            order = connector._order_tracker.fetch_cached_order(self.identity)
+            return (order is not None and getattr(order, '_spot_wallet_ack', None) == self.ack
+                    and getattr(order, '_local_quote_scope', None) == self.quote_scope
+                    and spot_fill_ack_matches(connector, order) and len(order.order_fills) == len(self.trades)
+                    and committed_spot_fill_receipts(order) and self._trades(order) == self.trades
+                    and settled_spot_fill(connector, order))
+        except (ValueError, ArithmeticError, AttributeError, LookupError, TypeError):
+            return False
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _FillReadBook:
     """One GET's pre-I/O identities. Never publish these as the signed valuation book."""
     book: SpotBook
@@ -663,6 +708,7 @@ class _FillReadBook:
     checks: frozenset
     private_version: int
     request_version: int
+    retiring: _RetiringFill | None = None
 
     @classmethod
     def capture(cls, connector):
@@ -671,12 +717,27 @@ class _FillReadBook:
             return None, 'batch_limit'
         if not checks or connector.balance_faults:
             return None, 'pending_dispute'
-        book, reason = connector._inspect_spot_book(fill_read=True)
+        # Only one exact, fully recorded Demo fill may leave during this GET.
+        # Derive the expected peer set before I/O. Any other tracker mutation
+        # advances the generation past this projection, even an ABA replacement.
+        handoffs = [] if connector.trading_environment == 'demo' and len(checks) == 1 else None
+        book, reason = connector._inspect_spot_book(fill_read=True, handoffs=handoffs)
         if not book or not book.terms or len(book.terms) > MAX_FILL_READ_CHECKS:
             return None, reason or 'empty_book'
-        acks = tuple(order._spot_wallet_ack for order in connector._order_tracker.active_orders.values())
+        retiring = None
+        if handoffs:
+            try:
+                if len(handoffs) == 1:
+                    retiring = _RetiringFill.capture(connector, handoffs[0], book.terms[0][2], checks)
+            except (ValueError, ArithmeticError, AttributeError, LookupError, TypeError):
+                return None, 'invalid_fill_handoff'
+            if not retiring:
+                return None, 'tracked_execution'
+            book = replace(book, generation=book.generation + 1)
+        active = connector._order_tracker.active_orders
+        acks = tuple(active[term[0]]._spot_wallet_ack for term in book.terms)
         evidence = connector.wallet_evidence
-        return cls(book, acks, checks, evidence.private_version, evidence.request_version), 'fill_read'
+        return cls(book, acks, checks, evidence.private_version, evidence.request_version, retiring), 'fill_read'
 
     def denial(self, connector):
         """Report the first failed publication check without exposing wallet or order data."""
@@ -697,9 +758,15 @@ class _FillReadBook:
             return 'pending_dispute'
         if not _spot_only_wallet(connector):
             return 'scope'
+        if self.retiring and monotonic_ns() >= self.retiring.deadline_ns:
+            return 'expired_retirement'
         current, reason = self.capture(connector)
         if current is None:
             return reason or 'missing_book'
+        if self.retiring and not current.retiring:
+            if not self.retiring.settled(connector):
+                return 'unproved_retirement'
+            current = replace(current, retiring=self.retiring)
         if current != self:
             return 'changed_book'
         if not BalanceVerifier.signed_spot_batch_covers(connector, snapshot, self.book.terms[0][2], self.checks):
@@ -800,6 +867,11 @@ class _RestingCash:
                 or getattr(connector, '_mm_entry_fills', None) or _spot_fill_checks(connector) != frozenset()):
             return None
         deadline = min(limit, snapshot.read_started_ns + MAX_RETENTION_READ_AGE_NS)
+        if self.fill_read and self.fill_read.retiring:
+            retirement = self.fill_read.retiring
+            if not retirement.settled(connector):
+                return None
+            deadline = min(deadline, retirement.deadline_ns)
         # The split discounted each observed excess from its own free floor.
         # Recheck the worst excess against the current pair's lot at KEEP.
         if (now >= deadline or not self.holds[base].bounded(connector, base)
@@ -1749,6 +1821,7 @@ class WalletEvidence:
     book_cause: str | None = None
     fill_reads: int = 0
     fill_books: int = 0
+    fill_handoffs: int = 0
     fill_read_result: str | None = None
     fill_read_mode: str = field(default_factory=lambda: os.getenv('MM_SPOT_FILL_RETENTION_MODE', 'demo'))
 
@@ -1854,7 +1927,7 @@ class WalletEvidence:
     def diagnostics(self, now_ns):
         return dict(**self.metrics.fields(now_ns), **self.wait_fields(now_ns), **self.comparison.fields(),
                     wallet_fill_reads_total=self.fill_reads, wallet_fill_books_total=self.fill_books,
-                    wallet_fill_read_result=self.fill_read_result,
+                    wallet_fill_handoffs_total=self.fill_handoffs, wallet_fill_read_result=self.fill_read_result,
                     wallet_read_p90_ms=self.p90_ns // 1_000_000,
                     wallet_prefetch_after_ms=self.prefetch_interval_ns // 1_000_000,
                     wallet_read_age_ms=max(0, now_ns - self.snapshot.read_started_ns) // 1_000_000
@@ -2259,8 +2332,14 @@ def _merge_balance_snapshot(live, details, before, snapshot_ms, started_ns, book
     if getattr(live, '_reading_fill_checks', None) and evidence.fill_read_mode in ('shadow', 'demo'):
         evidence.fill_reads += 1
         verified = fill_read is not None and evidence.resting_cash is not None
-        evidence.fill_books += int(verified)
-        evidence.fill_read_result = 'verified' if verified else (cause or 'scope')
+        if verified and fill_read.retiring and fill_read.retiring.identity in live._order_tracker.active_orders:
+            # A projected book isn't verified at publication. Only a later
+            # KEEP review can prove the terminal receipt and the remaining peers.
+            evidence.fill_handoffs += 1
+            evidence.fill_read_result = evidence.book_cause = 'pending_retirement'
+        else:
+            evidence.fill_books += int(verified)
+            evidence.fill_read_result = 'verified' if verified else (cause or 'scope')
     # Confirmation takes precedence. Only a surviving dispute can carry its
     # original deadlines, including when the reader scheduled a lagging retry.
     for asset, (conflict, failure) in hold_checks.items():

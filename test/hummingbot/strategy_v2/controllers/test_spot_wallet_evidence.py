@@ -1283,3 +1283,164 @@ async def test_fill_read_outcomes_survive_normal_refresh_without_extending_keep_
     assert evidence.resting_cash.fill_read is None
     assert evidence.fill_read_result == 'verified'
     assert (evidence.fill_reads, evidence.fill_books, evidence.comparison.fill_reviews) == (2, 1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', [TradeType.BUY, TradeType.SELL])
+@pytest.mark.parametrize('case', [
+    'before_get', 'during_get', 'after_get', 'shadow', 'short_quote', 'quarantine', 'changed_receipt', 'post_churn',
+    'still_active', 'missing_receipt', 'missing_terminal', 'lost_cache', 'live', 'missing_ack', 'scope_change',
+    'terminal_conflict', 'pending_cancel', 'partial_status', 'foreign_owner',
+    'partial', 'wrong_scope', 'wrong_fence', 'other_fill', 'private_race', 'peer_change', 'churn', 'stale_base',
+    'new_owner', 'late_fill', 'expired', 'expired_during_get', 'off',
+])
+@pytest.mark.parametrize('pair,limit_enabled', [('BTC-USDT', True), ('LIFE-USDT', False)])
+async def test_signed_fill_book_spans_only_the_proved_retirement(monkeypatch, side, case, pair, limit_enabled):
+    from test.hummingbot.strategy_v2.controllers.test_inventory_cap_lifecycle import fill
+
+    from hummingbot.connector.okx_account_observations import resting_spot_cover
+    from hummingbot.core.entry_fill_guard import EntryFillEvidence, retain_entry_fill
+    from hummingbot.core.okx_fill_proof import order_evidence, record_spot_fill_receipt
+
+    monkeypatch.setenv('MM_SPOT_FILL_RETENTION_MODE', 'shadow' if case == 'shadow' else 'off' if case == 'off' else 'demo')
+    state, guard = await acknowledged_book(monkeypatch, full_ladder=True, depth=3, pair=pair, limit_enabled=limit_enabled)
+    wallet, stamp = state.wallet, state.stamp
+    tracker = wallet._order_tracker
+    monkeypatch.setattr(guard.owner, 'connectors', {'okx': wallet})
+    start = now = wallet.balance_snapshot.read_started_ns + 10_000_000
+    use_wallet_clock(monkeypatch, lambda: now)
+    order = state.levels[0 if side == TradeType.BUY else -1].order
+    peer = state.levels[1].order
+    asset = pair.split('-')[0]
+    if case == 'live':
+        wallet.trading_environment = 'live'
+    if case == 'missing_ack':
+        order._spot_wallet_ack = None
+    if case == 'pending_cancel':
+        order.current_state = OrderState.PENDING_CANCEL
+    if case == 'partial_status':
+        order.current_state = OrderState.PARTIALLY_FILLED
+    assert fill(order, '901', order.amount / 2 if case == 'partial' else order.amount)
+    trade = order.order_fills['901']._replace(fill_timestamp=stamp / 1000)
+    order.order_fills['901'] = trade
+    if case != 'missing_receipt':
+        record_spot_fill_receipt(order, trade)
+    if case == 'wrong_scope':
+        order._local_quote_scope = (('previous', 2), *order._local_quote_scope[1:])
+    evidence = EntryFillEvidence.from_orders([order])
+    retain_entry_fill(wallet, pair, side, evidence)
+    if case == 'other_fill':
+        retain_entry_fill(wallet, pair, TradeType.SELL if side == TradeType.BUY else TradeType.BUY, evidence)
+    received, scope = evidence.confirmation_key(pair, side)
+    wallet.request_fill_confirmation(received - int(case == 'wrong_fence'), scope=scope)
+
+    delayed = case in ('after_get', 'shadow', 'short_quote', 'changed_receipt', 'post_churn', 'quarantine', 'scope_change',
+                       'terminal_conflict', 'foreign_owner')
+
+    def retire():
+        order.current_state = OrderState.FILLED
+        order._managed_terminal_proved = case != 'missing_terminal'
+        order_evidence(order).observe(dict(ordId=order.exchange_order_id, uTime=str(stamp)), OrderState.FILLED, order.amount)
+        tracker.stop_tracking_order(order.client_order_id)
+
+    if case == 'before_get':
+        retire()
+    base = dict(state.rows[0], uTime=str(stamp + 5), availBal='998', availEq='998', frozenBal='2')
+    quote = dict(state.rows[1], uTime=str(stamp + 5), availBal='9900', availEq='9899', eq='9990', frozenBal='90')
+    calls = []
+
+    def churn():
+        tracker.stop_tracking_order(peer.client_order_id)
+        ack = peer._spot_wallet_ack
+        tracker.start_tracking_order(peer)
+        peer._spot_wallet_ack = ack
+
+    async def read(**kwargs):
+        nonlocal now
+        calls.append(now)
+        assert wallet.spot_wallet_book() is None
+        now += 10_000_000
+        if not delayed and case not in ('before_get', 'still_active'):
+            retire()
+        if case == 'private_race':
+            await private_account_update(wallet, dict(uTime=str(stamp + 10), details=[quote]))
+        if case == 'stale_base':
+            base['uTime'] = str(stamp - 1)
+        if case == 'churn':
+            churn()
+        if case == 'expired_during_get':
+            now = start + 300_000_000
+        return dict(code='0', data=[dict(uTime=str(stamp + 110), details=[base, quote])])
+
+    now += 1_000_000
+    wallet._api_get = read
+    await wallet._update_balances()
+    if case == 'expired_during_get':
+        assert wallet.wallet_evidence.fill_books == 0
+        assert wallet.wallet_evidence.fill_read_result == 'expired_retirement'
+    if delayed:
+        assert wallet.wallet_evidence.fill_handoffs == 1
+        assert wallet.wallet_evidence.fill_books == 0
+        retire()
+    if case == 'quarantine':
+        guard.owner.automatic_recovery.quarantined.add(order.client_order_id)
+    if case == 'changed_receipt':
+        order._spot_fill_receipts.clear()
+    if case == 'post_churn':
+        churn()
+    if case == 'terminal_conflict':
+        order.current_state = OrderState.CANCELED
+    if case == 'scope_change':
+        order._local_quote_scope = (*order._local_quote_scope[:3], 'other_level')
+    if case == 'foreign_owner':
+        wallet.account_uid = 'other'
+    if case == 'lost_cache':
+        tracker._cached_orders.pop(order.client_order_id)
+    if case == 'peer_change':
+        peer._spot_wallet_ack = None
+    if case == 'new_owner':
+        guard.owner.generation += 1
+    if case == 'late_fill':
+        wallet.request_fill_confirmation(now, scope=scope)
+    if case not in ('stale_base', 'private_race'):
+        assert evidence.wait(wallet, 'okx', pair, side, 1000, 10, guard.owner.connectors) is None
+    now = max(now, start + 85_000_000)
+    quote = dict(quote, uTime=str(stamp + 210))
+    await private_account_update(wallet, dict(uTime=str(stamp + 220), details=[quote]))
+    now = max(now, start + 140_000_000)
+    row = dict(quote, availBal='9800', availEq='9799', eq='9991', frozenBal='180')
+    if case == 'short_quote':
+        row.update(availBal='0', availEq='0', frozenBal='9980')
+    await private_account_update(wallet, dict(uTime=str(stamp + 315), details=[row]))
+    if case == 'expired':
+        now = start + 300_000_000
+    snapshot = wallet.balance_snapshot
+    assert snapshot.spot_book is None and len(calls) == 1
+    assert resting_spot_cover(wallet, asset, snapshot) is None
+    keep = resting_spot_cover(wallet, asset, snapshot, review_fill=True)
+    assert bool(keep) == (case in ('before_get', 'during_get', 'after_get', 'shadow', 'short_quote')), wallet.wallet_evidence.book_cause
+    if keep:
+        assert len(wallet.wallet_evidence.resting_cash.fill_read.book.terms) == 5
+        assert not balance_trusted(wallet, 'USDT')
+        state.levels[:] = [level for level in state.levels if level.order is not order]
+        state.connector.in_flight_orders.pop(order.client_order_id, None)
+        state.connector._settled_cache_entry.side_effect = wallet._settled_cache_entry
+        monkeypatch.setattr(guard.owner, 'connectors', {'okx': state.connector})
+        state.sync()
+        actions = await state.run()
+        assert all(isinstance(action, StopExecutorAction) for action in actions)
+        assert not state.controller.create_actions_proposal()
+        unfunded = {level.executor.config.id for level in state.levels
+                    if case == 'short_quote' and level.order.trade_type == TradeType.BUY}
+        expected = {level.executor.config.id for level in state.levels} if case == 'shadow' else unfunded
+        assert len(actions) == len(expected)
+        assert {action.executor_id for action in actions} == expected
+        assert wallet.wallet_evidence.comparison.fill_peers == 5 - len(unfunded)
+        assert len(calls) == 1
+        assert wallet.wallet_evidence.fill_reads == 1
+        assert wallet.wallet_evidence.fill_handoffs == int(delayed)
+        assert wallet.wallet_evidence.fill_read_result == ('pending_retirement' if delayed else 'verified')
+        assert wallet.wallet_evidence.fill_books == int(not delayed)
+        if case != 'before_get':
+            assert keep[0] == start + 300_000_000
+    wallet._cancel_fill_retry()

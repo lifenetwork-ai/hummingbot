@@ -150,7 +150,8 @@ def measure(harness, pause, *, fill_tie=False):
                 # Older reference images omit these counters. Missing is not zero.
                 harness.metrics['last_private_tie'] = {
                     key: ties[-1][key] for key in ('wallet_book_cause', 'wallet_fill_reads_total',
-                                                   'wallet_fill_books_total', 'wallet_fill_read_result') if key in ties[-1]}
+                                                   'wallet_fill_books_total', 'wallet_fill_handoffs_total',
+                                                   'wallet_fill_read_result') if key in ties[-1]}
             harness.metrics['fill_read_reviews'] = sum(row.get('event') == 'mm_spot_fill_read_review' for row in entries)
         withdrawals[:] = [row for row in entries if row.get('event') == 'mm_spot_withdrawal']
         stream = [entry for entry in entries if entry.get('message', '').startswith('Engine diagnostic ') and json.loads(

@@ -499,7 +499,7 @@ class OKXAccountPolling:
             return None
         return OKXAccountPolling._inspect_spot_book(self)[0]
 
-    def _inspect_spot_book(self, *, fill_read=False):
+    def _inspect_spot_book(self, *, fill_read=False, handoffs=None):
         """Only KEEP may inspect the peers of an in-flight fill confirmation."""
         from hummingbot.core.order_submission_guard import spot_wallet_scope
         from hummingbot.core.spot_wallet_policy import SpotBook
@@ -523,6 +523,10 @@ class OKXAccountPolling:
             if not getattr(order, '_managed_recovery_order', False):
                 return None, 'unmanaged_order'
             if reason := _wallet_poll_reason(self, order, for_mark=True):
+                if (fill_read and handoffs is not None and reason == 'tracked_execution'
+                        and order.executed_amount_base == order.amount):
+                    handoffs.append(order)
+                    continue
                 return None, reason
             terms.append((key, order.exchange_order_id, order.trading_pair, order.trade_type, order.amount, order.price))
         return SpotBook(scope, tracker.tracking_generation, tuple(terms)), None

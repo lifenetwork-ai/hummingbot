@@ -264,3 +264,81 @@ across process or connector restarts.
 This synthetic run verifies attribution, not a latency improvement on
 Cloud Run. Preserve the existing release gates and compare matched windows
 after deployment. The two replacements cannot establish a steady-state p95.
+
+## 2027-01-02 local tracker timing replay
+
+The recorder could commit the full trade before the tracker retired its
+OPEN order. A signed balance request starting in that interval lost the
+entire peer book to `tracked_execution`. The Demo candidate remembers the
+unfilled peers for one exact retirement. The public balance snapshot still
+has no signed book. KEEP requires the cached FILLED order, the original
+trade receipts and ACK, a cleared fill fence and exactly the expected
+tracker generation. The window ends at the original fill deadline, even
+when the private tie arrives later.
+
+### Paired controller decisions
+
+Ran the same [controlled replay](../../test/hummingbot/strategy_v2/controllers/test_spot_wallet_evidence.py)
+against the modules at `9edede7a6` and the working tree. Each row covers
+BUY and SELL on BTC-USDT with the outflow limit enabled and LIFE-USDT
+with it disabled. Each run starts with three levels per side. One order
+fills completely. Two subsequent USDT frames disagree on the allocation
+at the same currency timestamp. Five funded peers remain.
+
+| Tracker removal | Cases | Stop proposals before | Stop proposals after | Signed GETs before / after |
+| --- | ---: | ---: | ---: | ---: |
+| Before GET | 4 | 0 | 0 | 4 / 4 |
+| During GET | 4 | 20 | 0 | 4 / 4 |
+| After GET, before review | 4 | 20 | 0 | 4 / 4 |
+
+These counts measure controller proposals. No venue cancellations were
+measured in this replay. Neither version proposed a new order. The
+128-case regression matrix also checks insufficient USDT, missing
+receipts, a second fill, tracker churn, expiry, ownership changes and
+exclusion of Live. With insufficient USDT only the remaining BUYs were
+selected for withdrawal.
+
+### Reading the counters
+
+`wallet_fill_handoffs_total` counts provisional books awaiting terminal
+proof at publication. These reads report `pending_retirement` and are
+excluded from `wallet_fill_books_total`. A later KEEP review increments
+`wallet_fill_reviews_total` independently. A provisional book can expire
+or be invalidated without any review. A read that finishes at or after
+the handoff deadline reports `expired_retirement`.
+
+### Offline Docker check
+
+Both linux/amd64 images passed `quote-timing-fill` with the Demo defaults,
+seed 20270101, depths 1–10 and no pause. The loopback registry manifests were
+`sha256:c4f4cfcf5f7ef407baaa16ef477ee087ec9394376661a0141c966e8aa9a4c44e`
+for the reference and
+`sha256:6282edbc81cbea58e983b2eb12bd7e10fb2118d0d5390904588bb6c0edaee947`
+for the final local candidate.
+
+| Observation | Reference | Candidate |
+| --- | ---: | ---: |
+| Complete submission batches | 26 | 28 |
+| Verified replacements | 2 | 2 |
+| Confirmation reads | 2 | 2 |
+| Last confirmation result | `tracked_execution` | `pending_retirement` |
+| Books verified at publication | 0 | 0 |
+| Fill KEEP reviews | 0 | 0 |
+| Single BUY receipt to OPEN (ms) | 406.316 | 208.642 |
+| Single SELL receipt to OPEN (ms) | 145.634 | 146.048 |
+| BUY proposal to write p95 (ms) | 87.102 | 111.062 |
+| SELL proposal to write p95 (ms) | 95.472 | 129.125 |
+
+Both runs had complete diagnostic windows, no pending or failed submissions,
+and no sends without OPEN. The candidate counted two provisional handoffs.
+Its replacements opened at 17:43:25.634 and 17:43:25.966 UTC on January 1.
+The private tie followed at 17:43:26.204 UTC, after the book changed.
+Neither run exercised a positive KEEP review. The candidate shared the host
+with regression tests. Proposal-to-write p95 increased on both sides and
+each run sampled just one replacement per side. These observations cannot
+establish a latency improvement, a reduction in GETs or a Demo coverage gain.
+
+Local regression checks passed across 5,510 focused tests, 2,048 seeded
+lifecycle replays and 164 PostgreSQL tests covering runtime writes, fill
+handoff and pending cancellations. The final 128-case matrix includes four
+additional insufficient-USDT cases and overlaps the focused run.

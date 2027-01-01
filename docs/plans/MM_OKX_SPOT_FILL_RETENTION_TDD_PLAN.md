@@ -139,9 +139,14 @@ assertion for Phase 2. Record any Demo case that still lacks a causal trace.
 - [x] At publication, require a clean accepted response and verify each key
   against both currency rows of that read using the existing fill rules.
   Preserve exact read-start ordering. Recheck the book and binding after I/O.
-  Reject changed terms, missing peers, later fills, outstanding handoffs and
-  incomplete checks. Keep the candidate private to KEEP and bind it to the
+  Reject changed terms, missing peers, later fills and incomplete checks.
+  An outstanding handoff cannot authorize KEEP. Bind the candidate to the
   published snapshot. Never reconstruct the pre-read book from later data.
+- [x] Reproduce a full execution still tracked as OPEN at GET start. In
+  Demo Spot only, preserve a provisional peer set across exactly one
+  removal. Require the original committed trades, cached terminal proof,
+  current owner, unchanged peer ACKs and the original 300 ms deadline.
+  Count pending removals separately from verified books at publication.
 - [x] At the subsequent private tie, narrow the available cash floor with
   every relevant observation. Recheck the same book, ACKs and current
   obligations before deciding. Include fees, pending debits and inventory
@@ -227,6 +232,9 @@ cancel wait and signed GETs together to detect displaced latency.
 
 ## Phase 5 — Qualify and roll out (P0 release gate)
 
+- [x] Compare the [local tracker timing replay](../../reports/performance/mm-okx-spot-fill-retention.md#2027-01-02-local-tracker-timing-replay)
+  with `9edede7a6` for both sides of BTC-USDT and LIFE-USDT. Separate
+  controller stop proposals from confirmed venue cancellations.
 - [x] Detect gaps at both boundaries against independent sequence bounds,
   deduplicate exact batches and count unresolved sends, fills and failed submits.
 - [x] **Red.** Add a seeded burst of fills followed by tied private rows
