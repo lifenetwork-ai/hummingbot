@@ -13,6 +13,9 @@ Keep its open release checks. The [earlier replay](../../reports/performance/mm-
 covered a private update **during** a disputed read. The first case here is
 a private timestamp tie **after** a clean read that consumed a fill check.
 See [local results](../../reports/performance/mm-okx-spot-fill-retention.md).
+Both [Demo Spot checks](../cloudrun.md#okx-demo-spot-order-checks) now default
+to enabled. For the reference run set `MM_SPOT_FILL_RETENTION_MODE=shadow`
+and `MM_SPOT_EARLY_STOP_CHECK=off` explicitly. Live decisions are unchanged.
 A checked local replay does not qualify a deployment. Record new measurements under
 `reports/performance/` with the image digest, workload and exclusions.
 
@@ -148,7 +151,7 @@ assertion for Phase 2. Record any Demo case that still lacks a causal trace.
   raise `SpotRetentionDenied`. Use the same immutable inputs and compare
   retained IDs, withdrawal causes and expiry. Calling the same downstream
   `blocker()` twice cannot catch a missing proof. Keep the reference in
-  control. Comparison must have bounded cost and no side effects.
+  control in shadow mode. Comparison must have bounded cost and no side effects.
 
 **Exit.** The candidate passes the funded and short-quote cases in Phase 1
 while the reference still reproduces the original stops. Unknown obligations

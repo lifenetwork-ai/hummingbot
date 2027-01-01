@@ -1508,7 +1508,7 @@ class ServiceHost:
         self.owner.mm_ready_check = self.mm_runtime_ready if self.mm_session else None
         self.owner.mm_order_ready_check = self.mm_runtime_order_ready if self.mm_session else None
         self.owner.mm_spot_entry_denial = (
-            self.mm_spot_entry_denial if os.getenv('MM_SPOT_EARLY_STOP_CHECK') == 'demo'
+            self.mm_spot_entry_denial if os.getenv('MM_SPOT_EARLY_STOP_CHECK', 'demo') == 'demo'
             and self.mm_session and self.mm_session.request.market_mode == 'spot' else None)
         self.owner.mm_quote_check = (self.mm_quote_valid if self.mm_session and any(
             config.spread_policy.enabled for config in self.mm_session.catalogue.markets.values()) else None)

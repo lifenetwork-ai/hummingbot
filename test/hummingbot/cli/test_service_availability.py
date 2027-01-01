@@ -250,7 +250,7 @@ async def test_closed_order_gate_during_admission_preserves_the_actual_health_ou
     item.running, item.applied_version = True, 1
     item.applied_mm_identity = ('session', 0)
     session = SimpleNamespace(id='session', generation=0, expires_at=None, step_expires_at=None, status='running',
-                              catalogue=SimpleNamespace(markets={}))
+                              request=SimpleNamespace(market_mode='spot'), catalogue=SimpleNamespace(markets={}))
     monkeypatch.setattr(MMSession, 'model_validate', lambda _: session)
     item.prepare_next_random_profile = MagicMock()
     row = dict(control_version=1, config_type='mm-session', config_file_path='mm.yml', desired_state='running',

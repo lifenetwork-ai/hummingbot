@@ -42,7 +42,6 @@ def scenario(harness, *, spaced=False, fill_tie=False):
     if fill_tie:
         assert harness.env['OKX_TRADING_ENV'] == 'demo'
         harness.control(prepare_fill_tie=True)
-        harness.env.update(MM_SPOT_FILL_RETENTION_MODE='demo', MM_SPOT_EARLY_STOP_CHECK='demo')
     try:
         path.write_text(yaml.safe_dump(config))
         # Control for the connector's 20 POSTs / 2 s plus 5% safety margin.

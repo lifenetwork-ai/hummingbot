@@ -1729,7 +1729,7 @@ class WalletEvidence:
     private_version: int = 0
     request_version: int = 0
     book_cause: str | None = None
-    fill_read_mode: str = field(default_factory=lambda: os.getenv('MM_SPOT_FILL_RETENTION_MODE', 'shadow'))
+    fill_read_mode: str = field(default_factory=lambda: os.getenv('MM_SPOT_FILL_RETENTION_MODE', 'demo'))
 
     def new_fill_request(self):
         # Even if a waiter resolves during the same GET, its requeue invalidates

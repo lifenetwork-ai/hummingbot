@@ -203,7 +203,7 @@ async def test_close_drains_periodic_publication_before_disposing_pool_after_own
 async def test_slow_liquidity_restore_does_not_delay_normal_observer_ticks(monkeypatch):
     item = host(monkeypatch)
     session = SimpleNamespace(id='mm', generation=1, status='stopped', expires_at=None, step_expires_at=None,
-                              step_index=0, catalogue=SimpleNamespace(markets={}))
+                              step_index=0, request=SimpleNamespace(market_mode='spot'), catalogue=SimpleNamespace(markets={}))
     item.applied_mm_identity = (session.id, session.generation)
     item.owner.check_owner.return_value.update(config_type='mm-session', mm_session={'id': session.id},
                                                database_now=time.time(), acknowledged_version=0)

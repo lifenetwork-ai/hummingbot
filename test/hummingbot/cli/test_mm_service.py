@@ -624,6 +624,28 @@ async def test_startup_stops_for_an_expired_sell_only_after_operator_review_is_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('market,setting,enabled', [
+    ('spot', None, True), ('spot', 'demo', True), ('spot', 'off', False),
+    ('perpetual', None, False), ('both', None, False),
+])
+async def test_spot_early_stop_registration(monkeypatch, market, setting, enabled):
+    if setting is None:
+        monkeypatch.delenv('MM_SPOT_EARLY_STOP_CHECK', raising=False)
+    else:
+        monkeypatch.setenv('MM_SPOT_EARLY_STOP_CHECK', setting)
+    host, _, _ = await setup_host()
+    session = MMSession.create(host.mm_session.catalogue, MMSessionRequest(
+        market_mode=market, profile_id='follow_market', duration_seconds=600), rng=random.Random(1))
+    row = dict(config_type='mm-session', desired_state='running', control_version=2, database_now=1000,
+               recovery_state={}, mm_session=session.model_dump(mode='json'))
+    # Stop at the generation recheck before starting any connectors.
+    host.owner.observe_state = AsyncMock(side_effect=[row, {**row, 'control_version': 3}])
+    host.stop_core = AsyncMock(return_value=True)
+    await host.observe_once()
+    assert host.owner.mm_spot_entry_denial == (host.mm_spot_entry_denial if enabled else None)
+
+
+@pytest.mark.asyncio
 async def test_cold_random_rollover_preserves_saved_step_before_controller_startup():
     host, _, _ = await setup_host()
     session = MMSession.create(host.mm_session.catalogue, MMSessionRequest(

@@ -990,14 +990,17 @@ async def test_resting_quotes_during_post_conflict_read(monkeypatch, case, caplo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["shadow", "demo"])
+@pytest.mark.parametrize("mode", [None, "shadow", "demo"])
 @pytest.mark.parametrize("during_fill_read", [False, True], ids=["stable_book", "fill_read"])
 @pytest.mark.parametrize("case", ["duplicate", "rest_ws", "private_tie", "covered", "short_quote"])
 @pytest.mark.parametrize('pair,limit_enabled', [('BTC-USDT', True), ('LIFE-USDT', False), ('LIFE-USDT', True)])
 async def test_keep_after_fill_confirmation_read(monkeypatch, case, during_fill_read, mode, caplog, pair, limit_enabled):
     """Characterize decisions on 10 BUY + 10 SELL. No network and no real balances."""
     caplog.set_level("INFO")
-    monkeypatch.setenv("MM_SPOT_FILL_RETENTION_MODE", mode)
+    if mode is None:
+        monkeypatch.delenv("MM_SPOT_FILL_RETENTION_MODE", raising=False)
+    else:
+        monkeypatch.setenv("MM_SPOT_FILL_RETENTION_MODE", mode)
     state, guard = await acknowledged_book(monkeypatch, full_ladder=True, pair=pair, limit_enabled=limit_enabled)
     wallet, stamp = state.wallet, state.stamp
     start = now = wallet.balance_snapshot.read_started_ns + 10_000_000
@@ -1051,7 +1054,7 @@ async def test_keep_after_fill_confirmation_read(monkeypatch, case, during_fill_
         assert wallet.wallet_evidence.comparison.fill_peers == (10 if case == "short_quote" else 20)
         review, = [r for r in caplog.records if getattr(r, 'event', None) == 'mm_spot_fill_read_review']
         fields = json.loads(ServiceFormatter('json', {}).format(review))
-        assert fields['wallet_fill_applied'] == (mode == 'demo')
+        assert fields['wallet_fill_applied'] == (mode in (None, 'demo'))
         assert len(fields['wallet_keep_ids'].split(',')) == wallet.wallet_evidence.comparison.fill_peers
         assert bool(fields['wallet_fill_denials']) == (case == 'short_quote')
         assert fields['wallet_keep_deadline_ns'] == start + 590_000_000

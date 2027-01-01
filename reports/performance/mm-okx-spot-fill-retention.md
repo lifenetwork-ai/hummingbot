@@ -4,7 +4,9 @@
 
 ## Decision
 
-Keep the reference behavior in control. The replay proves a sufficient condition
+The initial qualification used the reference behavior by default. The
+subsequent Demo default enables both checks. Live decisions are unchanged.
+The replay proves a sufficient condition
 for unnecessary withdrawals. The original Demo capture lacks the pre-read
 book and cannot establish that this condition explains all its withdrawals.
 
@@ -43,12 +45,12 @@ stops across twenty acknowledged orders. Neither path creates an order.
 - Four of eight writer barrier cases initially reached the writer after Stop. The revised suite also checks Live, where the early rejection is disabled. Final authorization and checks while queued still run.
 - The stream replay exposed an apparent four missing OPENs. The original session had changed by the time the logging thread flushed. All four matched on engine, owner generation, lane, order and send time. Replaying the 27 batches gave two verified replacements and zero missing OPENs. Changing owner still prevents a match.
 
-## Local settings and rollback
+## Current settings and rollback
 
-| Variable | Default | Opt-in and reversal |
+| Variable | Default | Demo behavior and reversal |
 | --- | --- | --- |
-| `MM_SPOT_FILL_RETENTION_MODE` | `shadow` | `demo` permits the proved Spot KEEP candidate on Demo only. `shadow` logs the comparison. `off` skips capture. |
-| `MM_SPOT_EARLY_STOP_CHECK` | unset | `demo` enables early rejection of stopped or superseded Spot executors on Demo. Remove it to restore the original queue behavior. |
+| `MM_SPOT_FILL_RETENTION_MODE` | `demo` | `demo` permits the proved Spot KEEP candidate on Demo only. `shadow` logs the comparison. `off` skips capture. |
+| `MM_SPOT_EARLY_STOP_CHECK` | `demo` | `demo` enables early rejection of stopped or superseded Spot executors on Demo. Set `off` to restore the original queue behavior. |
 
 The switches are independent. The controller still needs ordinary fresh
 admission for every new order. A restart discards temporary proofs.
@@ -149,3 +151,15 @@ was responsible for keeping a quote. The seeded write p95 exceeded
 250 ms on both sides. Different host contention, only one fill per side
 per run and different stimuli prevent attributing a speedup to either
 switch. Keep the performance and rollout gates open.
+
+### Demo defaults verification
+
+With both overrides absent, six wallet cases and one service registration
+case failed before the defaults changed. The rerun passed 2,646 tests,
+including Live exclusions and explicit overrides. The offline
+`quote-timing-fill` run `164546-801d08` used local manifest
+`sha256:6034a06f2b2661ea620ee68eff8e4f3d856aa1bdc8d3f19028ca88de96334349`
+without forcing either switch. It recorded one tie, 24 complete batches,
+two verified replacements and no pending or unmatched sends. It recorded
+zero fill-read reviews, so the controlled wallet cases remain the evidence
+for the changed retention decision. No Cloud Run revision was changed.

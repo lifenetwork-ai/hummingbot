@@ -646,6 +646,23 @@ Keeping a perpetual template in YAML alone does not provision its credentials or
 make an unlisted perpetual instrument available. The bundled LIFE catalogue is
 an example with disabled optional policies, not approved listing parameters.
 
+### OKX Demo Spot order checks
+
+The following environment variables default to `demo` when omitted.
+The connector must also be trading on Demo. Neither switch changes Live
+order decisions or selects the exchange environment.
+
+- `MM_SPOT_FILL_RETENTION_MODE=demo` allows already acknowledged, fully
+  funded Spot quotes to remain during a verified balance dispute after a
+  fill. Fresh orders still require ordinary authorization. Set `shadow` to
+  compare decisions without applying retention, or `off` to skip capture.
+- `MM_SPOT_EARLY_STOP_CHECK=demo` rejects stopped or superseded Spot
+  executor proposals before queuing the intent write in Spot-only sessions.
+  Set `off` to revert to the original queue checks.
+
+To restore the earlier Demo behavior, explicitly set `shadow` and `off`
+respectively on the revision. Removing both overrides enables both again.
+
 ### Before deployment
 
 - [ ] Fill the worksheet and `REPLACE_*` values in a private, reviewed service YAML.
