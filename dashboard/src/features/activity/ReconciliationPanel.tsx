@@ -6,6 +6,7 @@ import { CopyTextButton } from '../../shared/components/CopyTextButton'
 import { GlossaryTooltip } from '../../shared/components/GlossaryTooltip'
 import { Surface } from '../../shared/components/Surface'
 import { humanizeReasonCode } from '../../shared/utils/glossary'
+import { hasDifferences, isPreviousCheck } from '../../shared/utils/reconciliation'
 import { buildIncidentBundle } from '../../shared/utils/incidentBundle'
 
 type CheckReceipt = components['schemas']['ReconciliationReceiptOutput']
@@ -14,6 +15,7 @@ type CheckState = components['schemas']['ReconciliationReportOutput']['state']
 export interface ReconciliationPanelProps {
   reconciliation?: components['schemas']['ReconciliationResponseOutput'] | null
   receipt?: CheckReceipt | null
+  currentSessionId?: string | null
   canRequest?: boolean
   isChecking?: boolean
   isLoading?: boolean
@@ -45,6 +47,7 @@ function CheckTime({ timestamp }: { timestamp: string }) {
 
 export function ReconciliationPanel({
   reconciliation,
+  currentSessionId,
   receipt,
   isChecking = false,
   isLoading = false,
@@ -57,14 +60,20 @@ export function ReconciliationPanel({
   const report = receipt?.report ?? latestReport
   const state = isChecking ? 'checking' : receipt ? receipt.report.state
     : statusUnavailable ? 'read_error' : isLoading ? 'loading' : report?.state ?? 'not_checked'
+  const shownCheck = receipt ?? reconciliation?.check
+  const previous = state !== 'checking' && state !== 'loading' && state !== 'read_error' &&
+    isPreviousCheck(shownCheck, currentSessionId)
   const current = states[state]
   const receiptFinishedAt = receipt?.report.finished_at
   const latestFinishedAt = latestReport?.finished_at
   const completedReport = latestFinishedAt && (!receiptFinishedAt || Date.parse(latestFinishedAt) > Date.parse(receiptFinishedAt))
     ? latestReport : receiptFinishedAt ? receipt?.report : null
+  const previousCompleted = completedReport && isPreviousCheck(
+    completedReport === latestReport ? reconciliation?.check : receipt, currentSessionId,
+  )
   const markets = completedReport?.markets ?? []
   const completedMs = completedReport?.finished_at ? Date.parse(completedReport.finished_at) : NaN
-  const isOverdue = Number.isFinite(completedMs) && Date.now() - completedMs >= OVERDUE_MS
+  const isOverdue = !previousCompleted && Number.isFinite(completedMs) && Date.now() - completedMs >= OVERDUE_MS
   const allReasons = Array.from(new Set(markets.flatMap((m) => m.reasons ?? [])))
   const connectorUnavailable = state === 'unavailable' &&
     (report?.markets ?? []).some((market) => market.reasons.includes('authenticated_connector_unavailable'))
@@ -94,11 +103,12 @@ export function ReconciliationPanel({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-3">
-              <h2 id="current-check-heading" className="text-lg font-bold text-app-text">Current check</h2>
-              <Badge tone={current.tone}>{current.label}</Badge>
+              <h2 id="current-check-heading" className="text-lg font-bold text-app-text">{previous ? 'Previous session check' : 'Current check'}</h2>
+              <Badge tone={previous ? (hasDifferences(report) ? 'danger' : 'neutral') : current.tone}>{current.label}</Badge>
               {isOverdue && <Badge tone="warning" size="sm">Overdue (&gt;24h)</Badge>}
             </div>
             <p className="max-w-2xl text-sm text-app-muted">{current.description}</p>
+            {previous && shownCheck && <p className="text-xs text-app-muted">Requested <CheckTime timestamp={shownCheck.created_at} /></p>}
             {(state === 'matched' || state === 'mismatch' || state === 'incomplete' || state === 'unavailable') && report?.finished_at && (
               <p className="text-xs text-app-muted">Completed <CheckTime timestamp={report.finished_at} /></p>
             )}
@@ -115,7 +125,7 @@ export function ReconciliationPanel({
           </div>
         </div>
 
-        {(isOverdue || state === 'unavailable') && (
+        {(isOverdue || (!previous && state === 'unavailable')) && (
           <div
             role="status"
             className="mt-4 flex items-start gap-2.5 rounded-button border border-app-warning/40 bg-app-warning/10 px-3 py-2.5 text-xs text-app-text"
@@ -144,7 +154,7 @@ export function ReconciliationPanel({
 
       <Surface className="p-4 sm:p-6" role="region" aria-labelledby="completed-check-heading">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 id="completed-check-heading" className="text-lg font-bold text-app-text">Latest completed check</h2>
+          <h2 id="completed-check-heading" className="text-lg font-bold text-app-text">Latest completed check{previousCompleted && ' · Previous session'}</h2>
           {completedReport?.finished_at && <p className="text-xs text-app-muted"><CheckTime timestamp={completedReport.finished_at} /></p>}
         </div>
         {completedReport ? (

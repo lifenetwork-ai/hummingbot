@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link } from '@tanstack/react-router'
-import { AlertTriangle, CheckCircle2, ChevronDown, RefreshCw } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, ChevronDown, Info, RefreshCw } from 'lucide-react'
 import { Badge } from '../../shared/components/Badge'
 import { Button } from '../../shared/components/Button'
 import { cn } from '../../shared/utils/cn'
@@ -107,9 +107,15 @@ export function ReconciliationAlertStrip({
   }
 
   const isErrorTone = summary.state === 'mismatch' || Boolean(checkError)
+  const historicalOnly = summary.previousState && summary.state === 'not_checked' && !isChecking && !isErrorTone
+  const StatusIcon = historicalOnly ? Info : AlertTriangle
   const stateLabel =
     isChecking
       ? 'Reconciliation in progress'
+      : summary.previousState
+        ? summary.state === 'mismatch'
+          ? 'Previous session check found differences with OKX'
+          : `Current session not checked · Previous session ${summary.previousState}`
       : summary.state === 'unavailable'
         ? 'Reconciliation unavailable'
         : summary.state === 'mismatch'
@@ -132,7 +138,7 @@ export function ReconciliationAlertStrip({
         'rounded-card border px-3.5 py-2 text-xs transition-colors',
         isErrorTone
           ? 'border-app-danger/40 bg-app-danger/10'
-          : 'border-app-warning/35 bg-app-warning/10',
+          : historicalOnly ? 'border-app-border bg-app-surface' : 'border-app-warning/35 bg-app-warning/10',
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -142,9 +148,9 @@ export function ReconciliationAlertStrip({
           aria-expanded={expanded}
           className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-action rounded-sm"
         >
-          <AlertTriangle
+          <StatusIcon
             size={14}
-            className={cn('shrink-0', isErrorTone ? 'text-app-danger' : 'text-app-warning')}
+            className={cn('shrink-0', isErrorTone ? 'text-app-danger' : historicalOnly ? 'text-app-muted' : 'text-app-warning')}
             aria-hidden="true"
           />
           <span className="font-semibold text-app-text">{titleText}</span>

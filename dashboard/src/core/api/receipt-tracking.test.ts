@@ -65,7 +65,7 @@ describe('accepted receipt tracking', () => {
     ['submitCommand', { id: 'cmd-1', status: 'accepted' }, { kind: 'command', id: 'cmd-1' }],
     ['setExchangeCredentials', { id: 'cred-1', status: 'accepted' }, { kind: 'credential', id: 'cred-1' }],
     ['requestReconciliation', {
-      created_at: '2026-11-10T00:00:00Z', error: null, id: 'check-1',
+      created_at: '2026-11-10T00:00:00Z', error: null, id: 'check-1', session_id: null,
       payload: { lookback_seconds: 3600, market: 'all', max_orders: 100, max_pages: 5, pair: null },
       report: { finished_at: null, scope: 'bot_owned_orders_and_configured_perpetual_exposure', started_at: null, state: 'not_checked' },
       status: 'accepted', updated_at: '2026-11-10T00:00:00Z',

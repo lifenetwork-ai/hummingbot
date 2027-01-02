@@ -748,7 +748,8 @@ class AdminAPI(AdminAccessAPI, AdminCredentialsAPI, AdminRecoveryAPI):
     @staticmethod
     def check_response(row):
         result = {key: value for key, value in (row.get("result") or {}).items() if key != "lease"}
-        return ReconciliationReceipt(**{key: row[key] for key in ("id", "status", "payload", "created_at", "updated_at", "error")}, report=result)
+        return ReconciliationReceipt(session_id=row.get("session_id"), report=result,
+                                     **{key: row[key] for key in ("id", "status", "payload", "created_at", "updated_at", "error")})
 
     @api_operation(operation_id="requestReconciliation", summary="Request one bounded observational check; does not repair or control trading",
                    tag="Reconciliation", request_model=ReconciliationRequest, response_model=ReconciliationReceipt,

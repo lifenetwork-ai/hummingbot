@@ -10,6 +10,8 @@ import { contextPrincipal, contextStatus } from '../../test/mocks/contextFixture
 import { rememberAcceptedReceipt } from '../../core/api/receipt-tracking'
 import { server } from '../../test/mocks/server'
 import { useReconciliation } from './useReconciliation'
+import { ReconciliationOperationProvider } from './ReconciliationOperationProvider'
+import { useReconciliationQuickAction } from './useReconciliationQuickAction'
 
 const abort = transferableAbortController()
 vi.stubGlobal('AbortController', abort.constructor)
@@ -42,6 +44,28 @@ async function ready(result: { current: ReturnType<typeof useReconciliation> }) 
 }
 
 describe('observational reconciliation controller', () => {
+  it.each([false, true])('attributes a failed read only with fresh status (stale=%s)', async (stale) => {
+    const report = { state: 'unavailable', markets: [], finished_at: null, started_at: null }
+    let posts = 0
+    server.use(
+      http.get(`${baseUrl}/status`, () => HttpResponse.json({
+        ...contextStatus, session: { id: 'current' }, observation: { ...contextStatus.observation, stale },
+      })),
+      http.get(`${baseUrl}/reconciliation`, () => HttpResponse.json({
+        check: { session_id: 'previous', id: 'prior-check', status: 'succeeded', report }, report,
+      })),
+      http.post(`${baseUrl}/reconciliation/check`, () => { posts++; return HttpResponse.error() }),
+    )
+    const { result } = renderHook(() => useReconciliationQuickAction(), {
+      wrapper: ({ children }) => <Wrapper><ReconciliationOperationProvider>{children}</ReconciliationOperationProvider></Wrapper>,
+    })
+    await waitFor(() => expect(result.current.hasLoaded).toBe(true))
+    await waitFor(() => expect(result.current.summary).toMatchObject({
+      state: stale ? 'unavailable' : 'not_checked', needsAttention: stale,
+    }))
+    expect(posts).toBe(0)
+  })
+
   it('keeps exact receipt success separate from mismatch and prevents immediate new checks', async () => {
     let calls = 0
     server.use(http.post(`${baseUrl}/reconciliation/check`, () => { calls++; return HttpResponse.json({ id: 'check-1', status: 'accepted' }, { status: 202 }) }))

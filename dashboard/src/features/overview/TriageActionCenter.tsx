@@ -148,7 +148,7 @@ export function TriageActionCenter({
       reconciliation.isOverdue)
   ) {
     compactChips.push(
-      `Reconciliation ${reconciliation.state ?? 'overdue'}${reconciliation.overdueLabel ? ` (${reconciliation.overdueLabel})` : ''}`,
+      `${reconciliation.previousState ? 'Previous session · ' : ''}Reconciliation ${reconciliation.state ?? 'overdue'}${reconciliation.overdueLabel ? ` (${reconciliation.overdueLabel})` : ''}`,
     )
   }
   if (capital.positions.some((p) => p.stale)) {
@@ -216,12 +216,15 @@ export function TriageActionCenter({
             </button>
           )}
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {reconciliation?.previousState && reconciliation.state === 'not_checked' && (
+              <span className="text-xs text-app-muted">Current session not checked · Previous session {reconciliation.previousState}</span>
+            )}
+            {reconciliationAction}
             {isNormal ? (
               <CopyTextButton getText={getBundleText} label="Copy Snapshot" toastMessage="Status snapshot copied" />
             ) : (
               <>
-                {reconciliationAction}
                 <button
                   type="button"
                   onClick={() => setDetailsOpen(true)}

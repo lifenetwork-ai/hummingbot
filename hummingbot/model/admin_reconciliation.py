@@ -5,7 +5,7 @@ import math
 import uuid
 from datetime import timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, union_all, update
 from sqlalchemy.orm import Session
 
 from hummingbot.model.admin_command import AdminCommand
@@ -107,17 +107,34 @@ def latest_check(store):
         return dict(row) if row else None
 
 
+def _order_candidates(names, pair, cutoff_ms, limit):
+    """Cap each disjoint range before joining submission and journal evidence."""
+    from hummingbot.model.admin_store import closed_order_predicate
+
+    base = select(Order.id, Order.last_update_timestamp)
+    if pair:
+        base = base.where(Order.symbol == pair)
+    ordering = Order.last_update_timestamp.desc(), Order.id
+    # Each market has its own ordered index range. No individual range can
+    # contribute more than the global limit, including the truncation sentinel.
+    recent = [base.where(Order.market == name, Order.last_update_timestamp >= cutoff_ms)
+              .order_by(*ordering).limit(limit) for name in names]
+    older_open = base.where(Order.market.in_(names), Order.last_update_timestamp < cutoff_ms,
+                            ~closed_order_predicate()).order_by(*ordering).limit(limit)
+    candidates = union_all(*recent, older_open).subquery()
+    return (select(candidates.c.id).order_by(candidates.c.last_update_timestamp.desc(), candidates.c.id)
+            .limit(limit).subquery())
+
+
 def local_scope(store, request, cutoff_ms):
-    from hummingbot.model.admin_store import MARKETS, TERMINAL_STATUSES
+    from hummingbot.model.admin_store import MARKETS
     names = list(MARKETS.values()) if request.market == "all" else [MARKETS[request.market]]
     with store.engine.connect().execution_options(isolation_level="REPEATABLE READ") as connection, connection.begin(), Session(connection) as session:
-        state = session.query(BotState).filter(BotState.bot_id == store.bot_id).one()
-        query = session.query(Order).filter(Order.market.in_(names),
-                                            (Order.last_update_timestamp >= cutoff_ms) | ~Order.last_status.in_(TERMINAL_STATUSES))
-        if request.pair:
-            query = query.filter(Order.symbol == request.pair)
-        orders = store._order_read_rows(query).order_by(
-            Order.last_update_timestamp.desc(), Order.id).limit(request.max_orders + 1).all()
+        state = session.query(BotState.control_version, BotState.mm_session, BotState.recovery_state).filter(
+            BotState.bot_id == store.bot_id).one()
+        candidates = _order_candidates(names, request.pair, cutoff_ms, request.max_orders + 1)
+        query = session.query(Order).join(candidates, Order.id == candidates.c.id)
+        orders = store._order_read_rows(query).order_by(Order.last_update_timestamp.desc(), Order.id).all()
         truncated = len(orders) > request.max_orders
         orders = orders[:request.max_orders]
         sides = store._order_sides(session, orders)

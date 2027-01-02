@@ -27,7 +27,7 @@ export const credentialReceipt = {
 } satisfies components['schemas']['CredentialReceiptOutput']
 
 export const reconciliationReceipt = {
-  id: 'fixture-reconciliation-receipt', status: 'succeeded', error: null, created_at: timestamp, updated_at: timestamp,
+  id: 'fixture-reconciliation-receipt', session_id: null, status: 'succeeded', error: null, created_at: timestamp, updated_at: timestamp,
   payload: { lookback_seconds: 3600, market: 'all', max_orders: 100, max_pages: 5, pair: null },
   report: { finished_at: timestamp, started_at: timestamp, scope: 'bot_owned_orders_and_configured_perpetual_exposure', state: 'mismatch', markets: [
     { complete: true, differences: [], exchange_observed_at: timestamp, fills_checked: 1, local_observed_at: timestamp,

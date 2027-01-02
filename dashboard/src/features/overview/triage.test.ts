@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { components } from '../../core/api/schema'
+import { summarizeReconciliation } from '../../shared/utils/reconciliation'
+import { reconciliationReceipt } from '../../test/mocks/receiptFixtures'
 import type { OverviewModel } from './model'
 import type { CapitalRiskView, LiquidityMarketView, MandateView } from './supplement'
 import {
@@ -54,6 +56,18 @@ describe('deriveTriageFinding', () => {
     market: 'spot', pair: 'LIFE-USDT', observation: 'fresh',
     buyOrderCount: 2, sellOrderCount: 2, twoSided: true,
   } as LiquidityMarketView
+
+  it('keeps Watch for a current unavailable check but only escalates actual differences across sessions', () => {
+    const inputs = { ...makeBaseInputs(), liquidityMarkets: [book] }
+    const report = { ...reconciliationReceipt.report, state: 'unavailable' as const, markets: [], finished_at: null }
+    const check = { ...reconciliationReceipt, session_id: 'first', report }
+    const current = summarizeReconciliation({ check, report }, 'first')
+    const previous = summarizeReconciliation({ check, report }, 'next')
+    const mismatch = summarizeReconciliation({ check: { ...reconciliationReceipt, session_id: 'first' } }, 'next')
+    expect(deriveTriageFinding({ ...inputs, reconciliation: current }).severity).toBe('watch')
+    expect(deriveTriageFinding({ ...inputs, reconciliation: previous }).severity).toBe('normal')
+    expect(deriveTriageFinding({ ...inputs, reconciliation: mismatch }).severity).toBe('action')
+  })
 
   it.each(['inventory_skew_buy_suppressed', 'inventory_skew_buy_below_minimum'])(
     'keeps guard guidance when only the BUY reason %s is available', (reason) => {

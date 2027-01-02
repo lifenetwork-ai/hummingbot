@@ -8,11 +8,11 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 vi.mock('./useReconciliationQuickAction')
 
-function mockSummary(state: string | null, old = false) {
+function mockSummary(state: string | null, old = false, previousState?: string) {
   vi.mocked(useReconciliationQuickAction).mockReturnValue({
     available: true,
     summary: {
-      state,
+      state, previousState,
       finishedAt: old ? '2026-12-19T00:00:00Z' : null,
       isOverdue: old,
       overdueLabel: old ? '2d 0h ago' : null,
@@ -42,4 +42,11 @@ describe('ReconciliationAlertStrip', () => {
     expect(screen.getByText(title)).toBeInTheDocument()
     expect(screen.queryByText('matched')).not.toBeInTheDocument()
   })
+})
+
+it('shows a previous read failure as history and offers a new check on Orders', () => {
+  mockSummary('not_checked', false, 'unavailable')
+  render(<ReconciliationAlertStrip alwaysShowOnOrders />)
+  expect(screen.getByText('Current session not checked · Previous session unavailable')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Request Reconciliation' })).toBeEnabled()
 })

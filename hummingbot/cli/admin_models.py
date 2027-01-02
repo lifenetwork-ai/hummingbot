@@ -977,6 +977,7 @@ class ReconciliationReport(APIModel):
 
 class ReconciliationReceipt(APIModel):
     id: str
+    session_id: Optional[str] = Field(default=None, description='MM session when the check was requested. Null without a recorded session. The comparison still covers the requested account scope.')
     status: Literal["accepted", "applying", "succeeded", "failed"]
     payload: ReconciliationRequest
     created_at: UTCDateTime

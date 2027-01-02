@@ -108,7 +108,8 @@ export function useReconciliation(options: { active?: boolean } = {}) {
     if (!pendingRetry) throw new Error('No reconciliation request is available to retry')
     return submit(pendingRetry)
   }
-  return { check, retryPending, pendingRetry, receipt, submitting: mutation.isPending && mutationOwner.current === current.current, latest, feedback,
+  const currentSessionId = operational.observationState === 'fresh' ? operational.status.data?.session?.id ?? null : null
+  return { currentSessionId, check, retryPending, pendingRetry, receipt, submitting: mutation.isPending && mutationOwner.current === current.current, latest, feedback,
     access: { allowed: canCheck && Boolean(scope), reasonCode: canCheck && scope ? null : 'permission_or_context_required' },
     retryAt: Math.max(current.current.retryAt, feedback?.retryAt ?? 0) || null,
     refresh: latest.refetch }

@@ -1523,6 +1523,15 @@ GET `/reconciliation` reads the latest stored result; polling does not contact O
 GET `/reconciliation/{check_id}` returns the specific receipt and report requested,
 even after a newer check starts. Use this lookup while following an operator's
 check; missing IDs and IDs belonging to trading commands return 404.
+
+The receipt's nullable `session_id` records the MM session at request time.
+The comparison still covers the requested account scope across sessions.
+When a fresh runtime session ID differs, label the completed result as history.
+A past match, incomplete check or unavailable read without differences leaves
+the current session unchecked. Keep any reported differences actionable.
+If either ID is missing or the runtime observation is stale, preserve the
+stored warning. A session change never submits a new check automatically.
+
 After a cold start with stopped intent, managed credentials can be Connected while
 reconciliation reports `authenticated_connector_unavailable`: the live trading
 connectors have not been started. Show the check as unavailable, separately from

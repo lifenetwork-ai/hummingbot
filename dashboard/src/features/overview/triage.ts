@@ -11,6 +11,7 @@ import type {
 } from './supplement'
 
 export interface TriageReconciliationSummary {
+  previousState?: string
   state: string | null
   finishedAt: string | null
   isOverdue: boolean
@@ -617,7 +618,9 @@ export function deriveTriageFinding({
   ) {
     const recSeverity: TriageSeverity = reconciliation.state === 'mismatch' ? 'action' : 'watch'
     const reasonSuffix = reconciliation.overdueLabel ? ` (${reconciliation.overdueLabel})` : ''
-    whatParts.push(`Exchange Reconciliation is ${reconciliation.state ?? 'overdue'}${reasonSuffix}.`)
+    whatParts.push(reconciliation.previousState
+      ? 'A previous session check found differences with OKX.'
+      : `Exchange Reconciliation is ${reconciliation.state ?? 'overdue'}${reasonSuffix}.`)
     impactParts.push('Local bot order and fill records have not been freshly verified against OKX.')
     addSection(recSeverity, [
       'Click Request Reconciliation (safe read-only check; does not place or cancel orders) to verify local state against the exchange.',

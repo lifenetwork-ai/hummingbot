@@ -228,7 +228,7 @@ export function HomePage() {
           reconciliation={reconciliationSummary}
           onOpenRiskGuards={() => openRiskGuards()}
           reconciliationAction={
-            reconciliationQuick.available && reconciliationQuick.summary.needsAttention ? (
+            reconciliationQuick.available && (reconciliationQuick.summary.needsAttention || reconciliationQuick.summary.previousState) ? (
               <ReconciliationQuickButton active compact />
             ) : undefined
           }

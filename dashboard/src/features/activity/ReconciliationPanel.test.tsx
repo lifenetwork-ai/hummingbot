@@ -42,3 +42,13 @@ describe('ReconciliationPanel', () => {
     }
   })
 })
+
+it('labels a previous unavailable check even when the read failed before recording timestamps', () => {
+  const check = { ...reconciliationReceipt, session_id: 'old',
+    report: { ...reconciliationReceipt.report, state: 'unavailable' as const, started_at: null, finished_at: null, markets: [] } }
+  render(<ReconciliationPanel currentSessionId="new" reconciliation={{ check, report: check.report }} />)
+  expect(screen.getByRole('heading', { name: 'Previous session check' })).toBeInTheDocument()
+  expect(screen.getByText('Unavailable')).toBeInTheDocument()
+  expect(screen.getByText(/Requested/).querySelector('time')).toHaveAttribute('datetime', check.created_at)
+  expect(screen.queryByText('Reconciliation result unavailable')).not.toBeInTheDocument()
+})

@@ -39,6 +39,7 @@ export function ReconciliationUnit({ active, onViewSessionEvents }: { active: bo
       {reconciliation.feedback?.requestId && <p className="text-xs text-app-muted">Request ID: {reconciliation.feedback.requestId}</p>}
       <ReconciliationPanel
         reconciliation={reconciliation.latest.data}
+        currentSessionId={reconciliation.currentSessionId}
         receipt={exactCheck.data}
         isLoading={reconciliation.latest.isPending}
         statusUnavailable={reconciliation.latest.isError}

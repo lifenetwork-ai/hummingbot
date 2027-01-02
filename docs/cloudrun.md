@@ -540,6 +540,11 @@ With automatic migration enabled, a replacement can serve standby status
 from the inline snapshot while the predecessor owns the database. Migration
 025 runs after the predecessor releases ownership.
 
+Migration `034_index_reconciliation_orders.sql` adds the ordered market and
+update-time index for reconciliation. Allow time for the initial index build
+during handoff, since a regular index build blocks writes to `orders`.
+The partial index from migration 027 still covers older open orders.
+
 Managed PostgreSQL defaults to `MM_REPORTING_MODE=outbox` when the variable
 is absent. An explicit service environment value takes precedence. On Cloud
 Run, set it on the service or in [the service manifest](../deploy/cloudrun/service.example.yaml).

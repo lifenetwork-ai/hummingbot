@@ -4425,6 +4425,12 @@ export interface components {
             payload: components["schemas"]["ReconciliationRequestOutput"];
             report: components["schemas"]["ReconciliationReportOutput"];
             /**
+             * Session Id
+             * @description MM session when the check was requested. Null without a recorded session. The comparison still covers the requested account scope.
+             * @default null
+             */
+            session_id: string | null;
+            /**
              * Status
              * @enum {string}
              */

@@ -139,7 +139,11 @@ async def test_history_http_contracts_do_not_expose_storage_receipt_fields(pg_en
         assert (await client.get(ADMIN_PREFIX + "/commands?action=invalid")).status == 422
         check = await (await client.post(ADMIN_PREFIX + "/reconciliation/check", json={"market": "all"},
                                          headers={"Idempotency-Key": "http-check"})).json()
+        assert check["session_id"] == receipt["session_id"]
+        latest = await (await client.get(ADMIN_PREFIX + "/reconciliation")).json()
+        assert latest["check"]["session_id"] == receipt["session_id"]
         found = await client.get(ADMIN_PREFIX + "/reconciliation/" + check["id"])
+        assert (await found.json())["session_id"] == receipt["session_id"]
         assert found.status == 200 and (await found.json())["id"] == check["id"]
         assert (await client.get(ADMIN_PREFIX + "/reconciliation/" + receipt["id"])).status == 404
 

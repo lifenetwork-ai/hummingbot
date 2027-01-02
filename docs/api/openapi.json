@@ -9366,6 +9366,19 @@
           "report": {
             "$ref": "#/components/schemas/ReconciliationReportOutput"
           },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "MM session when the check was requested. Null without a recorded session. The comparison still covers the requested account scope.",
+            "title": "Session Id"
+          },
           "status": {
             "enum": [
               "accepted",

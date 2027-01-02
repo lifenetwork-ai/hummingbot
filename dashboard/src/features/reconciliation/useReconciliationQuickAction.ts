@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { summarizeReconciliation } from '../../shared/utils/reconciliation'
 import { notify } from '../../core/feedback/notify'
 import { useOptionalReconciliationContext } from './useReconciliationOperation'
 
@@ -10,31 +11,6 @@ const DEFAULT_CHECK_BODY = {
   pair: null,
 }
 
-const OVERDUE_THRESHOLD_MS = 24 * 60 * 60 * 1000
-
-export interface ReconciliationSummaryData {
-  state: string | null
-  finishedAt: string | null
-  isOverdue: boolean
-  overdueLabel: string | null
-  reasons: string[]
-  needsAttention: boolean
-}
-
-function computeOverdue(finishedAt: string | null | undefined): { isOverdue: boolean; overdueLabel: string | null } {
-  if (!finishedAt) return { isOverdue: false, overdueLabel: null }
-  const parsed = Date.parse(finishedAt)
-  if (!Number.isFinite(parsed)) return { isOverdue: false, overdueLabel: null }
-  const ageMs = Date.now() - parsed
-  if (ageMs < OVERDUE_THRESHOLD_MS) return { isOverdue: false, overdueLabel: null }
-  const days = Math.floor(ageMs / OVERDUE_THRESHOLD_MS)
-  const hours = Math.floor((ageMs % OVERDUE_THRESHOLD_MS) / (60 * 60 * 1000))
-  return {
-    isOverdue: true,
-    overdueLabel: days >= 1 ? `${days}d ${hours}h ago` : `${hours}h ago`,
-  }
-}
-
 /**
  * Acquires a read lease for GET /reconciliation and exposes a plain summary
  * plus a safe one-click trigger that pages (HomePage, OrdersPage) can compose
@@ -44,24 +20,12 @@ export function useReconciliationQuickAction(active = true) {
   const reconciliation = useOptionalReconciliationContext(active)
   const [checkError, setCheckError] = useState<string | null>(null)
 
-  const report = reconciliation?.latest.data?.report
-  const state = report?.state ?? null
-  const finishedAt = report?.finished_at ?? null
-  const reasons = (report?.markets ?? []).flatMap((m) => m.reasons ?? [])
-  const uniqueReasons = Array.from(new Set(reasons))
-  const { isOverdue, overdueLabel } = computeOverdue(finishedAt)
-
-  const needsAttention =
-    state === 'unavailable' ||
-    state === 'mismatch' ||
-    state === 'incomplete' ||
-    isOverdue
-
+  const summary = summarizeReconciliation(reconciliation?.latest.data, reconciliation?.currentSessionId)
   const isChecking = Boolean(
     reconciliation?.submitting ||
       reconciliation?.receipt?.status === 'accepted' ||
       reconciliation?.receipt?.status === 'applying' ||
-      state === 'checking',
+      summary.state === 'checking',
   )
 
   const canRequest = Boolean(
@@ -88,15 +52,6 @@ export function useReconciliationQuickAction(active = true) {
       setCheckError(message)
       notify.dismiss('recon-quick-check')
     }
-  }
-
-  const summary: ReconciliationSummaryData = {
-    state,
-    finishedAt,
-    isOverdue,
-    overdueLabel,
-    reasons: uniqueReasons,
-    needsAttention,
   }
 
   return {

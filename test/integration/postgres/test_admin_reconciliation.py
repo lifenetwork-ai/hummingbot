@@ -184,3 +184,52 @@ def test_check_probe_reconnects_before_claiming_on_stale_pool(checks):
     owner.connection.commit()
     claim = store.claim_check(owner.owner_uuid, owner.generation)
     assert claim['id'] == receipt['id'] and claim['status'] == 'applying'
+
+
+def test_local_scope_bounds_history_before_loading_order_evidence(checks):
+    from test.integration.postgres.test_admin_load_plans import nodes
+
+    from sqlalchemy import event, text
+
+    from hummingbot.core.admin_reconciliation import ReconciliationRequest
+
+    store, _ = checks
+    with store.engine.begin() as db:
+        db.execute(text("SET LOCAL statement_timeout='30s'"))
+        db.execute(text("""
+            INSERT INTO orders (id, config_file_path, strategy, market, symbol, base_asset, quote_asset,
+                creation_timestamp, order_type, amount, leverage, price, last_status, last_update_timestamp)
+            SELECT 'hist-' || n, 'test', 'mm', CASE WHEN n%2=0 THEN 'okx' ELSE 'okx_perpetual' END,
+                CASE WHEN n=4 THEN 'BTC-USDT' ELSE 'LIFE-USDT' END, CASE WHEN n=4 THEN 'BTC' ELSE 'LIFE' END,
+                'USDT', 1000, 'LIMIT_MAKER', 1, 1, 10,
+                CASE WHEN n IN (1,2,3) THEN 'BuyOrderCreated' ELSE 'OrderCancelled' END,
+                CASE WHEN n=1 THEN 3000 WHEN n IN (4,5,6) THEN 2000 ELSE 1000 END
+            FROM generate_series(1, 100000) n
+        """))
+        db.execute(text('ANALYZE orders'))
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, many):
+        if 'FROM orders' in statement:
+            statements.append((statement, parameters))
+
+    event.listen(store.engine, 'before_cursor_execute', capture)
+    try:
+        page = store.reconciliation_scope(ReconciliationRequest(), 2000)
+    finally:
+        event.remove(store.engine, 'before_cursor_execute', capture)
+    assert [row['id'] for row in page['orders']] == ['hist-1', 'hist-4', 'hist-5', 'hist-6', 'hist-2', 'hist-3']
+    assert not page['truncated']
+    limited = store.reconciliation_scope(ReconciliationRequest(max_orders=3), 2000)
+    assert [row['id'] for row in limited['orders']] == ['hist-1', 'hist-4', 'hist-5']
+    assert limited['truncated']
+    spot = store.reconciliation_scope(ReconciliationRequest(market='spot', pair='LIFE-USDT', max_orders=2), 2000)
+    assert [row['id'] for row in spot['orders']] == ['hist-6', 'hist-2']
+    assert not spot['truncated']
+    with store.engine.connect() as db:
+        assert statements
+        for statement, parameters in statements:
+            result = db.exec_driver_sql('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + statement, parameters).scalar_one()[0]
+            scans = [node for node in nodes(result['Plan']) if node.get('Relation Name') == 'orders']
+            assert scans
+            assert all(s['Node Type'] != 'Seq Scan' and s.get('Rows Removed by Filter', 0) < 1000 for s in scans)
