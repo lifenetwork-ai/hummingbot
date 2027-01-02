@@ -412,9 +412,9 @@ Configured process/owner environment identity is not exchange-account verificati
 
 `markets[].inventory_skew` also exposes `target_base_pct`, `range_mode`
 (`order_size` or `portfolio_pct`) and the effective `inventory_range_pct`
-half-width. Fractions use 0..1: target `0.5` plus half-width `0.02` describes
-48–52%, not 49–51%. The effective range is null when skew cannot be evaluated;
-older observations can omit all three fields. Preserve the parent freshness/
+half-width. Fractions use 0..1. The Demo target of `0.5` and half-width of
+`0.10` give a 40–60% band. The effective range is null when skew cannot be evaluated.
+Older observations can omit all three fields. Preserve the parent freshness/
 session-match state and separate these sizing observations from actual side
 admission. Catalogue/pinned configuration contains either `inventory_range_pct`
 or legacy `inventory_range_multiplier`; do not display a percentage as a multiplier

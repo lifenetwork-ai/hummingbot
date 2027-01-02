@@ -35,6 +35,10 @@ def percent_controller(pct='.5019', budget='100', **updates):
 ])
 def test_percent_band_matches_target_and_one_sided_boundaries(pct, buy, sell):
     item, _, _ = percent_controller(pct)
+    assert_band_sizing(item, buy, sell)
+
+
+def assert_band_sizing(item, buy, sell):
     status = item.processed_data['inventory_skew']
     assert abs(status['buy_multiplier'] - Decimal(buy)) < Decimal('1e-12')
     assert abs(status['sell_multiplier'] - Decimal(sell)) < Decimal('1e-12')
@@ -372,11 +376,19 @@ async def test_archived_legacy_catalogue_keeps_hash_and_percent_snapshot_round_t
 
 
 @pytest.mark.asyncio
-async def test_demo_selects_percent_band_for_spot_only():
+@pytest.mark.parametrize('pct,buy,sell', [
+    ('.40', '2', '0'), ('.48', '1.2', '.8'), ('.50', '1', '1'), ('.52', '.8', '1.2'), ('.60', '0', '2'),
+])
+async def test_demo_selects_percent_band_for_spot_only(pct, buy, sell):
     path = Path(__file__).resolve().parents[4] / 'deploy/cloudrun/demo/life_mm_profiles.yaml'
     catalogue = await MMProfilesConfig.load(path)
-    assert catalogue.markets['spot'].inventory_skew.inventory_range_pct == Decimal('.02')
+    skew = catalogue.markets['spot'].inventory_skew
+    assert skew.enabled
     assert not catalogue.markets['perpetual'].inventory_skew.enabled
+    item, _, _ = percent_controller(pct)
+    item.config.inventory_skew = skew
+    item.update_reference()
+    assert_band_sizing(item, buy, sell)
 
 
 @pytest.mark.parametrize('reserved,denied', [('80', False), ('99', False), ('80', True)])

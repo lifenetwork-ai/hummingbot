@@ -108,8 +108,8 @@ markets:
     inventory_skew:
       enabled: true
       target_base_pct: "0.5"
-      # Fraction of BTC+USDT cash value: 0.02 gives a 48–52% band.
-      inventory_range_pct: "0.02"
+      # A half-width of 10 percentage points gives a 40–60% BTC cash-value band.
+      inventory_range_pct: "0.10"
     # BTC already has outside depth: strict mode; no listing bootstrap here.
     quote_guards:
       enabled: true

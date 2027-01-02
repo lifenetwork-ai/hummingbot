@@ -289,16 +289,16 @@ Spot inventory skew supports two mutually exclusive range policies:
 inventory_skew:
   enabled: true
   target_base_pct: "0.5"
-  inventory_range_pct: "0.02"
+  inventory_range_pct: "0.10"
 ```
 
-The Demo preset uses this percentage policy: target 50%, half-width two
-percentage points, hence a 48–52% BTC band. `0.02` is a fraction of the observed
-BTC+USDT account **cash value**, not 2% of the target or quote budget. It excludes
-unrelated assets and perpetual equity; it does not isolate a campaign wallet.
-Inside the band, the existing upstream interpolation continuously adjusts BUY/
-SELL quantities (50.19% BTC gives approximately 0.905/1.095). At/below 48% it
-suppresses SELL; at/above 52% it suppresses BUY. The same outside-market valuation,
+The Demo preset targets 50% BTC with a half-width of ten percentage points,
+giving a 40–60% band. The fraction uses the observed BTC+USDT account **cash
+value**. It excludes unrelated assets and perpetual equity and includes all
+BTC and USDT cash in the account. Inside the band, interpolation continuously
+adjusts BUY and SELL quantities. At 52% BTC the multipliers are 0.8 for BUY
+and 1.2 for SELL. At or below 40% it suppresses SELL. At or above 60% it
+suppresses BUY. The same outside-market valuation,
 mandatory balance checks, min lots, total/active quote budget, outflow and inventory
 caps still apply. A positive multiplier does not prove that an order can be sent.
 
