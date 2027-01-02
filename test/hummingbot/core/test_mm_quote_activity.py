@@ -205,3 +205,12 @@ def test_pending_fill_explains_missing_quote_without_claiming_a_balance_deficit(
     assert eligibility_evidence(value, now=1000, running=True) == ('unknown', 'entry_fill_pending')
     value['proposal']['reasons']['SELL'].append('spot_outflow_limit')
     assert eligibility_evidence(value, now=1000, running=True) == ('unknown', 'entry_fill_pending')
+
+
+@pytest.mark.parametrize('at,pending,cost', [(994, 0, '0.9'), (1000, 1, '0.9'), (1000, 0, 'NaN')])
+def test_stale_pending_or_invalid_proof_does_not_publish_an_inventory_budget(at, pending, cost):
+    value = observation(empty=True, at=at, reasons={'BUY': ['inventory_skew_buy_below_minimum']})
+    value['pending_orders']['BUY']['submission_pending'] = pending
+    value['proposal']['skew_sizing'] = {'BUY': dict(budget_quote='0.2', minimum_quote=cost, price='0.1', minimum_base='9')}
+    buy = sample(LiquidityObserver(), 1000, value)['sides']['BUY']
+    assert buy['diagnosis'].get('skew_sizing') is None

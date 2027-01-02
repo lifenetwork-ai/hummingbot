@@ -2,6 +2,7 @@
 import math
 from itertools import islice
 
+from hummingbot.core.mm_quote_activity import skew_sizing
 from hummingbot.core.mm_readiness import PENDING_QUOTE_REASONS
 
 WINDOW = 1800
@@ -54,6 +55,26 @@ class CoverageBucket(tuple):
         return row
 
 
+def skew_restricts_side(observation, side):
+    """A single undersized level does not prove the whole side is below minimum."""
+    proposal = observation['proposal']
+    if (observation.get('connector') != 'okx'
+            or proposal['reasons'][side] != [f'inventory_skew_{side.lower()}_below_minimum']):
+        return False
+    counts = proposal.get('proposed')
+    proposed = counts.get(side) if isinstance(counts, dict) else None
+    pending_orders = observation.get('pending_orders')
+    pending = pending_orders.get(side) if isinstance(pending_orders, dict) else None
+    working = observation.get('bid_ids' if side == 'BUY' else 'ask_ids')
+    if not isinstance(working, (list, tuple)) or working or not isinstance(pending, dict):
+        return False
+    evidence = (proposed, pending.get('submission_pending'), pending.get('cancel_confirmation'))
+    if any(type(count) is not int or count != 0 for count in evidence):
+        return False
+    sizing = skew_sizing(proposal, side)
+    return sizing is not None and 0 < sizing['budget_quote'] < sizing['minimum_quote']
+
+
 def eligibility(observation, *, now, running):
     return eligibility_evidence(observation, now=now, running=running)[0]
 
@@ -90,6 +111,7 @@ def eligibility_evidence(observation, *, now, running):
         return 'unknown', 'not_admitted'
     counts = proposal.get('proposed')
     pending_orders = observation.get('pending_orders')
+    restricted = False
     for side, ids in (('BUY', 'bid_ids'), ('SELL', 'ask_ids')):
         pending = pending_orders.get(side) if isinstance(pending_orders, dict) else None
         proposed = counts.get(side) if isinstance(counts, dict) else None
@@ -99,8 +121,10 @@ def eligibility_evidence(observation, *, now, running):
                   or isinstance(pending, dict) and any(
                       type(pending.get(key)) is int and pending[key] > 0 for key in ('submission_pending', 'cancel_confirmation')))
         if not funded:
-            return 'unknown', 'buy_evidence_missing' if side == 'BUY' else 'sell_evidence_missing'
-    return 'eligible', None
+            if not skew_restricts_side(observation, side):
+                return 'unknown', 'buy_evidence_missing' if side == 'BUY' else 'sell_evidence_missing'
+            restricted = True
+    return ('inventory' if restricted else 'eligible'), None
 
 
 def add_interval(buckets, *, start, end, state, two_sided):

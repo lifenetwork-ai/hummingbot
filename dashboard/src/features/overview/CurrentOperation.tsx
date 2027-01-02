@@ -4,6 +4,7 @@ import { Badge } from '../../shared/components/Badge'
 import { Banner } from '../../shared/components/Banner'
 import { Surface } from '../../shared/components/Surface'
 import { cn } from '../../shared/utils/cn'
+import { formatAmount, formatPairAmount, pairAssets } from '../../shared/utils/formatters'
 import type { ObservationState, OverviewModel } from './model'
 import { SessionCountdownRing } from './SessionCountdownRing'
 import type { GuardsSummary, MandateView } from './supplement'
@@ -182,6 +183,7 @@ export function CurrentOperation({
     const hasCounts = fresh && market.sides.every((side) => side.orderCount !== null)
     if (!hasCounts) return []
     const label = `${market.market === 'spot' ? 'Spot' : 'Perpetual'}${market.sample.pair ? ` ${market.sample.pair}` : ''}`
+    const assets = market.market === 'spot' ? pairAssets(market.sample.pair) : null
     return market.sides
       .filter((side) => side.orderCount === 0)
       .map((side) => ({
@@ -191,7 +193,11 @@ export function CurrentOperation({
         detail: side.activity?.state === 'blocked' || side.activity?.state === 'pending'
           ? side.activity.detail || 'No working orders observed.'
           : 'No working orders observed.',
-        nextAction: status === 'RUNNING' && !guidance && side.diagnosis?.next_action ? side.diagnosis.next_action : null,
+        sizing: assets && side.activity?.state === 'blocked' && side.diagnosis?.skew_sizing
+          ? { ...side.diagnosis.skew_sizing, quote: assets.quote, pair: market.sample.pair }
+          : null,
+        nextAction: status === 'RUNNING' && !guidance && side.diagnosis?.next_action
+          && !side.activity?.detail.includes(side.diagnosis.next_action) ? side.diagnosis.next_action : null,
       }))
   })
 
@@ -353,6 +359,13 @@ export function CurrentOperation({
                 <span className="font-bold text-app-text">{alert.marketLabel} {alert.side.toUpperCase()}</span>
                 {' · '}
                 <span className="text-app-muted">{alert.detail}</span>
+                {alert.sizing && (
+                  <span className="block break-words tabular-nums text-app-text">
+                    After skew · {formatAmount(alert.sizing.budget_quote, 8)} {alert.sizing.quote} side budget
+                    {' · '}minimum order {formatAmount(alert.sizing.minimum_quote, 8)} {alert.sizing.quote}
+                    {' '}({formatPairAmount(alert.sizing.minimum_base, alert.sizing.pair)})
+                  </span>
+                )}
                 {alert.nextAction ? <span className="font-medium text-app-text"> {alert.nextAction}</span> : null}
               </li>
             ))}

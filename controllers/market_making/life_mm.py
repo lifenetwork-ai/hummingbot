@@ -331,6 +331,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                                             max_gap_seconds=config.max_data_age_seconds)
                            if config.quote_guards.mode == "bootstrap_then_market" else None)
         self._inventory_factors = (Decimal("1"), Decimal("1"), Decimal("1"))
+        self._skew_budgets = {}
         self._inventory_status = None
         self._inventory_floor = None
         self._life_anchor = config.saved_life_anchor
@@ -812,10 +813,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             else:
                 base_range = sum((amount for _, _, _, amount in levels), Decimal("0")) * self.config.inventory_skew.inventory_range_multiplier
             buy, sell = inventory_skew_ratios(base, quote, price, self.config.inventory_skew.target_base_pct, base_range)
-            proposed = sum((p * amount * (buy if side == TradeType.BUY else sell) for _, side, p, amount in levels), Decimal("0"))
+            # Reuse the same ladder and allocation inputs as the scale calculation.
+            totals = {TradeType.BUY: Decimal(0), TradeType.SELL: Decimal(0)}
+            proposed = Decimal(0)
+            for _, side, p, amount in levels:
+                notional = p * amount * (buy if side == TradeType.BUY else sell)
+                totals[side] += notional
+                proposed += notional
             with localcontext() as context:
                 context.rounding = ROUND_DOWN
                 scale = min(Decimal("1"), self._quote_budget() / proposed) if proposed > 0 else Decimal("1")
+            self._skew_budgets = {side: total * scale for side, total in totals.items()}
             self._inventory_factors = (buy, sell, scale)
             self._inventory_status.update(state="active", reason_code=None, base_pct=base * price / portfolio_value,
                                           inventory_range_pct=min(base_range * price / portfolio_value, Decimal('.5')),
@@ -945,6 +953,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         guard_status = None
         depth_wait = False
         self._inventory_factors = (Decimal("1"), Decimal("1"), Decimal("1"))
+        self._skew_budgets = {}
         self._inventory_status = None
         self._inventory_floor = None
         spread_multiplier = self.processed_data.get("spread_multiplier", Decimal("1"))
@@ -3008,22 +3017,36 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if (status.get('state') != 'active' or status.get('range_mode') != 'portfolio_pct'
                 or price <= 0 or not 0 <= rounded <= raw):
             return 'order_size_rejected'
-        if side == TradeType.SELL:
-            return 'inventory_skew_sell_below_minimum' if self._inside_sell_band() else 'inventory_skew_sell_suppressed'
         lot = rule.min_base_amount_increment
         if not isinstance(lot, Decimal) or not lot.is_finite() or lot <= 0:
             return 'order_size_rejected'
-        if raw == 0 and status['buy_multiplier'] == 0 and status['base_pct'] >= (
-                status['target_base_pct'] + status['inventory_range_pct']):
-            return 'inventory_skew_buy_suppressed'
-        if raw > 0 and 0 < status['buy_multiplier'] < 1:
-            # A broken quantizer or a level too small even before skew is
-            # still an unverified size rejection, not a normal inventory wait.
+        name = side.name.lower()
+        multiplier = status[f'{name}_multiplier']
+        outside = (not self._inside_sell_band() if side == TradeType.SELL else
+                   status['base_pct'] >= status['target_base_pct'] + status['inventory_range_pct'])
+        if raw == 0 and outside and (side == TradeType.SELL or multiplier == 0):
+            return f'inventory_skew_{name}_suppressed'
+        if raw > 0 and 0 < multiplier < 1 and not outside:
+            # Broken rounding or a level already too small before skew is not a policy wait.
             model_price, baseline = self._baseline_price_and_amount(level_id)
             minimum = self._minimum_quantity(rule, price)
             if raw < minimum <= min(baseline, rule.max_order_size) and minimum * price <= baseline * model_price:
-                return 'inventory_skew_buy_below_minimum'
+                return f'inventory_skew_{name}_below_minimum'
         return 'order_size_rejected'
+
+    def _record_skew_sizing(self, side, rule, price, reason):
+        """Keep the cheapest executable lot across rejected ticks of this proposal only."""
+        if self._quote_diagnostics is None or side not in self._skew_budgets:
+            return
+        minimum = self._minimum_quantity(rule, price)
+        if minimum > rule.max_order_size:
+            return
+        cost = minimum * price
+        sizing = self._quote_diagnostics.setdefault('skew_sizing', {})
+        if side.name not in sizing or cost < Decimal(sizing[side.name]['minimum_quote']):
+            budget = Decimal(0) if reason.endswith('_suppressed') else self._skew_budgets[side]
+            sizing[side.name] = dict(budget_quote=str(budget), minimum_quote=str(cost),
+                                     minimum_base=str(minimum), price=str(price))
 
     def get_executor_config(self, level_id, price, amount):
         if self.reduction_enabled:
@@ -3032,7 +3055,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return self._maker_entry_config(level_id, price, amount)
         return self._get_open_executor_config(level_id, price, amount)
 
-    def _get_open_executor_config(self, level_id, price, amount, *, prepared=False):
+    def _get_open_executor_config(self, level_id, price, amount, *, prepared=False, revalidating=False):
         side = self.get_trade_type_from_level_id(level_id)
         if self._inventory_floor is not None and self._inventory_floor.side == side and level_id != self._inventory_floor.level_id:
             observe_spot_quote_controller(self.config, 'wait', level_id=level_id, reason=f'inventory_{side.name.lower()}_floor_priority')
@@ -3046,6 +3069,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             rule = connector.trading_rules[self.config.trading_pair]
             if amount > raw_amount or not self._meets_order_minimum(rule, price, amount):
                 reason = self._skew_size_reason(side, level_id, rule, price, raw_amount, amount)
+                if not revalidating and reason.startswith('inventory_skew_'):
+                    self._record_skew_sizing(side, rule, price, reason)
                 self._quote_reason(reason, side, level_id=level_id)
                 return None
         if not self.quote_price_valid(price):
@@ -3237,7 +3262,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if managed:
             rule = connector.trading_rules[self.config.trading_pair]
             amount = min(amount, getattr(rule, 'max_order_size', amount))
-        fresh = self._get_open_executor_config(level_id, price, amount, prepared=managed)
+        fresh = self._get_open_executor_config(level_id, price, amount, prepared=managed, revalidating=original is not None)
         if fresh is None:
             return None
         cost = fresh.amount * fresh.entry_price

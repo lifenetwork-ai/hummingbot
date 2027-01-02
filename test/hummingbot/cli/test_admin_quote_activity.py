@@ -137,3 +137,26 @@ async def test_legacy_stored_activity_without_diagnosis_remains_readable():
         assert response.status == 200
         body = await response.json()
         assert body['quote_activity']['spot']['sides']['BUY']['diagnosis'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', ['BUY', 'SELL'])
+async def test_spot_skew_sizing_uses_proposal_snapshot_in_both_reads(side):
+    catalogue, row = await quote_state()
+    reasons = {'BUY': [], 'SELL': []}
+    reasons[side] = [f'inventory_skew_{side.lower()}_below_minimum']
+    value = observation(empty=True, at=1006, reasons=reasons)
+    sizing = dict(budget_quote='0.35004', minimum_quote='0.9344', minimum_base='9.344', price='0.1')
+    value['proposal']['skew_sizing'] = {side: sizing}
+    row['status']['mm_liquidity'] = LiquidityObserver().observe(
+        dict(session_id=row['mm_session']['id'], generation=row['mm_session']['generation'],
+             profile_id='sideways', started_at=1000, status='running'), {'spot': value},
+        now=1006, monotonic_now=1006, owner_generation=1)
+    async with api(catalogue, row) as http:
+        status = await (await http.get(ADMIN_PREFIX + '/status')).json()
+        liquidity = await (await http.get(ADMIN_PREFIX + '/statistics/liquidity')).json()
+        activity = status['quote_activity']['spot']
+        assert activity == liquidity['markets']['spot']['quote_activity']
+        assert activity['sides'][side]['diagnosis']['skew_sizing'] == sizing
+        other = 'SELL' if side == 'BUY' else 'BUY'
+        assert activity['sides'][other]['diagnosis'].get('skew_sizing') is None

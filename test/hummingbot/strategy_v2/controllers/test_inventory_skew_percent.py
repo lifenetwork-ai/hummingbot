@@ -272,7 +272,9 @@ def test_btc_edge_floor_cannot_turn_an_unfunded_level_into_a_sell():
         'BTC-USDT', min_order_size=Decimal('.001'), min_base_amount_increment=Decimal('.00000001'))
     item.update_reference()
     assert not any(a.executor_config.side == TradeType.SELL for a in item.create_actions_proposal())
-    assert 'inventory_skew_sell_below_minimum' in item.quote_diagnostics['reasons']['SELL']
+    # Even the original level cannot fund the minimum. Skew is not the cause.
+    assert item.quote_diagnostics['reasons']['SELL'] == ['order_size_rejected']
+    assert 'skew_sizing' not in item.quote_diagnostics
 
 
 @pytest.mark.parametrize('value', ['0', '-.01', '.50001', '2', 'NaN', 'Infinity'])
@@ -632,3 +634,59 @@ def test_two_fills_on_one_side_share_remaining_allocation_with_a_live_peer(side,
     assert [c.level_id for c in proposals] == [f'{side.name.lower()}_{index}' for index in levels]
     assert item._reserved_quote() + sum(c.entry_price * c.amount for c in proposals) <= 100
     assert all(c.amount >= connector.trading_rules['BTC-USDT'].min_order_size for c in proposals)
+
+
+@pytest.mark.parametrize('pct,side,reason', [
+    ('.47999', 'SELL', 'suppressed'), ('.48', 'SELL', 'suppressed'), ('.48001', 'SELL', 'below_minimum'),
+    ('.51999', 'BUY', 'below_minimum'), ('.52', 'BUY', 'suppressed'), ('.52001', 'BUY', 'suppressed'),
+])
+def test_inventory_edge_explains_missing_side_in_the_same_proposal(pct, side, reason):
+    from hummingbot.cli.admin_models import QuoteSideActivity
+    from hummingbot.core.mm_quote_activity import quote_activity
+    from hummingbot.core.overview_coverage import eligibility_evidence
+
+    # On the lower edge a SELL top-up would leave both BUY levels below the minimum.
+    weights = dict(buy_amounts_pct=[.75, .75], sell_amounts_pct=[49.25, 49.25]) if side == 'SELL' else {}
+    item, _ = btc_edge_controller(pct, runtime_config_managed=True, mm_session_id='mm', mm_generation=1, **weights)
+    item.admit_session('mm', 1)
+    actions = item.create_actions_proposal()
+    assert actions and all(a.executor_config.side.name != side for a in actions)
+    proposal = item.quote_diagnostics
+    assert proposal['reasons'][side] == [f'inventory_skew_{side.lower()}_{reason}']
+    observation = dict(valid=True, eligible=True, slo_scope_valid=True, session_admitted=True, connector='okx',
+                       bid_ids=[], ask_ids=[], proposal=proposal, pair='BTC-USDT',
+                       pending_orders={side: dict(submission_pending=0, cancel_confirmation=0)})
+    assert eligibility_evidence(observation, now=1000, running=True) == ('inventory', None)
+    activity = quote_activity(observation, now=1000, previous=None, delta=0, continuous=False, monitoring=True, warning_seconds=20)
+    sizing = QuoteSideActivity.model_validate(activity['sides'][side]).diagnosis.skew_sizing
+    expected = Decimal('0') if reason == 'suppressed' else Decimal('.025' if side == 'BUY' else '.04925')
+    assert abs(sizing.budget_quote - expected) < Decimal('1e-12')
+    assert sizing.minimum_base == Decimal('.00002')
+    assert Decimal('1.26') < sizing.minimum_quote < Decimal('1.30')
+    assert sizing.minimum_quote == sizing.minimum_base * sizing.price
+    assert sizing.budget_quote < sizing.minimum_quote
+
+
+def test_sell_size_rejection_requires_a_valid_pre_skew_level_like_buy():
+    item, connector = btc_edge_controller('.49')
+    rule = connector.trading_rules['BTC-USDT']
+    rule.min_base_amount_increment = Decimal(0)
+    assert item._skew_size_reason(TradeType.SELL, 'sell_0', rule, Decimal(64000),
+                                  Decimal('.000001'), Decimal(0)) == 'order_size_rejected'
+
+
+def test_skew_evidence_prices_the_cheapest_actual_lot_and_expires_with_the_proposal():
+    item, connector = btc_edge_controller('.5199', runtime_config_managed=True, mm_session_id='mm', mm_generation=1)
+    item.admit_session('mm', 1)
+    rule = connector.trading_rules['BTC-USDT']
+    rule.min_notional_size = Decimal('2')
+    item.update_reference()
+    item.create_actions_proposal()
+    sizing = item.quote_diagnostics['skew_sizing']['BUY']
+    minimum, price = Decimal(sizing['minimum_base']), Decimal(sizing['price'])
+    assert minimum > rule.min_order_size
+    assert (minimum - rule.min_base_amount_increment) * price < rule.min_notional_size <= minimum * price
+    assert Decimal(sizing['minimum_quote']) == minimum * price
+    item.processed_data['ready'] = False
+    item.create_actions_proposal()
+    assert 'skew_sizing' not in item.quote_diagnostics

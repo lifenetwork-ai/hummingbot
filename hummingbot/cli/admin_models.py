@@ -335,7 +335,15 @@ class SpreadPolicyStatus(APIModel):
     stale: bool = False
 
 
+class SkewSizing(APIModel):
+    budget_quote: Decimal = Field(ge=0, description='Whole-side quote allocation after inventory skew and budget scaling, before floor transfers or reservations.')
+    minimum_quote: Decimal = Field(gt=0, description='Smallest lot-rounded order notional across evaluated rejected prices, excluding fees.')
+    minimum_base: Decimal = Field(gt=0, description='Minimum order quantity in the base asset at this price.')
+    price: Decimal = Field(gt=0, description='Evaluated order price for this minimum.')
+
+
 class QuoteWaitDiagnosis(APIModel):
+    skew_sizing: Optional[SkewSizing] = Field(default=None, description='Spot sizing from the same proposal as the wait reason. Null for unavailable or older evidence.')
     stage: Literal['cancel_confirmation', 'submission_pending', 'executor_report', 'executor_activity',
                    'cooldown', 'proposal_confirmation', 'trading_conditions', 'unknown']
     source: Literal['order_tracker', 'executor_event', 'controller_observation', 'unavailable']

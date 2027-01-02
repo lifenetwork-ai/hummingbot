@@ -172,6 +172,7 @@ describe('RiskGuardsCard evidence boundaries', () => {
             pending_cancel_count: 0,
             reason_codes: ['inventory_restricted'],
             diagnosis: {
+              skew_sizing: null,
               stage: 'trading_conditions' as const,
               source: 'controller_observation' as const,
               error_type: null,

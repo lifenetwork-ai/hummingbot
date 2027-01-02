@@ -1,5 +1,6 @@
 import { act, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { completionOverview } from '../../test/mocks/completionFixtures'
 import { CurrentOperation } from './CurrentOperation'
 
 describe('CurrentOperation freshness pill', () => {
@@ -122,5 +123,27 @@ describe('CurrentOperation freshness pill', () => {
 
     expect(screen.getByText('Snapshot')).toBeInTheDocument()
     expect(screen.queryByText('Unverified')).not.toBeInTheDocument()
+  })
+})
+
+
+describe('Missing Spot quote sizing', () => {
+  it.each(['buy', 'sell'] as const)('shows the %s proposal sizing only for the current snapshot', (side) => {
+    const market = completionOverview.markets[0]
+    const example = market.sides.find((entry) => entry.side === 'buy')!
+    const detail = `Spot ${side.toUpperCase()} after skew is below minimum.`
+    const blocked = {
+      ...example, side, activity: { ...example.activity!, detail },
+      diagnosis: { ...example.diagnosis!, next_action: detail,
+        skew_sizing: { budget_quote: '0.35004', minimum_quote: '0.9344', minimum_base: '9.344', price: '0.1' } },
+    }
+    const current = { ...market, sides: [blocked] }
+    const props = { status: 'RUNNING' as const, observedAt: null, statusObservation: 'fresh' as const,
+      onQuoteDetails: vi.fn(), onRefresh: vi.fn() }
+    const { rerender } = render(<CurrentOperation {...props} markets={[current]} />)
+    expect(screen.getAllByText(detail)).toHaveLength(1)
+    expect(screen.getByText(/After skew/)).toHaveTextContent(/0\.35004.* USDT.*minimum.*0\.9344.* USDT.*9\.344.* LIFE/)
+    rerender(<CurrentOperation {...props} markets={[{ ...current, observation: 'session_mismatch' }]} />)
+    expect(screen.queryByText(/After skew/)).not.toBeInTheDocument()
   })
 })

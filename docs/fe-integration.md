@@ -420,6 +420,22 @@ admission. Catalogue/pinned configuration contains either `inventory_range_pct`
 or legacy `inventory_range_multiplier`; do not display a percentage as a multiplier
 or substitute the current catalogue for a session's pinned policy.
 
+For a missing Spot side, read `quote_activity.sides[side].diagnosis.skew_sizing`
+from the current market observation. The nullable object contains decimal strings.
+`budget_quote` is the whole side's scaled allocation before transfers and
+reservations. `minimum_quote` is the cheapest order among the evaluated rejected
+ticks, using the lot-rounded base amount `minimum_base` at `price`, before fees. The
+allocation can differ from available cash. Use the pair's own asset labels.
+Keep the side's reason visible when the object is absent. Never reconstruct an
+old proposal from a newer wallet or reference price.
+
+A lone undersized level does not exclude a side from eligible coverage.
+For `inventory_skew_buy_below_minimum` and `inventory_skew_sell_below_minimum`,
+only a proved whole-side shortfall can count as inventory-restricted time.
+Working, proposed or pending orders still count as funding evidence. A missing
+side without enough evidence stays unverified. Elapsed coverage counts only
+actual two-sided quoting. See the [boundary tests and proposed policy](plans/MM_SPOT_INVENTORY_MINIMUM_TDD_PLAN.md).
+
 ### Display assets and metadata caching
 
 Use `markets[]` in `GET /api/v1/admin/status` as the active observed market context: `market`,

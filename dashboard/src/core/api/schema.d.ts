@@ -4322,6 +4322,11 @@ export interface components {
              */
             observed_seconds: number;
             /**
+             * @description Spot sizing from the same proposal as the wait reason. Null for unavailable or older evidence.
+             * @default null
+             */
+            skew_sizing: components["schemas"]["SkewSizingOutput"] | null;
+            /**
              * Source
              * @enum {string}
              */
@@ -5345,6 +5350,29 @@ export interface components {
             resume_upper_price: string;
             /** Upper Price */
             upper_price: string;
+        };
+        /** SkewSizing */
+        SkewSizingOutput: {
+            /**
+             * Budget Quote
+             * @description Whole-side quote allocation after inventory skew and budget scaling, before floor transfers or reservations.
+             */
+            budget_quote: string;
+            /**
+             * Minimum Base
+             * @description Minimum order quantity in the base asset at this price.
+             */
+            minimum_base: string;
+            /**
+             * Minimum Quote
+             * @description Smallest lot-rounded order notional across evaluated rejected prices, excluding fees.
+             */
+            minimum_quote: string;
+            /**
+             * Price
+             * @description Evaluated order price for this minimum.
+             */
+            price: string;
         };
         /** SpotOutflowBinding */
         SpotOutflowBindingOutput: {

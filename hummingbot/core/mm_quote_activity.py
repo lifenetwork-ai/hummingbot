@@ -1,6 +1,7 @@
 """Operator presentation of sampled quotes and the last actual proposal evaluation."""
 import math
 import re
+from decimal import Decimal
 
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS, PENDING_QUOTE_REASONS
 
@@ -69,6 +70,25 @@ REASONS = {
 _PENDING_ACTIVITY = PENDING_QUOTE_REASONS | {'entry_fill_pending'}
 
 
+def skew_sizing(proposal, side):
+    """Validate the bounded decimal evidence before displaying or crediting a policy wait."""
+    by_side = proposal.get('skew_sizing')
+    raw = by_side.get(side) if isinstance(by_side, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    keys = ('budget_quote', 'minimum_quote', 'minimum_base', 'price')
+    if any(not isinstance(raw.get(k), str) or len(raw[k]) > 80 for k in keys):
+        return None
+    try:
+        budget, cost, minimum, price = values = tuple(Decimal(raw[k]) for k in keys)
+        if (all(value.is_finite() for value in values) and budget >= 0 and min(cost, minimum, price) > 0
+                and cost == minimum * price):
+            return dict(zip(keys, values))
+    except ArithmeticError:
+        pass
+    return None
+
+
 def wait_diagnosis(observation, side, codes, *, proposal, fresh, previous, delta, continuous, warning_seconds):
     """Describe local evidence, never transport admission or a guessed root cause."""
     pending = (observation.get('pending_orders') or {}).get(side, {})
@@ -124,7 +144,11 @@ def wait_diagnosis(observation, side, codes, *, proposal, fresh, previous, delta
         action = 'Contact support with service incidents and order details; this observed wait exceeded the warning interval.'
     error = proposal.get('error_type') if fresh and 'proposal_evaluation_unavailable' in codes else None
     error = error if isinstance(error, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}', error) else None
-    return dict(stage=stage, source=source, observed_seconds=seconds, next_action=action, error_type=error)
+    result = dict(stage=stage, source=source, observed_seconds=seconds, next_action=action, error_type=error)
+    if fresh and stage == 'trading_conditions' and any(code.startswith(f'inventory_skew_{side.lower()}_') for code in codes):
+        if sizing := skew_sizing(proposal, side):
+            result['skew_sizing'] = {key: str(value) for key, value in sizing.items()}
+    return result
 
 
 def unavailable_activity(warning_seconds, *, observed_at=None):

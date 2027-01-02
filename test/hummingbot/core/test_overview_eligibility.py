@@ -143,7 +143,7 @@ def test_readiness_and_old_or_unproven_proposals_are_not_funding_evidence():
 
 
 @pytest.mark.parametrize('side', ['BUY', 'SELL'])
-def test_spot_skew_size_failure_does_not_exclude_a_missing_side_from_the_slo(side):
+def test_spot_skew_size_reason_alone_does_not_exclude_a_missing_side_from_the_slo(side):
     from hummingbot.core.overview_coverage import eligibility
 
     observer = LiquidityObserver()
@@ -330,3 +330,76 @@ def test_depth_restriction_with_working_orders_and_loss_of_last_bid_cross_minute
     assert first.buy_missing_ms == first.eligibility_unknown_ms == 0
     assert second.buy_missing_ms == 59000 and second.eligibility_unknown_ms == 51000
     assert second.two_sided_ms == 0
+
+
+@pytest.mark.parametrize('side', ['BUY', 'SELL'])
+def test_inventory_minimum_requires_verified_whole_side_shortfall(side):
+    from hummingbot.core.overview_coverage import eligibility_evidence
+
+    observer = LiquidityObserver()
+    sample(observer, 1000, quotes=False)
+    obs = observer.previous['spot']
+    proposal = obs['proposal']
+    other = 'SELL' if side == 'BUY' else 'BUY'
+    proposal['proposed'][side] = 0
+    code = f'inventory_skew_{side.lower()}_below_minimum'
+    proposal['reasons'][side] = [code]
+    sizing = dict(budget_quote='0.35004', minimum_quote='0.9344', price='46720', minimum_base='0.00002')
+    proposal['skew_sizing'] = {side: sizing}
+    pending = obs['pending_orders'][side] = dict(submission_pending=0, cancel_confirmation=0)
+
+    def check(now=1000):
+        return eligibility_evidence(obs, now=now, running=True)
+
+    assert check() == ('inventory', None)
+    assert check(1006) == ('unknown', 'proposal_stale')
+    for budget in ('0.9344', '1', '-1', 'NaN', 'Infinity', None, True):
+        sizing['budget_quote'] = budget
+        assert check()[0] == 'unknown'
+    sizing['budget_quote'] = '0.35004'
+    sizing['price'] = '46721'
+    assert check()[0] == 'unknown'
+    sizing['price'] = '46720'
+    obs['pending_orders'][side] = {}
+    assert check()[0] == 'unknown'
+    obs['pending_orders'][side] = pending
+    for field in pending:
+        pending[field] = 1
+        assert check()[0] == 'eligible'
+        pending[field] = 0
+    ids = obs['bid_ids' if side == 'BUY' else 'ask_ids']
+    ids.append('live')
+    assert check()[0] == 'eligible'
+    ids.clear()
+    proposal['proposed'][side] = 1
+    assert check()[0] == 'eligible'
+    proposal['proposed'][side] = 0
+    for conflict in ('active_executor', 'account_balance_unavailable', 'order_size_rejected'):
+        proposal['reasons'][side] = [code, conflict]
+        assert check()[0] == 'unknown'
+    proposal['reasons'][side] = [code]
+    proposal['proposed'][other] = 0
+    assert check() == ('unknown', f'{other.lower()}_evidence_missing')
+
+
+@pytest.mark.parametrize('side', ['BUY', 'SELL'])
+def test_skew_restricted_seconds_exclude_only_proved_intervals_and_never_create_quotes(side):
+    observer = LiquidityObserver()
+    session = dict(session_id='session', generation=0, profile_id='profile', started_at=1000, status='running')
+    for at in (1000, 1002, 1004):
+        pending = {side: dict(submission_pending=0, cancel_confirmation=0)}
+        reasons = {'BUY': [], 'SELL': []}
+        reasons[side] = [f'inventory_skew_{side.lower()}_below_minimum']
+        sizing = dict(budget_quote='0.35', minimum_quote='0.9344', minimum_base='0.00002', price='46720')
+        proposal = dict(observed_at=at, reasons=reasons, proposed={'BUY': 0, 'SELL': 0},
+                        skew_sizing={side: sizing} if at != 1004 else {})
+        market = dict(valid=True, eligible=True, slo_scope_valid=True, session_admitted=True, two_sided=False,
+                      connector='okx', pair='BTC-USDT', bid_ids=[] if side == 'BUY' else ['bid'],
+                      ask_ids=[] if side == 'SELL' else ['ask'], proposal=proposal, pending_orders=pending)
+        frame = observer.observe(session, {'spot': market}, now=at, monotonic_now=at, owner_generation=1)
+    result = rolling_coverage(frame, 'spot', now=1004)
+    assert result['restriction_seconds']['inventory'] == 2
+    assert result['eligibility_unknown_seconds'] == 2
+    assert result['eligible_seconds'] == result['two_sided_eligible_seconds'] == 0
+    assert result['conditional_eligible_fraction'] is None
+    assert frame['markets']['spot']['two_sided_seconds'] == 0

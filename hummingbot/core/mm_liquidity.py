@@ -18,6 +18,7 @@ from hummingbot.core.overview_coverage import (
     eligibility_evidence,
     eligibility_fields,
     project_buckets,
+    skew_restricts_side,
 )
 from hummingbot.core.overview_recovery import copy_recovery_checkpoint
 
@@ -237,8 +238,10 @@ class LiquidityObserver:
                 if not old and not new:
                     totals[side + '_missing_ms'] += seconds
                 totals['retained_' + side + '_level_ms'] += seconds * len(set(old).intersection(new))
-                if state in GROUPS and all(any(code in RESTRICTIONS for code in row['proposal']['reasons'][side.upper()])
-                                           for row in (before, after)):
+                if state in GROUPS and all(
+                    any(code in RESTRICTIONS for code in row['proposal']['reasons'][side.upper()])
+                    or skew_restricts_side(row, side.upper()) for row in (before, after)
+                ):
                     totals[side + '_add_blocked_ms'] += seconds
         if flush or now - start >= 60:
             if any(totals.values()):

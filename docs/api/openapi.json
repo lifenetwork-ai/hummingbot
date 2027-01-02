@@ -9088,6 +9088,18 @@
             "title": "Observed Seconds",
             "type": "number"
           },
+          "skew_sizing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SkewSizingOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Spot sizing from the same proposal as the wait reason. Null for unavailable or older evidence."
+          },
           "source": {
             "enum": [
               "order_tracker",
@@ -11499,6 +11511,39 @@
           "resume_upper_price"
         ],
         "title": "SidewaysRange",
+        "type": "object"
+      },
+      "SkewSizingOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "budget_quote": {
+            "description": "Whole-side quote allocation after inventory skew and budget scaling, before floor transfers or reservations.",
+            "title": "Budget Quote",
+            "type": "string"
+          },
+          "minimum_base": {
+            "description": "Minimum order quantity in the base asset at this price.",
+            "title": "Minimum Base",
+            "type": "string"
+          },
+          "minimum_quote": {
+            "description": "Smallest lot-rounded order notional across evaluated rejected prices, excluding fees.",
+            "title": "Minimum Quote",
+            "type": "string"
+          },
+          "price": {
+            "description": "Evaluated order price for this minimum.",
+            "title": "Price",
+            "type": "string"
+          }
+        },
+        "required": [
+          "budget_quote",
+          "minimum_quote",
+          "minimum_base",
+          "price"
+        ],
+        "title": "SkewSizing",
         "type": "object"
       },
       "SpotOutflowBindingOutput": {
