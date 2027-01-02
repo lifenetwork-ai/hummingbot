@@ -22,7 +22,7 @@ from hummingbot.core.event.events import (
     SellOrderCompletedEvent,
     SellOrderCreatedEvent,
 )
-from hummingbot.core.okx_fill_proof import matches_spot_entry
+from hummingbot.core.okx_fill_proof import matches_spot_entry, record_archived_spot_cancel
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
@@ -788,6 +788,11 @@ class PositionExecutor(ExecutorBase):
                 else:
                     held.append(tracked.order.to_json())
         return held
+
+    def record_spot_archive(self):
+        """Pass only a verified retired first leg to the tracker before removal."""
+        if self.is_closed and self._failed_orders and self.config.connector_name == 'okx':
+            record_archived_spot_cancel(self.spot_retention_entry(), self.config)
 
     def spot_retention_entry(self):
         """Identify the executor's filled or retired entry. Never release its reservation."""

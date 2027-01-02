@@ -1450,7 +1450,11 @@ class ExecutorOrchestrator:
             raise cancelled
 
     def _retire_archived_executors(self, controller_id, executors):
-        retired = {executor.config.id for executor in executors}
+        retired = set()
+        for executor in executors:
+            retired.add(executor.config.id)
+            if isinstance(executor, PositionExecutor) and executor.config.controller_id == controller_id:
+                executor.record_spot_archive()
         resident = self.active_executors[controller_id]
         resident[:] = [executor for executor in resident if executor.config.id not in retired]
         self.executors_ids_position_held.difference_update(retired)

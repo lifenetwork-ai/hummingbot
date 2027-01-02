@@ -362,6 +362,44 @@ def matches_spot_entry(order, entry, identity):
             and order.price == entry.entry_price and 0 < order.amount <= entry.amount)
 
 
+@dataclass(frozen=True, slots=True)
+class _ArchivedSpotCancel:
+    order_key: int
+    scope: tuple
+    reference: tuple[str, str]
+    entry_amount: Decimal
+    order_amount: Decimal
+    deadline_ns: int
+
+
+def record_archived_spot_cancel(order, entry):
+    """Bind the retired executor to the cached object without extending cache lifetime."""
+    if (order is None or order.current_state != OrderState.CANCELED
+            or getattr(order, '_managed_terminal_proved', False) is not True or hasattr(order, '_archived_spot_cancel')):
+        return
+    from hummingbot.core.order_submission_guard import matches_quote_scope
+
+    if matches_quote_scope(order, entry, (entry.mm_session_id, entry.mm_generation)):
+        order._archived_spot_cancel = _ArchivedSpotCancel(
+            id(order), order._local_quote_scope, (order.client_order_id, order.exchange_order_id),
+            entry.amount, order.amount, time.monotonic_ns() + WALLET_RECHECK_WAIT_NS)
+
+
+def archived_spot_cancel(connector, entry, identity):
+    """Bridge a pre-cancel report only while the exact retired leg still has terminal proof."""
+    if not isinstance(identity, str) or not identity.strip():
+        return None
+    order = connector._order_tracker.fetch_cached_order(identity)
+    archived = getattr(order, '_archived_spot_cancel', None)
+    if (not isinstance(archived, _ArchivedSpotCancel) or archived.order_key != id(order)
+            or archived.reference[0] != identity or archived.scope != getattr(order, '_local_quote_scope', None)
+            or archived.entry_amount != entry.amount or archived.order_amount != order.amount
+            or time.monotonic_ns() >= archived.deadline_ns
+            or settled_spot_cancel(connector, entry, archived.reference) is not order):
+        return None
+    return order, archived.deadline_ns
+
+
 def settled_spot_cancel(connector, entry, reference):
     """Revalidate a stopping report against the exact terminal cache entry after archive."""
     if not isinstance(reference, tuple) or len(reference) != 2:

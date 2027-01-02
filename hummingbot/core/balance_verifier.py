@@ -458,7 +458,7 @@ class BalanceVerifier:
 
     def spot_retention_proof(self, connector, quote, *, reserved_base, sell_costs_known, buy_notional, inventory_cap,
                              committed_cost, scoped_buy_ack, inventory_time=None, settled_buys=False, settled_sells=False,
-                             handoff=None, depth_deadline_ns=None, review_fill=False):
+                             handoff=None, depth_deadline_ns=None, review_fill=False, unsubmitted_sell=False):
         """Prove base inventory even if every outstanding BUY fills before cancellation."""
         if (self.asset == 'USDT' or quote.asset != 'USDT' or not self.present or not quote.present
                 or self.selected_peer is not None or quote.selected_peer is not None or self.snapshot is not quote.snapshot):
@@ -582,6 +582,9 @@ class BalanceVerifier:
                 raise SpotRetentionDenied('base_not_signed')
             if not sell_costs_known:
                 raise SpotRetentionDenied('sell_cost_unverified')
+            # A local proposal has a calculated debit, not a frozen venue
+            # balance. Only independently acknowledged peers can bridge it.
+            require_peer_ack |= unsubmitted_sell
             if free is None:
                 raise SpotRetentionDenied('quote_cover_unverified')
             base_hold = self._signed_cash_hold()

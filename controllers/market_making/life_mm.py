@@ -28,7 +28,13 @@ from hummingbot.core.engine_diagnostics import (
 )
 from hummingbot.core.entry_fill_guard import EntryFillEvidence, entry_fill_wait, refresh_entry_fills, spot_fill_handoff
 from hummingbot.core.mm_readiness import MM_READINESS_REASONS
-from hummingbot.core.okx_fill_proof import settled_spot_cancel, settled_spot_fill, spot_fill_handoff_deadline
+from hummingbot.core.okx_fill_proof import (
+    archived_spot_cancel,
+    matches_spot_entry,
+    settled_spot_cancel,
+    settled_spot_fill,
+    spot_fill_handoff_deadline,
+)
 from hummingbot.core.order_submission_guard import (
     SPOT_ACK_STAGES,
     MarketReadinessBlocked,
@@ -312,8 +318,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._requote: Optional[SpotRequotePacing] = None
         self._spot_depth_limit: Optional[int] = None
         self._spot_fill_priority = {}
+        self._next_depth_watch = 0.0
         self._spot_entries = None
         self._spot_retention_entries = None
+        self._occupied_depth = None
         self._cancel_capacity_wake_ns = None
         self._quote_retention_deadline_ns = None
         self._last_resting_proof = None
@@ -1093,6 +1101,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._wallet_confirmations = ()
         if self._requote is not None:
             self._requote.wake_ns = None
+        self._occupied_depth = None
         self._cancel_capacity_wake_ns = None
         self._quote_retention_deadline_ns = None
         if self._executor_progress is not None:
@@ -1166,6 +1175,17 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 return
             if remaining > 0:
                 delay = min(delay, remaining)
+        if self._occupied_depth is not None:
+            book, stamp = self._occupied_depth
+            self._occupied_depth = None
+            # Coalesce bursts without losing a full turn after the first
+            # update. Wallet, executor and cancellation deadlines still win.
+            now = time.monotonic()
+            if now < self._next_depth_watch:
+                return await self._wait_for_quote_progress(min(delay, self._next_depth_watch - now))
+            self._next_depth_watch = now + self.OWN_DEPTH_RECHECK_INTERVAL
+            with book.wake_on_depth_after(stamp, self._executor_progress):
+                return await self._wait_for_quote_progress(delay)
         await self._wait_for_quote_progress(delay)
 
     async def _wait_for_quote_progress(self, delay):
@@ -1685,14 +1705,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         # those entries, without replacing a published report or admitting risk.
         published = self.executors_info
         if self._spot_entries is None:
-            return published
+            return published, ()
         extra = self._unpublished_spot_entries(connector, published)
         if extra:
             published = (*published, *extra)
         unsent = {e.id for e in published if e.is_active and e.custom_info.get('entry_not_submitted') is True
                   and e.custom_info.get('order_ids') == [] and not e.is_trading and e.filled_amount_quote == 0}
         if not unsent:
-            return published
+            return published, ()
         if sum(row.id in unsent for row in published) != len(unsent):
             raise ValueError('Duplicate initial Spot entry')
         try:
@@ -1714,7 +1734,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 raise
             unsent -= rejected
             entries = self._spot_entries(unsent) if unsent else {}
-        result = []
+        result, pre_intent = [], set()
         for row in published:
             if row.id not in unsent:
                 result.append(row)
@@ -1732,8 +1752,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 if current.custom_info.get('entry_not_submitted') is not True or old != new:
                     raise ValueError('Unverified retired Spot entry')
                 continue
+            if current.custom_info.get('entry_not_submitted') is True:
+                pre_intent.add(row.id)
             result.append(current)
-        return result
+        return result, pre_intent
 
     def spot_quote_retention(self):
         """Return a complete plan (possibly keeping nothing), or None if proof failed."""
@@ -1782,6 +1804,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             scoped_transports = set()
             reserved_sell = pending_buy = buy_notional = Decimal(0)
             sell_costs_known = True
+            unsubmitted_sell = False
             settled_ladder = True
 
             def reserve_sell(order, amount, *, local=False):
@@ -1796,7 +1819,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             local_buys = {}
             retired_buys = {}
             try:
-                executors = tuple(self._spot_retention_executors(connector))
+                reports, pre_intent = self._spot_retention_executors(connector)
+                executors = tuple(reports)
             except (ValueError, LookupError, RuntimeError):
                 self.processed_data['retention_detail'] = 'entry_lookup_unverified'
                 return reject('invalid_evidence')
@@ -1836,7 +1860,15 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                         and not executor.is_trading and executor.filled_amount_quote == 0):
                     withdrawals[entry.id] = 'entry_not_submitted'
                     if entry.side == TradeType.SELL:
-                        reserve_sell(None, entry.amount)
+                        # Only a fresh first-attempt lookup proves there is no
+                        # original fee yet. Still reserve the full proposal and
+                        # withdraw it. Sent orders always need their original debit.
+                        unsubmitted_sell = True
+                        debit = (self._spot_entry_debit(connector, entry.side, entry.level_id, entry.entry_price,
+                                                        entry.amount, self._quote_reason) if entry.id in pre_intent else None)
+                        if debit is None:
+                            sell_costs_known = False
+                        reserved_sell += debit.total if debit is not None else entry.amount
                     continue
                 order, mismatch = self._match_entry(connector, entry, identities, include_pending=True)
                 if order is None and self._spot_retention_entries:
@@ -1858,6 +1890,16 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                                 or not matches_quote_scope(settled, entry, (cfg.mm_session_id, cfg.mm_generation))):
                             return reject_entry(entry, 'resident_cancel_unverified' if resident_entry else 'archived_cancel_unverified')
                         candidate = settled
+                    elif (entry.id not in resolved and mismatch == 'entry_not_tracked'
+                          and isinstance(identities, list) and len(identities) == 1 and reference is None):
+                        # A resident veto always wins. A stale working report
+                        # has no venue ID, so require an explicit archive handoff.
+                        archived = archived_spot_cancel(connector, entry, identities[0])
+                        if archived is not None:
+                            candidate, deadline = archived
+                            if not matches_quote_scope(candidate, entry, (cfg.mm_session_id, cfg.mm_generation)):
+                                return reject_entry(entry, 'archived_cancel_unverified')
+                            handoff_deadline = min(handoff_deadline or deadline, deadline)
                     if (candidate is not None and candidate.client_order_id not in retired
                             and candidate.client_order_id not in matched
                             and (not candidate.exchange_order_id or candidate.exchange_order_id not in venue_ids)):
@@ -1976,6 +2018,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             settled_ladder = settled_ladder and not filled_sides
             proof = base.spot_retention_proof(
                 connector, quote, reserved_base=reserved_sell, sell_costs_known=sell_costs_known, handoff=handoff,
+                unsubmitted_sell=unsubmitted_sell,
                 buy_notional=buy_notional, committed_cost=committed_cost,
                 scoped_buy_ack=any(resident[key] == TradeType.BUY for key in scoped_transports),
                 # A stale zero-fill report still charges both caps. committed_cost
@@ -3022,7 +3065,20 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             or (self._inventory_floor is not None and self._inventory_floor.side == side)
             or (self._bootstrap is not None and not self._bootstrap.market_qualified)})
 
+    def _ranked_entry_spreads(self, side):
+        if self.config.spread_policy.enabled:
+            spreads = self._effective_spreads[0 if side == TradeType.BUY else 1]
+            multiplier = Decimal(1)
+        else:
+            spreads = self.config.buy_spreads if side == TradeType.BUY else self.config.sell_spreads
+            multiplier = Decimal(self.processed_data['spread_multiplier'])
+        return sorted((Decimal(str(spread)) * multiplier, i) for i, spread in enumerate(spreads))
+
     def _passive_entry_price(self, side, price, *, level_id=None, verify_book=True, breakeven=None):
+        return self._passive_entry_slot(side, price, level_id, verify_book, breakeven)[0]
+
+    def _passive_entry_slot(self, side, price, level_id, verify_book, breakeven=None):
+        """Compute the requested price and its outer boundary from one book observation."""
         if verify_book:
             self._fresh_price(self.config.connector_name, self.config.trading_pair)
         kind = PriceType.BestBid if side == TradeType.BUY else PriceType.BestAsk
@@ -3034,20 +3090,14 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         if breakeven is not None:
             maker = bound(maker, breakeven)
         if level_id is None or (self._inventory_floor is not None and self._inventory_floor.side == side):
-            return bound(price, maker)
+            return bound(price, maker), None
 
-        if self.config.spread_policy.enabled:
-            spreads = self._effective_spreads[0 if side == TradeType.BUY else 1]
-            multiplier = Decimal(1)
-        else:
-            spreads = self.config.buy_spreads if side == TradeType.BUY else self.config.sell_spreads
-            multiplier = Decimal(self.processed_data['spread_multiplier'])
-        if len(spreads) < 2:
-            return bound(price, maker)
+        ranked = self._ranked_entry_spreads(side)
+        if len(ranked) < 2:
+            return bound(price, maker), None
         # Anchor the nearest level at the passive book. Move its peers by
         # their configured spread differences, with one venue tick minimum.
         index = int(self.get_level_from_level_id(level_id))
-        ranked = sorted((Decimal(str(spread)) * multiplier, i) for i, spread in enumerate(spreads))
         reference = self.processed_data['reference_price']
         direction = -1 if side == TradeType.BUY else 1
         previous = ranked[0][0]
@@ -3060,7 +3110,10 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if rank:
                 anchor += direction * max(tick, reference * (spread - previous))
             if i == index:
-                return bound(price, anchor)
+                adjacent = None
+                if self.config.connector_name == 'okx' and rank + 1 < len(ranked):
+                    adjacent = anchor + direction * max(tick, reference * (ranked[rank + 1][0] - spread))
+                return bound(price, anchor), adjacent
             previous = spread
         raise ValueError('invalid quote level')
 
@@ -3097,16 +3150,58 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             return 'executor'
         return None
 
+    def _watch_occupied_depth(self):
+        if self.config.connector_name != 'okx' or self._occupied_depth is not None:
+            return
+        try:
+            book = self.market_data_provider.get_order_book('okx', self.config.trading_pair)
+        except (KeyError, ValueError):
+            return
+        if getattr(type(book), 'wake_on_depth_after', None) and book.last_applied_timestamp is not None:
+            self._occupied_depth = book, book.last_applied_timestamp
+
+    def _spare_maker_tick(self, connector, level_id, side, price, adjacent):
+        """Use at most one passive tick inside this level's gap, never chase a moving peer."""
+        cfg = self.config
+        if adjacent is None or cfg.connector_name != 'okx' or self._inventory_floor is not None:
+            return None
+        pair = cfg.trading_pair
+        occupied = [order for order in connector.in_flight_orders.values()
+                    if order.trading_pair == pair and order.trade_type == side and order.price == price]
+        if len(occupied) != 1:
+            return None
+        order, = occupied
+        peers = [e for e in self.executors_info if e.is_active and not e.is_trading and e.status == RunnableStatus.RUNNING
+                 and e.custom_info.get('order_ids') == [order.client_order_id]]
+        if len(peers) != 1:
+            return None
+        peer = peers[0].config
+        if (peer.level_id == level_id or not self._can_prepare_quote(peer) or peer.connector_name != cfg.connector_name
+                or peer.trading_pair != pair or peer.id != peers[0].id or not order.exchange_order_id
+                or connector.in_flight_orders.get(order.client_order_id) is not order
+                or not matches_spot_entry(order, peer, order.client_order_id)
+                or not acknowledged_spot_peer(connector, order, peer, (cfg.mm_session_id, cfg.mm_generation))):
+            return None
+        direction = -1 if side == TradeType.BUY else 1
+        tick = connector.get_order_price_quantum(pair, price)
+        spare = price + direction * tick
+        if (not tick.is_finite() or tick <= 0 or spare <= 0 or connector.quantize_order_price(pair, spare) != spare
+                or not self.quote_price_valid(spare) or self.entry_tick_occupied(connector, level_id, side, spare)):
+            return None
+        boundary = self._rounded_entry_price(connector, side, adjacent, round_sell_up=True)
+        return spare if direction * (boundary - spare) > 0 else None
+
     def _maker_entry_config(self, level_id, price, amount, *, original=None):
         side = self.get_trade_type_from_level_id(level_id)
         connector = self.market_data_provider.get_connector_with_fallback(self.config.connector_name)
         managed = self.config.runtime_config_managed and self.config.mm_session_id is not None
         model_price, model_amount = price, amount
+        adjacent = None
         public_book = self._bootstrap is None or self._bootstrap.market_qualified
         try:
             if public_book and (original is None or original.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER):
-                price = self._passive_entry_price(side, price, level_id=level_id if managed else None,
-                                                  verify_book=original is not None)
+                price, adjacent = self._passive_entry_slot(side, price, level_id if managed else None,
+                                                           verify_book=original is not None)
             if managed:
                 price = self._rounded_entry_price(connector, side, price, round_sell_up=public_book)
         except (ValueError, ArithmeticError, EnvironmentError, KeyError, TypeError):
@@ -3116,8 +3211,18 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             self._quote_reason('quote_price_rejected', side, level_id=level_id)
             return None
         if managed and (blocker := self._entry_tick_blocker(connector, level_id, side, price)):
-            self._quote_reason('level_price_occupied', side, level_id=level_id, trace_reason=f'level_price_occupied_{blocker}')
-            return None
+            spare = None
+            if public_book and blocker == 'live':
+                try:
+                    spare = self._spare_maker_tick(connector, level_id, side, price, adjacent)
+                except (ValueError, ArithmeticError, EnvironmentError, LookupError, TypeError):
+                    pass  # No verified alternative. Keep the original tick blocked.
+            if spare is None:
+                if public_book and blocker == 'live':
+                    self._watch_occupied_depth()
+                self._quote_reason('level_price_occupied', side, level_id=level_id, trace_reason=f'level_price_occupied_{blocker}')
+                return None
+            price = spare
         if self._price_limit_wait(connector, level_id, side, price):
             return None
         with localcontext() as context:
