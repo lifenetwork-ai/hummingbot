@@ -20,7 +20,7 @@ from hummingbot.connector.okx_account_observations import (
     live_account_identity,
     pending_spot_fill,
     request_wallet_recheck,
-    resting_spot_cover,
+    review_resting_spot_cover,
     shared_account_identity,
     signed_after_frame,
     spot_retention_faults,
@@ -34,9 +34,10 @@ from hummingbot.core.spot_wallet_policy import SpotRetentionProof
 class SpotRetentionDenied(ValueError):
     """Fixed reason for rejecting the entire reservation, without wallet amounts."""
 
-    def __init__(self, reason, *, wallet_fault_cause=None, fault=None, now_ns=None):
+    def __init__(self, reason, *, wallet_fault_cause=None, wallet_cover_denial=None, fault=None, now_ns=None):
         super().__init__(reason)
         self.wallet_fault_cause = wallet_fault_cause
+        self.wallet_cover_denial = wallet_cover_denial
         self.wait_ms = (now_ns - fault.retention_started_ns) // 1_000_000 if fault is not None else None
         self.frame_age_ms = (now_ns - fault.received_ns) // 1_000_000 if fault is not None else None
 
@@ -488,12 +489,17 @@ class BalanceVerifier:
             # The private clock may be ambiguous even though the signed book
             # and every subsequent allocation cover the same resting debits.
             cover = None
-            if (settled_buys and settled_sells and not handoff
-                    and (depth_deadline_ns is not None or failure == 'signed_evidence_changed')):
-                cover = resting_spot_cover(connector, self.asset, self.snapshot,
-                                           depth_deadline_ns=depth_deadline_ns, review_fill=review_fill)
+            if handoff:
+                denial = 'fill_handoff'
+            elif not (settled_buys and settled_sells):
+                denial = 'unsettled_orders'
+            elif depth_deadline_ns is None and failure != 'signed_evidence_changed':
+                denial = 'fault_ineligible'
+            else:
+                cover, denial = review_resting_spot_cover(
+                    connector, self.asset, self.snapshot, depth_deadline_ns=depth_deadline_ns, review_fill=review_fill)
             if cover is None:
-                raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause=failure)
+                raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause=failure, wallet_cover_denial=denial)
             if self.trusted:
                 self.shared()
             if quote.trusted:

@@ -319,7 +319,7 @@ def test_native_transport_expiry_never_enters_unknown_outcome_recovery(owned, co
     (False, '51137', TradeType.BUY),
     (False, '51138', TradeType.SELL),
 ])
-def test_native_price_rejection_settles_without_pausing_trading(owned, perpetual, code, side, monkeypatch):
+def test_native_price_rejection_settles_without_pausing_trading(owned, perpetual, code, side, monkeypatch, caplog):
     from hummingbot.connector import okx_order_status
     from hummingbot.core.data_type.common import OrderType, PositionAction
     from hummingbot.core.order_submission_guard import QuoteRefreshRequired, session_order_scope
@@ -352,6 +352,8 @@ def test_native_price_rejection_settles_without_pausing_trading(owned, perpetual
                 side, 'same-tick', 'BTC-USDT', Decimal('.1'), OrderType.LIMIT_MAKER, Decimal('100.09'), **extra))
         reason = failure.call_args.kwargs['exception']
         assert isinstance(reason, QuoteRefreshRequired) and str(reason) == 'exchange_price_limit'
+        assert [getattr(r, 'price_limit_source', None) for r in caplog.records
+                if getattr(r, 'reason_code', None) == 'exchange_price_limit'] == ['venue', 'local']
         assert transport.call.await_count == 1
     finally:
         fixture.close()

@@ -337,6 +337,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._startup_retry = None
         self._startup_stage = "not_started"
         self._startup_retry_sleep = asyncio.sleep
+        self._deviation_started = None
         self._quote_guard = QuoteGuard(config.quote_guards, config.sideways_range, max_gap_seconds=config.max_data_age_seconds)
         self._own_depth_recheck_until = 0.
         self._depth_hold: Optional[_DepthHold] = None
@@ -534,12 +535,34 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             if not best.is_finite() or (price >= best if side == TradeType.BUY else price <= best):
                 raise ValueError("bootstrap_quote_crossing")
 
+    def _observe_reference_deviation(self, status, reference, now):
+        # Report one interval through hysteresis, even when depth drops out
+        # or a fresh pre-send check sees the excursion before a control tick.
+        if self._deviation_started is None:
+            if status['reason_code'] != 'reference_deviation':
+                return
+            self._deviation_started = now
+            reason, duration = 'reference_deviation', None
+        elif status['ready']:
+            reason, duration = 'guard_recovered', int((now - self._deviation_started) * 1000)
+            self._deviation_started = None
+        else:
+            return
+        policy = self.config.quote_guards
+        self.logger().info('Reference guard pair=%s scenario=%s reason=%s',
+                           self.config.trading_pair, self.config.scenario, reason, extra=dict(
+                               event='mm_reference_deviation', reason_code=reason, scope=self.config.connector_name,
+                               reference_price=str(reference), market_mid=str(status['market_mid']),
+                               deviation_bps=str(status['deviation_bps']), max_deviation_bps=str(policy.max_deviation_bps),
+                               resume_deviation_bps=str(policy.resume_deviation_bps), duration_ms=duration))
+
     def _evaluate_guard(self, observation, reference, sample):
         if self._bootstrap is None:
             guard = self._quote_guard
             was_ready = not guard.blocked
             now = time.monotonic()
             status = guard.evaluate(observation, reference, now, sample=sample)
+            self._observe_reference_deviation(status, reference, now)
             if was_ready and guard.recovering_own_depth:
                 # Brief public/private stream skew needs newer books, not the
                 # normal control interval. Do not extend this window on misses.
@@ -705,6 +728,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 raise
             if (self.config.quote_guards, self.config.sideways_range, self.config.max_data_age_seconds) != (
                     previous.quote_guards, previous.sideways_range, previous.max_data_age_seconds):
+                self._deviation_started = None
                 self._quote_guard = QuoteGuard(self.config.quote_guards, self.config.sideways_range,
                                                max_gap_seconds=self.config.max_data_age_seconds)
 
@@ -1326,6 +1350,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
             evidence = getattr(markets.get('okx'), 'wallet_evidence', None) if isinstance(markets, dict) else None
             if isinstance(evidence, okx_account_observations.WalletEvidence):
                 wallet_timing = evidence.wait_fields(time.monotonic_ns())
+                wallet_timing.update(wallet_book_cause=evidence.book_cause,
+                                     wallet_cover_denial=self.processed_data.get('wallet_cover_denial'))
             if retention is not None and retention.retained_sell_peers:
                 wallet_timing = dict(wallet_timing or {}, wallet_retained_sell_peers=retention.retained_sell_peers)
             stopped = {action.executor_id for action in actions}
@@ -1715,6 +1741,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self.processed_data.pop('retention_detail', None)
         self.processed_data.pop('retention_executor', None)
         self.processed_data.pop('wallet_fault_cause', None)
+        self.processed_data.pop('wallet_cover_denial', None)
         self.processed_data.pop('wallet_wait_ms', None)
         self.processed_data.pop('wallet_last_frame_age_ms', None)
 
@@ -1982,7 +2009,8 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
                 active = evidence.fill_read_mode == 'demo' and connector.trading_environment == 'demo'
                 self._observe_fill_review(evidence, resident, keep, withdrawals, deadline, active)
                 if not active:
-                    raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause='signed_evidence_changed')
+                    raise SpotRetentionDenied('wallet_fault_unverified', wallet_fault_cause='signed_evidence_changed',
+                                              wallet_cover_denial='fill_read_inactive')
             if not keep:
                 # Preserve the per-level decision even on a full withdrawal.
                 causes = set(withdrawals.values())
@@ -2000,6 +2028,7 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         except SpotRetentionDenied as error:
             self.processed_data['retention_detail'] = str(error)
             self.processed_data['wallet_fault_cause'] = error.wallet_fault_cause
+            self.processed_data['wallet_cover_denial'] = error.wallet_cover_denial
             self.processed_data['wallet_wait_ms'] = error.wait_ms
             self.processed_data['wallet_last_frame_age_ms'] = error.frame_age_ms
             return reject('collateral_unverified')
@@ -2847,6 +2876,13 @@ class LifeMMController(PerpetualReductionMixin, pmm_simple.PMMSimpleController):
         self._startup_stage = "ready"
 
     async def on_stop(self):
+        if self._deviation_started is not None:
+            duration = int((time.monotonic() - self._deviation_started) * 1000)
+            self._deviation_started = None
+            self.logger().info('Controller stopped during reference guard pair=%s scenario=%s',
+                               self.config.trading_pair, self.config.scenario, extra=dict(
+                                   event='mm_reference_deviation', reason_code='controller_stopped',
+                                   scope=self.config.connector_name, duration_ms=duration))
         observe_spot_quote_controller(self.config, 'stop')
         if self._reduction_position_task is not None:
             self._reduction_position_task.cancel()

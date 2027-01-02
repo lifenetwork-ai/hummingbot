@@ -516,3 +516,85 @@ async def test_entry_requantizes_using_the_latest_limit_size_before_send(monkeyp
     rule.max_order_size = Decimal(10)
     assert controller.prepare_entry_order(quote).amount == 10
     assert prepare(controller, TradeType.BUY, 0).amount == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", [TradeType.BUY, TradeType.SELL])
+async def test_spot_repeat_price_rejection_backs_off_only_the_same_tick(monkeypatch, side):
+    clock = [1000.0]
+    monkeypatch.setattr(okx_order_status, "monotonic", lambda: clock[0])
+    state, _ = await ladder(monkeypatch, side)
+    connector, controller = state.connector, state.controller
+    connector.name = "okx"
+    quote = prepare(controller, side, 0)
+    key = connector, "LIFE-USDT", side, quote.entry_price
+    other = TradeType.SELL if side == TradeType.BUY else TradeType.BUY
+    for seconds in (5, 10, 20, 30, 30):
+        when = clock[0]
+        okx_order_status.remember_rejected_price(*key)
+        clock[0] += 1
+        okx_order_status.remember_rejected_price(*key)  # Racing siblings share the same deadline.
+        clock[0] = when + seconds - .001
+        assert okx_order_status.price_recently_rejected(*key)
+        assert controller.prepare_entry_order(quote) is None
+        assert not okx_order_status.price_recently_rejected(connector, 'LINK-USDT', side, quote.entry_price)
+        assert not okx_order_status.price_recently_rejected(connector, 'LIFE-USDT', other, quote.entry_price)
+        assert prepare(controller, side, 1).entry_price != quote.entry_price
+        clock[0] = when + seconds
+        assert not okx_order_status.price_recently_rejected(*key)
+        assert controller.prepare_entry_order(quote).entry_price == quote.entry_price
+
+    okx_order_status.forget_accepted_price(*key)
+    okx_order_status.remember_rejected_price(*key)
+    okx_order_status.forget_accepted_price(*key)  # Late ACK cannot cancel a newer rejection.
+    assert okx_order_status.price_recently_rejected(*key)
+    clock[0] += 5
+    assert not okx_order_status.price_recently_rejected(*key)
+    okx_order_status.remember_rejected_price(*key)
+    clock[0] += 120
+    okx_order_status.remember_rejected_price(*key)
+    clock[0] += 5
+    assert not okx_order_status.price_recently_rejected(*key)
+
+
+@pytest.mark.parametrize("market,expected", [("okx", [0, 5, 15, 35, 65, 95]), ("okx_perpetual", list(range(0, 120, 5)))])
+def test_two_minutes_of_unchanged_rejected_quotes(monkeypatch, market, expected):
+    connector = SimpleNamespace(name=market)
+    key = connector, "LINK-USDT", TradeType.BUY, Decimal("12.34")
+    attempts = []
+    monkeypatch.setattr(okx_order_status, "monotonic", lambda: second)
+    for second in range(120):
+        if not okx_order_status.price_recently_rejected(*key):
+            attempts.append(second)
+            okx_order_status.remember_rejected_price(*key)
+    assert attempts == expected
+
+
+def test_managed_tracker_ack_resets_rejection_history_only_after_commit(monkeypatch):
+    from unittest.mock import Mock
+
+    from hummingbot.connector.client_order_tracker import ClientOrderTracker
+
+    connector = SimpleNamespace(name="okx")
+    tracker = ClientOrderTracker(connector)
+    monkeypatch.setattr(tracker, "_note_creation", Mock())
+    order = SimpleNamespace(trading_pair="LIFE-USDT", trade_type=TradeType.BUY, order_type=OrderType.LIMIT_MAKER,
+                            price=Decimal(".1"), exchange_order_id="123")
+    key = connector, order.trading_pair, order.trade_type, order.price
+    now = 10
+    monkeypatch.setattr(okx_order_status, "monotonic", lambda: now)
+    okx_order_status.remember_rejected_price(*key)
+    now += 5
+    recorder = Mock()
+    recorder.finish_recorded_order_creation.side_effect = IOError("uncommitted")
+    with pytest.raises(IOError):
+        tracker._finish_tracker_creation(recorder, order, Mock())
+    okx_order_status.remember_rejected_price(*key)
+    now += 5
+    assert okx_order_status.price_recently_rejected(*key)
+    now += 5
+    recorder.finish_recorded_order_creation.side_effect = None
+    tracker._finish_tracker_creation(recorder, order, Mock())
+    okx_order_status.remember_rejected_price(*key)
+    now += 5
+    assert not okx_order_status.price_recently_rejected(*key)

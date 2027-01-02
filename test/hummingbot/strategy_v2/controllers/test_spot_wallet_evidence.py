@@ -628,6 +628,15 @@ async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_
         assert kwargs == dict(path_url=OKX_BALANCE_PATH, is_auth_required=True)
         assert not balance_trusted(wallet, asset)
         assert evidence.snapshot is before
+        retry_state = evidence.wait_fields(clock[0]).get("wallet_retry_state")
+        if calls:
+            assert retry_state == "retrying"
+        elif timers:
+            assert retry_state == "scheduled"
+        elif case in ("no_history", "slow_history", "cooldown"):
+            assert retry_state == "timing_ineligible"
+        elif case == "unbound":
+            assert retry_state == "read_ineligible"
         calls.append(clock[0])
         inflight += 1
         try:
@@ -665,6 +674,8 @@ async def test_stalled_spot_wallet_get_has_one_serial_retry_inside_the_original_
                             async with wallet.throttler.execute_task(OKX_BALANCE_PATH):
                                 pass
                     callback()
+                    if case in ("fresh_frame", "last_slot", "clock_resync", "expired", "lost_owner"):
+                        assert evidence.wait_fields(clock[0])["wallet_retry_state"] == "recheck_blocked"
                     try:
                         await asyncio.sleep(0)
                     except asyncio.CancelledError:
@@ -992,7 +1003,7 @@ async def test_resting_quotes_during_post_conflict_read(monkeypatch, case, caplo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", [None, "shadow", "demo"])
 @pytest.mark.parametrize("during_fill_read", [False, True], ids=["stable_book", "fill_read"])
-@pytest.mark.parametrize("case", ["duplicate", "rest_ws", "private_tie", "covered", "short_quote"])
+@pytest.mark.parametrize("case", ["duplicate", "rest_ws", "private_tie", "covered", "short_quote", "missing_book", "expired_book"])
 @pytest.mark.parametrize('pair,limit_enabled', [('BTC-USDT', True), ('LIFE-USDT', False), ('LIFE-USDT', True)])
 async def test_keep_after_fill_confirmation_read(monkeypatch, case, during_fill_read, mode, caplog, pair, limit_enabled):
     """Characterize decisions on 10 BUY + 10 SELL. No network and no real balances."""
@@ -1034,9 +1045,24 @@ async def test_keep_after_fill_confirmation_read(monkeypatch, case, during_fill_
             await read_wallet(wallet, stamp + 378, base, row)
     state.sync()
     now = start + 336_000_000
+    if case == "missing_book":
+        wallet.wallet_evidence.resting_cash = None
+        wallet.wallet_evidence.book_cause = "missing_ack"
+    elif case == "expired_book":
+        now += 300_000_000
     actions = await state.run()
     assert all(isinstance(action, StopExecutorAction) for action in actions)
     assert not state.controller.create_actions_proposal()
+    if case in {"missing_book", "expired_book"}:
+        assert len(actions) == 20
+        withdrawal, = [r for r in caplog.records if getattr(r, "event", None) == "mm_spot_withdrawal"]
+        data = json.loads(ServiceFormatter("json", {}).format(withdrawal))
+        assert data["wallet_fault_cause"] == "signed_evidence_changed"
+        if case == "missing_book":
+            assert data["wallet_cover_denial"] == "missing_book" and data["wallet_book_cause"] == "missing_ack"
+        else:
+            assert data["wallet_cover_denial"] == "deadline_expired"
+        return
     expected = 0
     if case in {"private_tie", "short_quote"}:
         if during_fill_read and mode == "shadow":

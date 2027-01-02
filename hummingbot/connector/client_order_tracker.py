@@ -13,7 +13,7 @@ from cachetools import TTLCache
 
 from hummingbot.connector.okx_order_terms import valid_native_id
 from hummingbot.connector.okx_scope import OKX_CONNECTORS, service_recorder_for
-from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.common import OrderType, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, OrderUpdate, TradeUpdate
 from hummingbot.core.data_type.trade_fee import TradeFeeBase
 from hummingbot.core.engine_diagnostics import (
@@ -857,6 +857,10 @@ class ClientOrderTracker:
 
     def _finish_tracker_creation(self, recorder, order, event, *, acknowledged=None):
         recorder.finish_recorded_order_creation(self._connector, event)
+        # REST and private stream ACKs converge here after the creation commit.
+        if self._connector.name == 'okx' and order.order_type == OrderType.LIMIT_MAKER and order.exchange_order_id:
+            from hummingbot.connector.okx_order_status import forget_accepted_price
+            forget_accepted_price(self._connector, order.trading_pair, order.trade_type, order.price)
         self._note_creation(order, acknowledged=acknowledged)
 
     def _finish_tracker_terminal(self, order, update, tag):

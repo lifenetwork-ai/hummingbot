@@ -839,3 +839,47 @@ async def test_spot_own_depth_wakes_on_new_books_without_granting_a_sample():
     await asyncio.wait_for(controller._wait_for_control_tick(), 1)
     assert guard.blocked and guard.valid_samples == 1
     assert evaluate()['ready']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True])
+async def test_sideways_drift_reports_one_excursion_until_guard_recovers(monkeypatch, caplog, stop):
+    import json
+
+    from hummingbot.logger.service_logging import ServiceFormatter
+    from hummingbot.strategy_v2.utils.quote_guard import MarketObservation
+
+    caplog.set_level("INFO")
+    controller, _ = make_controller(configuration(quote_guards=dict(
+        enabled=True, max_deviation_bps="200", resume_deviation_bps="100", recovery_delay_seconds="2")))
+    anchor = controller._life_anchor = Decimal(".1")
+    now = 0
+    monkeypatch.setattr("controllers.market_making.life_mm.time.monotonic", lambda: now)
+
+    def sample(price):
+        observation = MarketObservation(Decimal(price), 1000 + now, 1000 + now, (now,))
+        return controller._evaluate_guard(observation, anchor, True)
+
+    for now in (0, 2):
+        status = sample(".1")
+    assert status["ready"]
+    for now in (3, 4, 550):
+        assert sample(".11")["reason_code"] == "reference_deviation"
+    now = 551
+    assert sample(".1015")["reason_code"] == "guard_recovering"
+    now = 552
+    assert not sample(".1")["ready"]
+    now = 554
+    if stop:
+        await controller.on_stop()
+    else:
+        assert sample(".1")["ready"]
+    assert controller._life_anchor == anchor
+    opened, closed = [json.loads(ServiceFormatter("json", {}).format(r)) for r in caplog.records
+                      if getattr(r, "event", None) == "mm_reference_deviation"]
+    assert opened["reason_code"] == "reference_deviation"
+    assert Decimal(opened["reference_price"]) == anchor and Decimal(opened["market_mid"]) == Decimal(".11")
+    assert Decimal(opened["deviation_bps"]) > Decimal(opened["max_deviation_bps"]) == 200
+    assert Decimal(opened["resume_deviation_bps"]) == 100
+    assert closed["reason_code"] == ("controller_stopped" if stop else "guard_recovered")
+    assert closed["duration_ms"] == 551000

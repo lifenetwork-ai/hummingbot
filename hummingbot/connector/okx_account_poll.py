@@ -312,12 +312,14 @@ class OKXAccountPolling:
         need = WalletReadNeed.capture(self, allow_prefetch=True)
         delay = need.retry_delay(self) if need is not None else None
         if delay is None or self._active_poll_notifier is not self._poll_notifier:
+            evidence.retry_state = "read_ineligible" if need is None else "timing_ineligible" if delay is None else "inactive_poll"
             return await request()
         scope = spot_wallet_scope(self, disputed_assets=evidence.faults)
         notifier = self._poll_notifier
         generation = self._clock_generation
         limit, _ = self.throttler.get_related_limits(OKX_BALANCE_PATH)
         if scope is None or limit is None or not self._time_synchronizer.has_time_offset:
+            evidence.retry_state = "scope_ineligible"
             return await request()
 
         def can_retry():
@@ -339,10 +341,14 @@ class OKXAccountPolling:
 
         def interrupt_stalled_read():
             if can_retry():
+                evidence.retry_state = "interrupting"
                 alarm.reschedule(loop.time())
+            else:
+                evidence.retry_state = "recheck_blocked"
 
         try:
             async with alarm:
+                evidence.retry_state = "scheduled"
                 timer = loop.call_later(delay, interrupt_stalled_read)
                 try:
                     return await request()

@@ -52,7 +52,9 @@ class ServiceFormatter(logging.Formatter):
             owner_uuid=getattr(owner, "owner_uuid", None) or "-",
             owner_generation=getattr(owner, "generation", None) or 0,
             revision=getattr(host, "revision", None) or os.environ.get("K_REVISION") or os.environ.get("COMMIT_SHA") or "local")
-        for name in ("event", "reason_code", "proof_reason_code", "scope", "session_id", "command_id", "error_type", "request_id", "actor_id",
+        for name in ("event", "price_limit_source", "wallet_retry_state", "wallet_cover_denial", "reason_code",
+                     "market_mid", "reference_price", "deviation_bps", "max_deviation_bps", "resume_deviation_bps", "duration_ms",
+                     "proof_reason_code", "scope", "session_id", "command_id", "error_type", "request_id", "actor_id",
                      "engine_phase", "engine_reason_code", "connection_reused", "headers_sent",
                      "asset", "currency_ms", "account_ms", "wallet_frame_ms", "wallet_row_ms", "wallet_changed_fields", "wallet_cash_split",
                      "wallet_signed_cash_split", "wallet_cash_gap_match", "wallet_refresh_action", "wallet_cash_change",

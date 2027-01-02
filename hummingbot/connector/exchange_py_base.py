@@ -545,6 +545,7 @@ class ExchangePyBase(ExchangeBase, ABC):
             if (recorder is not None and order.order_type == OrderType.LIMIT_MAKER
                     and isinstance(ex, OKXPriceLimitOrderRejection)):
                 ex = QuoteRefreshRequired(ex.reason_code)
+                ex.price_limit_source = "venue"
             failure_update = self._on_order_failure(
                 order_id=order_id,
                 trading_pair=trading_pair,
@@ -613,10 +614,13 @@ class ExchangePyBase(ExchangeBase, ABC):
         limiter = getattr(self, '_quote_refresh_warnings', None)
         if limiter is not None:
             from hummingbot.core.order_submission_guard import current_quote_level
-            summary = limiter.recover((order.trading_pair, order.trade_type.name, current_quote_level()))
-            if summary is not None:
-                self.logger().info('Quote submission recovered pair=%s side=%s summary=%s',
-                                   order.trading_pair, order.trade_type.name, summary)
+            key = order.trading_pair, order.trade_type.name, current_quote_level()
+            for source in (None, 'venue', 'local'):
+                summary = limiter.recover((*key, source))
+                if summary is not None:
+                    self.logger().info('Quote submission recovered pair=%s side=%s summary=%s',
+                                       order.trading_pair, order.trade_type.name, summary,
+                                       extra={'price_limit_source': source})
         return exchange_order_id
 
     def _on_order_failure(
@@ -635,6 +639,7 @@ class ExchangePyBase(ExchangeBase, ABC):
             error_type = type(exception).__name__
             level, reason = (submission_block_log_context(error_type, str(exception))
                              or submission_block_log_context("SubmissionBlocked"))
+            source = getattr(exception, 'price_limit_source', 'local') if reason == 'exchange_price_limit' else None
             summary = None
             if error_type == 'QuoteRefreshRequired':
                 from hummingbot.core.operational_warnings import OperationalWarnings
@@ -642,10 +647,11 @@ class ExchangePyBase(ExchangeBase, ABC):
                 limiter = getattr(self, '_quote_refresh_warnings', None)
                 if limiter is None:
                     limiter = self._quote_refresh_warnings = OperationalWarnings()
-                emit, summary = limiter.observe((trading_pair, trade_type.name, current_quote_level()))
+                emit, summary = limiter.observe((trading_pair, trade_type.name, current_quote_level(), source))
                 if not emit:
                     level = logging.DEBUG
-            message = "Order submission blocked by service checks on %s: order_id=%s side=%s pair=%s reason=%s"
+            action = "Order rejected by venue" if source == "venue" else "Order submission blocked by service checks"
+            message = action + " on %s: order_id=%s side=%s pair=%s reason=%s"
             arguments = (self.name_cap, order_id, trade_type.name, trading_pair, str(exception))
             if summary is not None:
                 message += " summary=%s"
@@ -653,7 +659,7 @@ class ExchangePyBase(ExchangeBase, ABC):
             self.logger().log(
                 level, message, *arguments,
                 extra={"event": "order_submission_blocked", "reason_code": reason,
-                       "scope": "connector", "error_type": error_type},
+                       "scope": "connector", "error_type": error_type, "price_limit_source": source},
             )
             return self._update_order_after_failure(order_id=order_id, trading_pair=trading_pair, exception=exception)
         self.logger().network(

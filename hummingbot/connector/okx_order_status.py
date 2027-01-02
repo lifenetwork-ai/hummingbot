@@ -16,6 +16,8 @@ _PRICE_LIMIT_ORDER_CODES = frozenset({"51006", "51137", "51138"})
 OKX_RATE_LIMIT_CODE = '50011'
 REVIEWABLE_TRANSPORT_STATUSES = frozenset({403, 504})
 PRICE_LIMIT_RETRY_SECONDS = 5
+_SPOT_REJECTION_HISTORY_SECONDS = 120
+_SPOT_MAX_PRICE_WAIT_SECONDS = 30
 FILL_PAGE_SIZE = 100
 FILL_ARCHIVE_AGE_SECONDS = 2 * 86400
 
@@ -237,15 +239,35 @@ def max_limit_order_size(instrument, contract_size=Decimal(1)):
 
 
 def remember_rejected_price(connector, pair, side, price):
+    spot = getattr(connector, 'name', None) == 'okx'
     prices = getattr(connector, '_okx_rejected_prices', None)
     if not isinstance(prices, TTLCache):
-        prices = connector._okx_rejected_prices = TTLCache(maxsize=256, ttl=PRICE_LIMIT_RETRY_SECONDS, timer=monotonic)
-    prices[pair, side, price] = True
+        ttl = _SPOT_REJECTION_HISTORY_SECONDS if spot else PRICE_LIMIT_RETRY_SECONDS
+        prices = connector._okx_rejected_prices = TTLCache(maxsize=256, ttl=ttl, timer=monotonic)
+    key = pair, side, price
+    now = monotonic()
+    delay = PRICE_LIMIT_RETRY_SECONDS
+    previous = prices.get(key)
+    if spot and previous is not None:
+        until, last_delay = previous
+        if now < until:  # Multiple in-flight siblings count as one rejection round.
+            return
+        delay = min(last_delay * 2, _SPOT_MAX_PRICE_WAIT_SECONDS)
+    prices[key] = now + delay, delay
 
 
 def price_recently_rejected(connector, pair, side, price):
     prices = getattr(connector, '_okx_rejected_prices', None)
-    return isinstance(prices, TTLCache) and (pair, side, price) in prices
+    entry = prices.get((pair, side, price)) if isinstance(prices, TTLCache) else None
+    return entry is not None and monotonic() < entry[0]
+
+
+def forget_accepted_price(connector, pair, side, price):
+    """A successful retry resets history. A late ACK cannot lift an active block."""
+    prices = getattr(connector, '_okx_rejected_prices', None)
+    key = pair, side, price
+    if isinstance(prices, TTLCache) and key in prices and not price_recently_rejected(connector, *key):
+        prices.pop(key, None)
 
 
 class OKXOrderNotFoundError(IOError):

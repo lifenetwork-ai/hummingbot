@@ -845,57 +845,65 @@ class _RestingCash:
             self.first_dispute_ns = received_ns
         return True
 
-    def cover(self, connector, base, now, *, depth_deadline_ns=None, review_fill=False):
+    def review(self, connector, base, now, *, depth_deadline_ns=None, review_fill=False):
         snapshot = self.snapshot
         evidence = connector.wallet_evidence
         first = self.first_dispute_ns
         if self.fill_read and (not review_fill or depth_deadline_ns is not None):
-            return None
+            return None, 'fill_read_ineligible'
         if depth_deadline_ns is not None:
             # Never stack two windows. Public depth can only wait on an
             # unchanged signed book with both wallet legs undisputed.
             if evidence.faults or first is not None or not 0 < snapshot.read_started_ns <= now:
-                return None
+                return None, 'depth_overlap'
             limit = depth_deadline_ns
         else:
             if not evidence.faults or first is None or not 0 < snapshot.read_started_ns <= first <= now:
-                return None
+                return None, 'dispute_clock'
             limit = first + WALLET_RECHECK_WAIT_NS
         if (snapshot is not evidence.snapshot or evidence.faults is not connector.balance_faults
                 or self.holds.keys() != {base, 'USDT'} or not evidence.faults.keys() <= self.holds.keys()
                 or not _spot_only_wallet(connector) or connector._last_confirmation_requested_ns >= snapshot.read_started_ns
                 or getattr(connector, '_mm_entry_fills', None) or _spot_fill_checks(connector) != frozenset()):
-            return None
+            return None, 'scope_changed'
         deadline = min(limit, snapshot.read_started_ns + MAX_RETENTION_READ_AGE_NS)
         if self.fill_read and self.fill_read.retiring:
             retirement = self.fill_read.retiring
             if not retirement.settled(connector):
-                return None
+                return None, 'retirement_unsettled'
             deadline = min(deadline, retirement.deadline_ns)
         # The split discounted each observed excess from its own free floor.
         # Recheck the worst excess against the current pair's lot at KEEP.
-        if (now >= deadline or not self.holds[base].bounded(connector, base)
-                or connector.spot_wallet_book() != (self.fill_read.book if self.fill_read else snapshot.spot_book)):
-            return None
+        if now >= deadline:
+            return None, 'deadline_expired'
+        if not self.holds[base].bounded(connector, base):
+            return None, 'unbounded_hold'
+        if connector.spot_wallet_book() != (self.fill_read.book if self.fill_read else snapshot.spot_book):
+            return None, 'book_changed'
         if self.fill_read and tuple(getattr(o, '_spot_wallet_ack', None)
                                     for o in connector._order_tracker.active_orders.values()) != self.fill_read.acks:
-            return None
+            return None, 'ack_changed'
         for fault in evidence.faults.values():
             frame = fault.private_conflict
             if (frame is None or fault.currency_ms != (frame.floor_ms or frame.native_ms)
                     or fault.signed_confirmation is None or fault.signed_overlap or fault.retention_failure
                     or not first <= fault.received_ns <= now or frame.event_ms <= snapshot.venue_ms
                     or frame.event_ms != fault.account_ms):
-                return None
-        return deadline, self.holds[base], self.holds['USDT']
+                return None, 'frame_changed'
+        return (deadline, self.holds[base], self.holds['USDT']), None
 
 
-def resting_spot_cover(connector, base, snapshot, *, depth_deadline_ns=None, review_fill=False):
+def review_resting_spot_cover(connector, base, snapshot, *, depth_deadline_ns=None, review_fill=False):
     """Take immutable debit floors for this decision without exporting mutable wallet history."""
     resting = getattr(getattr(connector, 'wallet_evidence', None), 'resting_cash', None)
     if isinstance(resting, _RestingCash) and resting.snapshot is snapshot:
-        return resting.cover(connector, base, monotonic_ns(), depth_deadline_ns=depth_deadline_ns, review_fill=review_fill)
-    return None
+        return resting.review(connector, base, monotonic_ns(), depth_deadline_ns=depth_deadline_ns, review_fill=review_fill)
+    return None, 'missing_book' if resting is None else 'snapshot_changed'
+
+
+def resting_spot_cover(connector, base, snapshot, *, depth_deadline_ns=None, review_fill=False):
+    cover, _ = review_resting_spot_cover(connector, base, snapshot, depth_deadline_ns=depth_deadline_ns, review_fill=review_fill)
+    return cover
 
 
 def _signed_spot_overlap(live, detail, native_ms, snapshot_ms, started_ns, assets):
@@ -1297,6 +1305,7 @@ def _invalidate(connector, asset=None, *, currency_ms=None, account_ms=None, bou
     resting = connector.wallet_evidence.resting_cash
     if resting is not None and not resting.dispute(asset, private_conflict, received_ns):
         connector.wallet_evidence.resting_cash = resting = None
+        connector.wallet_evidence.book_cause = "dispute_ineligible"
     confirmation = previous.signed_confirmation if previous else None
     # Even without an eligible resting book the controller must wake on
     # resolution. A dated Spot tie cannot wake a submission waiter or
@@ -1814,6 +1823,7 @@ class WalletEvidence:
     episode_reads: int = 0
     retry_after_ns: int = 0
     retry_started_ns: int | None = None
+    retry_state: str | None = None
     retry_need: WalletReadNeed | None = None
     resting_cash: _RestingCash | None = None
     private_version: int = 0
@@ -1851,6 +1861,7 @@ class WalletEvidence:
             rest += max(0, now_ns - max(start, self.in_flight_ns))
         return dict(wallet_evidence_version=self.snapshot.read_started_ns, wallet_frame_version=max(self.frames.values(), default=0),
                     wallet_episode_ms=elapsed // 1_000_000, wallet_episode_reads=self.episode_reads,
+                    wallet_retry_state=self.retry_state,
                     wallet_reader_wait_ms=queue // 1_000_000, wallet_rest_ms=rest // 1_000_000,
                     wallet_followup_wait_ms=max(0, elapsed - queue - rest) // 1_000_000)
 
@@ -1895,6 +1906,7 @@ class WalletEvidence:
 
     def start_retry(self, need, interval):
         # Charge both trips. Do not consume a poll or renew the logical read.
+        self.retry_state = "retrying"
         self.retry_started_ns = monotonic_ns()
         self.retry_after_ns = self.retry_started_ns + int(interval * 1e9)
         self.retry_need = need
@@ -1919,6 +1931,7 @@ class WalletEvidence:
             if self.metrics.started_ns is not None:
                 self.episode_rest_ns += max(0, finished - max(started, self.metrics.started_ns))
             self.in_flight_ns = None
+            self.retry_state = None
             self.prefetching = False
         # One successful trip sizes the next retry. The logical read fence
         # and total wait still include the interrupted request.
