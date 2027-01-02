@@ -60,7 +60,7 @@ class SpotRetentionProof(NamedTuple):
     buy_handoff_covered: bool
     sell_handoff_covered: bool
     require_peer_ack: bool
-    resting_basis: Literal['read', 'allocation', 'allocation_dust', 'fill', 'fill_read'] | None = None
+    resting_basis: Literal['read', 'allocation', 'allocation_dust', 'fill', 'fill_read', 'pending_peer', 'private_tie'] | None = None
 
     @classmethod
     def acknowledged(cls, deadline_ns, *, buy, sell, quote_disputed, discounted_base=False):

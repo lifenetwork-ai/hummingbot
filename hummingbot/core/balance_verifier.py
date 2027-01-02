@@ -491,9 +491,12 @@ class BalanceVerifier:
             cover = None
             if handoff:
                 denial = 'fill_handoff'
-            elif not (settled_buys and settled_sells):
+            elif not (settled_buys and settled_sells) and not (
+                    review_fill and getattr(connector.wallet_evidence.resting_cash, 'peer_book', None)):
                 denial = 'unsettled_orders'
-            elif depth_deadline_ns is None and failure != 'signed_evidence_changed':
+            elif depth_deadline_ns is None and failure != 'signed_evidence_changed' and not (
+                    failure == 'frame_not_newer' and review_fill and connector.trading_environment == 'demo'
+                    and connector.wallet_evidence.fill_read_mode == 'demo'):
                 denial = 'fault_ineligible'
             else:
                 cover, denial = review_resting_spot_cover(
@@ -512,8 +515,14 @@ class BalanceVerifier:
                 deadline, quote_disputed=not quote.trusted, buy=buys_covered(quote._retention_floor(quote_hold), headroom),
                 sell=sell_costs_known and reserved_base <= self._retention_floor(base_hold),
                 discounted_base=bool(base_hold.max_excess))
-            if review_fill and connector.wallet_evidence.resting_cash.fill_read is not None:
-                return proof._replace(resting_basis='fill_read')
+            if review_fill:
+                resting = connector.wallet_evidence.resting_cash
+                if resting.fill_read is not None:
+                    return proof._replace(resting_basis='fill_read')
+                if resting.peer_book is not None:
+                    return proof._replace(resting_basis='pending_peer')
+                if failure == 'frame_not_newer':
+                    return proof._replace(resting_basis='private_tie')
             return proof
         for balance in (self, quote):
             if balance.asset not in faults:

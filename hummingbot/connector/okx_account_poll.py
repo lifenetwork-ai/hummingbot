@@ -505,8 +505,8 @@ class OKXAccountPolling:
             return None
         return OKXAccountPolling._inspect_spot_book(self)[0]
 
-    def _inspect_spot_book(self, *, fill_read=False, handoffs=None):
-        """Only KEEP may inspect the peers of an in-flight fill confirmation."""
+    def _inspect_spot_book(self, *, fill_read=False, handoffs=None, retention_only=False):
+        """Only KEEP may inspect peers during fill confirmation or a pending create/cancel."""
         from hummingbot.core.order_submission_guard import spot_wallet_scope
         from hummingbot.core.spot_wallet_policy import SpotBook
 
@@ -516,7 +516,10 @@ class OKXAccountPolling:
             return None, 'scope'
         if tracker.lost_orders:
             return None, 'lost_order'
-        if self._poll_notifier.pending_cancels:
+        cancels = self._poll_notifier.pending_cancels
+        if cancels and (not retention_only or any(
+                tracker.active_orders.get(key) is not order or order.current_state != OrderState.PENDING_CANCEL
+                for key, order in cancels.items())):
             return None, 'pending_cancel'
         if self._fill_confirmation_pending:
             return None, 'queued_fill'
@@ -528,13 +531,27 @@ class OKXAccountPolling:
                 return None, 'missing_ack'
             if not getattr(order, '_managed_recovery_order', False):
                 return None, 'unmanaged_order'
-            if reason := _wallet_poll_reason(self, order, for_mark=True):
+            # A pending sibling remains a full debit. It can never be part of a
+            # valuation book or grant permission to send, even after a clean GET.
+            if retention_only and order.current_state in (OrderState.PENDING_CREATE, OrderState.PENDING_CANCEL):
+                if (order.order_fills or order.executed_amount_base or order.executed_amount_quote
+                        or getattr(order, '_terminal_proof_pending', False) or getattr(order, '_terminal_proof_active', False)
+                        or getattr(order, '_restored_fill_receipts_pending', False)
+                        or bool(order.exchange_order_id) != (order.current_state == OrderState.PENDING_CANCEL)):
+                    return None, 'unstable_order'
+            elif reason := _wallet_poll_reason(self, order, for_mark=True):
                 if (fill_read and handoffs is not None and reason == 'tracked_execution'
                         and order.executed_amount_base == order.amount):
                     handoffs.append(order)
                     continue
                 return None, reason
-            terms.append((key, order.exchange_order_id, order.trading_pair, order.trade_type, order.amount, order.price))
+            term = (key, order.exchange_order_id, order.trading_pair, order.trade_type, order.amount, order.price)
+            if retention_only:
+                local = getattr(order, '_local_quote_scope', None)
+                if not local or not scope[2] or local[0] != scope[2]:
+                    return None, 'scope'
+                term += (id(order), order.current_state, local, getattr(order, '_spot_wallet_ack', None), key in cancels)
+            terms.append(term)
         return SpotBook(scope, tracker.tracking_generation, tuple(terms)), None
 
     def spot_wallet_obligations(self, anchor):
